@@ -3,10 +3,15 @@
 ## Boundary and status
 
 `tbstream_wire.zig` owns the GPU-free, two-rank byte protocol. `tbstream_device.zig`
-owns Linux blocking file descriptors and interruptible deadlines. `TRANSPORT=tcp`
-remains the default; inactive `TBS_*` keys export nothing. The proxy, model routing
-and device acceptance belong to the subsequent collective integration. Selecting
-`tbstream` before that integration must fail, never fall back silently to TCP.
+owns Linux blocking file descriptors and interruptible deadlines. `tbstream_core.zig`
+owns persistent rail workers and failure coordination; `tbstream_gather.zig` implements
+`coll.Coll`, and `tbstream_proxy.zig` binds its HIP kernels and mapped coherent slab.
+`TRANSPORT=tcp` remains the default; inactive `TBS_*` keys export nothing.
+`Model.open` retains its existing `open_coll` injection: the shared `tcp_coll.open`
+selects tbstream only for `TF_COLL_KIND=tbstream`, including layer/coll-check callers.
+It requires HIP/TP2 and a kit; no TCP tensor fallback is used. The HIP target has not
+been compiled or exercised on hardware. Host verification and the unexecuted
+operator-attended procedure are separate: [TBSTREAM-TEST.md](TBSTREAM-TEST.md).
 
 The collective contract remains `coll.zig`: identical ordered calls on both ranks,
 first error retained, idempotent any-thread abort, bounded close. No reduction or
@@ -28,8 +33,10 @@ uses `tbstream_control.handshake` over `tcp_coll.handshake` on the Fan LAN conne
 is needed. Its extra identity text comes from `tbstream_wire.Settings.identity`:
 protocol version, ordered device list, rail count, chunk bytes, slot bytes, slot
 count and deadline. Existing world, kit and model identity is still compared. This control helper is
-host-tested; the collective open currently returns `TbstreamNeedsProxy` before
-opening data links. The subsequent proxy must call the helper before paired open.
+host-tested; the proxy calls it before paired device open. A second LAN connection
+at `TP_DATA_PORT + 10` carries only terminal error proposals/verdicts and EOF, never
+tensor bytes. It exchanges the agreed 16-byte epoch before opening device rings,
+so it cannot attach to an unrelated pair. The Fan command reader keeps its own socket.
 The raw configuration-file SHA-256 calculation is unchanged: no canonicalization,
 implicit key insertion or filtering. An unchanged older configuration resolves
 to exactly its previous environment and command.
@@ -59,26 +66,34 @@ therefore detects stale sessions, wrong calls and swapped rails. Payload is opaq
 and byte-exact; there is no payload checksum beyond the driver's link integrity.
 A bounded chunk uses rank-ordered send/receive (rank 0 writes then reads, rank 1
 reads then writes), avoiding both endpoints filling their TX queues at once.
-This initial wire executes rails in deterministic order; the integration may run
-independent rail workers concurrently using the same framing and failure latch.
-It must not reorder bytes on an individual rail or overlap two generations there.
+The standalone wire executes rails in deterministic order. The proxy's Engine
+starts one persistent worker per selected rail; one owner advances the sequence,
+publishes immutable generation work, and waits for every active worker before
+publishing done. Calls at most one chunk use rail 0 only; larger calls stripe over
+all selected rails concurrently. Workers never overlap generations on a rail.
+Each exchange uses one absolute deadline for every rail, header and payload.
 Parallel bandwidth and optimal chunk size require hardware measurement.
 
 ## Slots, flags and graphs
 
-Reuse `tcp_proxy.Shared`, `Slot`, `coll.stage` and `coll.collect` without changing
-ABI. For generation q: wait for `ready=q` with acquire, validate bytes/site, move
+Reuse `coll.stage` and `coll.collect` without changing kernel or TCP/RDMA ABI.
+`tbstream_slots.Shared` is the GPU-free slab mirror; HIP compile-time checks compare
+its size and field offsets with `tcp_proxy.Shared`. For generation q: wait for `ready=q` with acquire, validate bytes/site, move
 all rails, then publish `done=q` with release. Never publish done after an error.
 `consumed` and at least two slots preserve the existing transitive RX reuse rule;
 a successful local write alone does not release TX or RX ownership. One sequence
 owner allocates q; rail workers only execute its fixed intervals.
 
-A wire is not itself capturable. The subsequent proxy is capturable because only
-stage/collect kernels enter the graph; blocking device calls remain on CPU worker
-threads. `GRAPHS=1` still requires the largest captured head gather to fit the slot.
-For larger eager prompt gathers, integration must use bounded tbstream chunks;
-using LAN TCP for large gathers would defeat the opt-in data transport. Graph
-capture must reject an oversized gather, as the existing proxy does.
+The Coll is capturable: only stage/collect kernels enter a graph; device calls
+remain on persistent CPU workers. Replayed stage kernels allocate fresh sequences.
+`GRAPHS=1` requires the largest captured head gather to fit `COLL_SLOT_KIB`.
+Larger eager prompt gathers enqueue alternating stage/collect segments of at most
+one slot, retaining rank-major destination offsets across segments. The GPU's
+consumed/free-slot rule bounds reuse; there is no unbounded host scratch or LAN
+payload path. Oversized capture returns CollectiveFailed and poisons the pair.
+Zero-byte frontend calls enqueue nothing and retain matched begin/end semantics.
+The shared Coll timer wrappers still count all_gather and prompt_gather; use
+`COLL_TIME=sync` with `GRAPHS=0` for drained transport comparisons, not enqueue time.
 
 ## Deadline, abort and teardown
 
@@ -107,12 +122,23 @@ once within a shared one-second budget. `Device.close` receives that absolute
 deadline; the Linux adapter interrupts close and never retries a released fd.
 If draining expires, close returns `Timeout` and the owner retains the object
 and buffers until the outstanding operation exits. The object and caller buffers must outlive all I/O callers. Cross-thread
-close alone is not a cancellation mechanism. The subsequent proxy must propagate
-a wire failure to `Shared.abort` and shut down the LAN control connection so the
-other rank also fails, rather than waiting for a fresh data request. It must
-bound joins and GPU drain; a non-interruptible kernel fault requires the external
-pair supervisor to terminate both processes. Never free a slab still used by a
-worker or GPU. No driver module/configfs reset is attempted automatically.
+close alone is not a cancellation mechanism. Pair.fail immediately poisons local
+I/O and sets Shared.abort. Rank 1 proposes its first error over the LAN; rank 0
+arbitrates and publishes one immutable public verdict to both endpoints. Later
+Coll calls use that verdict even if the local wire observed another error first.
+With the LAN lost or arbitration expired, only a local first-error fallback can
+be guaranteed; same-error convergence requires the functioning control channel.
+The control monitor detects peer EOF even with no active GPU request.
+
+Proxy close runs cleanup under a separate one-second watchdog: abort, stop the
+slot owner, drain/join rail workers, close devices/control, drain the remembered
+GPU stream, then free the slab. If a worker, driver close, GPU wait or free cannot
+finish, it shuts down the failure socket and fail-stops the process with exit 70;
+returning to Model.close would free buffers still owned by I/O/GPU. The external
+pair supervisor must reap both ranks and perform recovery. Startup unwind also
+fail-stops rather than freeing outstanding engine ownership. No driver module or
+configfs reset is attempted automatically; uninterruptible kernel sleep remains
+a hardware recovery problem.
 
 ## Driver provenance and 待實測
 

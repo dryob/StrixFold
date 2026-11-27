@@ -44,6 +44,33 @@ share/tensorfold/hip/gfx1151/dsv41}` (the AMD kit: HIP code objects plus the AOT
 in its `manifest.json`). A green build ends with `Build Summary: N/N steps succeeded`. GPU work on either box takes the
 lock file `/var/tmp/halo-gpu.lock` (`flock`), so two jobs never share a GPU.
 
+### Experimental USB4STREAM (HIP/TP2 only)
+
+`TRANSPORT=tbstream` replaces tensor TCP with blocking `/dev/tbstreamN` byte rails;
+`TRANSPORT=tcp` stays the default. It needs the patched 7.3-rc5 USB4-TRIAL kernel
+and matching driver on both hosts, Secure Boot/MOK enrollment for that kernel,
+and `thunderbolt_net` blocked on the trial boot. Use rank 0's LAN IPv4 as
+`TBS_CONTROL_IP`: there is no USB4 IP on that kernel. Allow `TP_PORT` and the
+failure channel `TP_DATA_PORT + 10` on the LAN (default data port: control + 16).
+The six `TBS_*` settings and slot/deadline identity must match on both ranks;
+`TP_STRIPE` must be empty and `COLL_PROXY_STRIPE_KIB` empty or zero.
+
+The rank launcher's `serve_check` runs `tbstream_check.py` on each host before
+starting. Normal preflight checks layout/configfs/access/memlock without opening
+rings; never use `--probe-open` against a live pair. Slot-sized collectives are
+capturable; larger eager prompt gathers segment over the same rails. `COLL_TIME`
+still uses the shared timer and needs `GRAPHS=0` for sync measurements.
+
+The HIP target has not been compiled on the development host (no ROCm), nor
+hardware-qualified. The rank-0/rank-1 hosts build differs from the generic node1 recipe above:
+**first stop DS41 on both hosts and set your failover watcher's disable flag on both; build only
+inside the rank-0 host's `strixfold` container using `zig_build.sh`.** Do not build beside the
+running 98-GiB model. [TBSTREAM-TEST.md](TBSTREAM-TEST.md) owns the unexecuted,
+operator-attended build/deploy, trial boot, baseline, correctness, soak and rollback
+procedure; [TBSTREAM-DESIGN.md](TBSTREAM-DESIGN.md) owns protocol and lifetime rules.
+Four-stream rank 0→rank 1 has previously wedged and a return to stock left cable A
+undetected until physical replug; remote-only unattended trials are unsuitable.
+
 ## 3. Inputs (CPU only, once per checkpoint revision)
 
 ```
