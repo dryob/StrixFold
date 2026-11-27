@@ -139,6 +139,48 @@ test "tbstream proxy: close interrupts in-flight slots within one second" {
     try t.expectEqual(@as(u64, 0), s.done);
 }
 
+fn expectSlotMismatch(bytes: u64, ready: u64) !void {
+    var f: Fixture = .{};
+    try f.start(2000);
+    defer f.close();
+    const bad = &f.ranks[1];
+    // Slot 1 ends at each slice boundary: accepting an oversized length would trap in Debug.
+    bad.proxy.tx = bad.tx[0 .. 2 * slot_bytes];
+    bad.proxy.rx = bad.rx[0 .. 2 * slot_bytes];
+    @memset(&bad.rx, 0xa5);
+    const s = &bad.shared.slot[1];
+    s.bytes = bytes;
+    s.site = 7;
+    @atomicStore(u64, &bad.shared.seq, ready, .release);
+    @atomicStore(u64, &s.ready, ready, .release);
+    const until = wire.monotonicNs() + std.time.ns_per_s;
+    while (!f.ranks[0].proxy.exited.load(.acquire) or !bad.proxy.exited.load(.acquire)) {
+        try t.expect(wire.monotonicNs() < until);
+        core.pause();
+    }
+    for (&f.ranks) |*r| {
+        try t.expectError(error.Mismatch, r.pair.check());
+        try t.expect(@atomicLoad(u32, &r.shared.abort, .acquire) != 0);
+        for (&r.shared.slot) |*slot| try t.expectEqual(@as(u64, 0), @atomicLoad(u64, &slot.done, .acquire));
+        try t.expectEqual(@as(u64, 0), r.proxy.exchanged.load(.acquire));
+        try t.expectEqual(@as(u64, 0), r.engine.generation);
+    }
+    try t.expect(std.mem.allEqual(u8, &bad.rx, 0xa5));
+    var host: HostGpu = .{ .r = bad };
+    host.init(1);
+    const counts = host.g.collective().counts();
+    try t.expectEqual(ready, counts.staged);
+    try t.expectEqual(@as(u64, 0), counts.cable1);
+}
+
+test "tbstream core: oversized slot fails both ranks with Mismatch before buffer access or done" {
+    try expectSlotMismatch(slot_bytes + 1, 1);
+}
+
+test "tbstream core: skipped ready sequence fails both ranks with Mismatch without done" {
+    try expectSlotMismatch(1, 1 + nslot);
+}
+
 const HostGpu = struct {
     r: *Rank,
     q: u64 = 0,
