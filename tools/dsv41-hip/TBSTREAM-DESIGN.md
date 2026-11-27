@@ -9,9 +9,9 @@ owns persistent rail workers and failure coordination; `tbstream_gather.zig` imp
 `TRANSPORT=tcp` remains the default; inactive `TBS_*` keys export nothing.
 `Model.open` retains its existing `open_coll` injection: the shared `tcp_coll.open`
 selects tbstream only for `TF_COLL_KIND=tbstream`, including layer/coll-check callers.
-It requires HIP/TP2 and a kit; no TCP tensor fallback is used. The HIP target has not
-been compiled or exercised on hardware. Host verification and the unexecuted
-operator-attended procedure are separate: [TBSTREAM-TEST.md](TBSTREAM-TEST.md).
+It requires HIP/TP2 and a kit; no TCP tensor fallback is used. HIP transport entry
+points can be type-checked without ROCm; this does not build kernels or exercise
+hardware. The operator-attended procedure is separate: [TBSTREAM-TEST.md](TBSTREAM-TEST.md).
 
 The collective contract remains `coll.zig`: identical ordered calls on both ranks,
 first error retained, idempotent any-thread abort, bounded close. No reduction or
@@ -139,6 +139,19 @@ pair supervisor must reap both ranks and perform recovery. Startup unwind also
 fail-stops rather than freeing outstanding engine ownership. No driver module or
 configfs reset is attempted automatically; uninterruptible kernel sleep remains
 a hardware recovery problem.
+
+## Host checks
+
+From the repository root, `ZIG=/path/to/zig bash tools/zig/check_tbstream_hip_sema.sh`
+translates the HIP ABI header and analyzes both `tcp_coll.open` and
+`tbstream_proxy.open` with `-fno-emit-bin`. It needs neither ROCm nor device access.
+`zig build test` runs the socket-backed Core tests, including oversized slot and
+skipped-ready rejection before `done`; `zig build test-server` checks the server.
+
+`python3 -m unittest discover -s tools/dsv41-hip -p 'test_*.py'` runs the serving
+fixtures. `test_serve_tbstream.py` needs source Git history at `89dd6b7` to compare
+the old TCP/RDMA environment and argv byte-for-byte; a source archive without that
+history is not sufficient for those four compatibility tests.
 
 ## Driver provenance and 待實測
 
