@@ -119,6 +119,7 @@ test {
         _ = @import("tbstream_control.zig");
         _ = @import("tbstream_wire_test.zig");
         _ = @import("tbstream_proxy_test.zig");
+        _ = @import("tbstream_perf.zig");
     }
     _ = @import("png_test.zig");
     _ = @import("picture_test.zig");
