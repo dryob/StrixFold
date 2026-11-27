@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for tbstream_check.py: temporary layout and configfs trees; node stat/access and memlock are mocked.
-
-No stream device is opened: the probe tests run owned child processes whose code is replaced by a stub.
-"""
+"""Temporary layout/configfs fixtures and owned probe children; no stream device is opened."""
 import contextlib
 import io
 import json
@@ -207,11 +204,11 @@ class LayoutTests(Base):
         self.assertEqual(rc, 1)
         self.assert_fails(rep, "layout", "busy_poll")
 
-    def test_extra_stream_record_fails_count(self):
-        self.setup_rails(2)
+    def test_selected_rails_can_be_a_subset_of_layout(self):
+        self.setup_rails(4)
         rc, rep = self.cli(rails=1, devices=DEV.format(0))
-        self.assertEqual(rc, 1)
-        self.assert_fails(rep, "layout stream count", "2 records, --rails 1")
+        self.assertEqual(rc, 0, rep)
+        self.assertTrue(rep["ok"])
 
     def test_missing_record_for_device(self):
         self.setup_rails(2)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""tbstream_check.py: preflight of a USB4STREAM rail set against its layout v2 snapshot, one host.
+"""Read-only USB4STREAM preflight; use --help for the maintenance open probe."""
+HELP = """tbstream_check.py: preflight of a USB4STREAM rail set against its layout v2 snapshot, one host.
 
   tbstream_check.py --layout PATH --devices /dev/tbstreamN[,/dev/tbstreamM...] --rails {1,2,3,4}
                      [--memlock-mib N] [--memlock-source shell|unit] [--probe-open] [--open-timeout-ms N] [--json]
@@ -12,8 +13,8 @@ stale state fails. Devices are ordered: list index is the rail index, so the ord
 
 --probe-open is an explicit maintenance operation. It opens each device O_RDWR|O_CLOEXEC in an owned child process,
 then closes it. Open allocates the rings, and the last close sends CLOSE to the peer rank, so the pair's state
-changes; do not run it against a serving pair. Each child is killed and reaped after --open-timeout-ms
-(default 2000) and reported as FAIL. A static layout "openable" is not an open receipt.
+changes; do not run it against a serving pair. A timeout (default 2000 ms) sends SIGKILL, waits 200 ms for
+reaping and reports FAIL; an uninterruptible child requires the external supervisor. Static "openable" is not a receipt.
 
 Exit 0 when every check passes, 1 when any fails, 2 on bad arguments.
 """
@@ -29,7 +30,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rdma_check import memlock_bytes  # noqa: E402
 
-DEV_RE = re.compile(r"^/dev/tbstream\d+$")
+DEV_RE = re.compile(r"/dev/tbstream(?:0|[1-9][0-9]{0,2})")
 RECORD_KEYS = ("device", "configfs", "exists", "attached", "openable", "config", "in_hopid", "out_hopid")
 CONFIG_KEYS = ("ring_size", "throttling", "busy_poll", "gpu_direct")
 FLAG_KEYS = ("exists", "attached", "openable")
@@ -99,6 +100,9 @@ def layout_problems(doc):
         for k in RECORD_KEYS:
             if k not in rec:
                 problems.append(f"{key} missing {k}")
+        for k in ("device", "configfs"):
+            if k in rec and (not isinstance(rec[k], str) or not rec[k].startswith("/")):
+                problems.append(f"{key} {k} is not an absolute path")
         for k in FLAG_KEYS:
             if k in rec and not isinstance(rec[k], bool):
                 problems.append(f"{key} {k} is not a boolean")
@@ -171,7 +175,7 @@ def configfs_problems(rec):
 
 
 def probe_open(dev, timeout_ms, code=None):
-    """Open and close dev in an owned child, blocking O_RDWR|O_CLOEXEC; (ok, detail). Killed and reaped on timeout."""
+    """Blocking open/close in an owned child; timeouts kill and bound reaping, reporting an unreaped child."""
     code = PROBE_CODE if code is None else code
     proc = subprocess.Popen([sys.executable, "-c", code, dev], stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, close_fds=True)
@@ -179,12 +183,15 @@ def probe_open(dev, timeout_ms, code=None):
         _, err = proc.communicate(timeout=timeout_ms / 1000.0)
     except subprocess.TimeoutExpired:
         proc.kill()
-        proc.communicate()
+        try:
+            proc.communicate(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            return False, f"open/close timed out; child {proc.pid} did not reap after SIGKILL; supervisor required"
         return False, f"open/close timed out after {timeout_ms} ms; child killed and reaped"
     if proc.returncode != 0:
         tail = (err or b"").decode("utf-8", "replace").strip()[-300:]
         return False, f"open/close exited {proc.returncode}: {tail}"
-    return True, "open/close ok (the peer received CLOSE)"
+    return True, "open/close returned ok (last close may send CLOSE to the peer)"
 
 
 def memlock_check(source, mib):
@@ -249,8 +256,6 @@ def run(layout, devices, rails, memlock_mib, memlock_source, probe, timeout_ms):
         else:
             n = len(stream_records(doc))
             checks.append(check("layout", True, f"version 2, {n} stream records"))
-            checks.append(check("layout stream count", n == rails,
-                                f"{n} records" if n == rails else f"{n} records, --rails {rails}"))
             for dev in devices:
                 checks.extend(device_checks(dev, doc, probe, timeout_ms))
     checks.append(memlock_check(memlock_source, memlock_mib))
@@ -259,7 +264,7 @@ def run(layout, devices, rails, memlock_mib, memlock_source, probe, timeout_ms):
 
 def build_parser():
     p = argparse.ArgumentParser(
-        description="Preflight of a USB4STREAM rail set against its layout v2 snapshot. Reads only, by default.",
+        description=HELP, formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="--probe-open OPENS each device in a child (O_RDWR|O_CLOEXEC) and closes it. Open allocates the "
                "rings and the last close sends CLOSE to the peer rank. Use it only on a pair that is not serving.")
     p.add_argument("--layout", required=True, help="layout version 2 JSON (e.g. /run/usb4stream-layout.json)")
@@ -282,7 +287,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     devices = [d.strip() for d in args.devices.split(",")]
     for dev in devices:
-        if not DEV_RE.match(dev):
+        if not DEV_RE.fullmatch(dev):
             parser.error(f"--devices entry {dev!r} is not /dev/tbstreamN")
     if len(devices) != args.rails:
         parser.error(f"--devices lists {len(devices)} devices but --rails is {args.rails}")
