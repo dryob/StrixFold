@@ -406,3 +406,63 @@ test "tbstream: the cached per-thread deadline timer still interrupts a blocked 
     try t.expectError(error.Timeout, p.device().readAll(&buf, &failure, start + 50 * std.time.ns_per_ms));
     try t.expect(w.monotonicNs() - start < 500 * std.time.ns_per_ms);
 }
+
+const Ops = struct {
+    inner: w.Device,
+    ops: usize = 0,
+    const vtable: w.Device.VTable = .{ .read = read, .write = write, .close = close, .write2 = write2 };
+    fn device(o: *Ops) w.Device {
+        return .{ .ptr = o, .vtable = &vtable };
+    }
+    fn read(ptr: *anyopaque, b: []u8, f: *w.Failure, until: u64) w.IoError!usize {
+        const o: *Ops = @ptrCast(@alignCast(ptr));
+        o.ops += 1;
+        return o.inner.vtable.read(o.inner.ptr, b, f, until);
+    }
+    fn write(ptr: *anyopaque, b: []const u8, f: *w.Failure, until: u64) w.IoError!usize {
+        const o: *Ops = @ptrCast(@alignCast(ptr));
+        o.ops += 1;
+        return o.inner.vtable.write(o.inner.ptr, b, f, until);
+    }
+    fn write2(ptr: *anyopaque, h: []const u8, b: []const u8, f: *w.Failure, until: u64) w.IoError!usize {
+        const o: *Ops = @ptrCast(@alignCast(ptr));
+        o.ops += 1;
+        return o.inner.vtable.write2.?(o.inner.ptr, h, b, f, until);
+    }
+    fn close(ptr: *anyopaque, until: u64) w.Error!void {
+        const o: *Ops = @ptrCast(@alignCast(ptr));
+        return o.inner.vtable.close(o.inner.ptr, until);
+    }
+};
+
+test "tbstream: a gather within one chunk is one write and one read per rank, header included" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var sv: [2]c.fd_t = undefined;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &sv) != 0) return error.SocketFailed;
+    var p = [_]Posix{ .{ .fd = sv[0] }, .{ .fd = sv[1] } };
+    var o = [_]Ops{ .{ .inner = p[0].device() }, .{ .inner = p[1].device() } };
+    var d0 = [_]w.Device{o[0].device()};
+    var d1 = [_]w.Device{o[1].device()};
+    var a = try w.Wire.init(&d0, settings(1, 4096), 0, @splat(1));
+    var b = try w.Wire.init(&d1, settings(1, 4096), 1, @splat(1));
+    defer a.close() catch unreachable;
+    defer b.close() catch unreachable;
+    var rx0: [1000]u8 = undefined;
+    var rx1: [1000]u8 = undefined;
+    const tx0: [1000]u8 = @splat(0xa5);
+    const tx1: [1000]u8 = @splat(0x5a);
+    for (0..16) |_| {
+        var x: Exchange = .{ .wire = &a, .tx = &tx0, .rx = &rx0 };
+        var y: Exchange = .{ .wire = &b, .tx = &tx1, .rx = &rx1 };
+        const th = try std.Thread.spawn(.{}, Exchange.run, .{&y});
+        x.run();
+        th.join();
+        try t.expectEqual(null, x.err);
+        try t.expectEqual(null, y.err);
+        try t.expectEqualSlices(u8, &tx1, &rx0);
+        try t.expectEqualSlices(u8, &tx0, &rx1);
+    }
+    // Header and payload share one gather write; reads may split on a socket, so bound rather than fix them.
+    try t.expect(o[0].ops <= 16 * 4 and o[1].ops <= 16 * 4);
+    try t.expect(o[0].ops >= 16 * 2 and o[1].ops >= 16 * 2);
+}
