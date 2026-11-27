@@ -1,46 +1,243 @@
 # tbstream per-call overhead
 
-Host-only timing tool: `ZIG=$HOME/opt/zig-0.17.0/zig bash tools/zig/tbstream_perf.sh`
-(`zig/src/families/dsv41/tbstream_perf.zig`; `TBS_PERF_ITERS` sets iterations; also runs as a 40-iteration
-smoke test inside `zig build test`). It drives the production `Wire`, `Engine`, `Core` and `Posix` device code
-over a socketpair "rail" (1 rail, 64 KiB chunks, 8 × 4352 KiB slots, the DS41 settings) with host stand-ins for
-`coll.stage`/`coll.collect`. Sections:
+## Timing tool
 
-- `devop`: one 64 B Posix write+read that never blocks against raw write+read (timer/sigmask wrapper cost).
-- `link`: raw write-then-read ping-pong; the loopback floor for one exchange.
-- `wire`: `Wire.exchange` on both ranks; device calls and in-call time per exchange on rank 0.
-- `proxy`: slot `ready` → `done` through Core + Engine rail workers.
-- `gap`: the same 7 KiB gather after a 30 ms idle gap (proxy sleep/wake penalty).
-- `stage`: host memcpy into the slot (GPU staging itself cannot be measured on this host).
-
-Loopback times are not USB4 times; the useful quantities are the *differences* between sections and the device
-call counts, which carry over to the real link (each extra round trip costs one real RTT, 9–18 µs at 1 KiB).
-
-## Baseline (7bdf2b9, this host, ReleaseFast)
+`ZIG=$HOME/opt/zig-0.17.0/zig bash tools/zig/tbstream_perf.sh` runs
+`zig/src/families/dsv41/tbstream_perf.zig` (ReleaseFast). It also runs as a 40-iteration smoke test for 1 and
+2 rails inside `zig build test`. The tool drives the production `Wire`, `Engine`, `Core` and `Posix` device
+code over socketpair "rails" with the DS41 settings (64 KiB chunks, 8 × 4352 KiB slots). Host stand-ins replace
+`coll.stage` and `coll.collect`. Environment: `TBS_PERF_ITERS` (default 2000), `TBS_PERF_RAILS` (1 or 2, default
+1), `TBS_PERF_WINDOW_KIB` (default 128, `0` alternates). The tool builds unchanged against the base commit
+`7bdf2b9`, so it measures before and after with the same code. To reproduce the "before" rows:
 
 ```
-tbstream perf (host loopback socketpair, 1 rail, chunk 64 KiB, slot 4352 KiB, iters 2000)
-devop  64B write+read  raw p50 1.61 us  posix p50 4.06 us  wrapper overhead/op 1.23 us
-n=       0  link p50     0.02 p90     0.02  wire p50    10.60 p90    14.12  devcalls/call 2.0  in-call 11.16 us
-n=    1024  link p50     5.34 p90     8.13  wire p50    24.09 p90    29.62  devcalls/call 4.0  in-call 24.23 us
-n=    7168  link p50    10.30 p90    12.09  wire p50    25.13 p90    32.29  devcalls/call 4.0  in-call 26.04 us
-n=   65536  link p50    21.17 p90    25.69  wire p50    38.82 p90    44.58  devcalls/call 4.0  in-call 39.11 us
-n= 1048576  link p50   279.48 p90   327.00  wire p50   500.13 p90   637.93  devcalls/call 34.3  in-call 560.84 us
-n= 4456448  link p50  1432.03 p90  1564.13  wire p50  2279.77 p90  3035.74  devcalls/call 145.8  in-call 2379.29 us
-n=    1024  proxy ready->done p50    35.25 p90    41.89  stage memcpy 0.07 us
-n=    7168  proxy ready->done p50    37.55 p90    53.79  stage memcpy 0.23 us
-n=   65536  proxy ready->done p50    56.71 p90    69.56  stage memcpy 1.88 us
-n= 1048576  proxy ready->done p50   753.03 p90  1174.71  stage memcpy 134.54 us
-n= 4456448  proxy ready->done p50  3489.15 p90  5284.25  stage memcpy 512.39 us
-n=    7168  proxy after 30 ms idle gap p50   286.57 p90  3945.85 (steady p50 59.44)
+git worktree add --detach /tmp/tbs-base 7bdf2b9
+cp zig/src/families/dsv41/tbstream_perf.zig /tmp/tbs-base/zig/src/families/dsv41/
+cp tools/zig/tbstream_perf.sh /tmp/tbs-base/tools/zig/
+ZIG=... TBS_PERF_RAILS=2 bash /tmp/tbs-base/tools/zig/tbstream_perf.sh
 ```
 
-Breakdown at the decode size (1–7 KiB):
-- handshake: the 64 B header is a full write/read round trip before the payload (4 device calls, 2 RTTs per
-  exchange); `wire` − `link` ≈ 13–15 µs on loopback, one extra real RTT (9–18 µs) on USB4.
-- chunk syscalls: each device op creates, arms and deletes a POSIX timer and swaps the signal mask
-  (≈ 1.2 µs/op here, 4 ops/call); large slots alternate 64 KiB write/read half-duplex (≈ 150 calls for 4.25 MiB,
-  `wire` ≈ 1.6–2× `link`).
-- proxy wake-up: Core → rail worker → Core handoff adds ≈ 12–15 µs; after an idle gap > 20 ms the spinning
-  threads fall into 50 µs nanosleeps (plus timer slack) and one gather costs 170–290 µs.
-- staging: host memcpy is negligible for decode sizes (< 0.3 µs).
+Sections:
+- `devop`: one 64 B Posix write+read that never blocks, against a raw write+read. This is the cost of the
+  deadline timer and signal mask around each syscall.
+- `link`: raw ping-pong on one socketpair, the loopback floor.
+- `wire`: `Wire.exchange` on both ranks, with device calls and in-call time per exchange on rank 0.
+- `proxy`: slot `ready` → `done` through Core and Engine. This adds the proxy wake-up and handoff.
+- `gap`: the same 7 KiB gather after a 30 ms idle gap, which shows the sleep/wake penalty.
+- `stage`: host memcpy into the slot. GPU staging cannot be measured on this host.
+
+Loopback is not USB4. What carries over to the real link is the set of differences between sections, the device
+call count and the number of round trips per gather: each removed round trip saves one real RTT, which is 9–18 µs
+at 1 KiB on USB4STREAM pingpong.
+
+## Before → after (host, median of 3 interleaved runs, p50 µs)
+
+The host was shared with other jobs (load 2.5–5), so single runs vary by ±30 %. Each "before" run (7bdf2b9) was
+interleaved with an "after" run (HEAD).
+
+### 1 rail median of 3 interleaved runs, p50 us
+| section | n | before | after |
+|---|---:|---:|---:|
+| calls | 0 | 2.00 | 2.00 |
+| calls | 1024 | 4.00 | 3.00 |
+| calls | 7168 | 4.00 | 3.00 |
+| calls | 65536 | 4.00 | 3.00 |
+| calls | 1048576 | 34.20 | 33.00 |
+| calls | 4456448 | 152.50 | 138.50 |
+| gap | 7168 | 187.03 | 32.26 |
+| proxy | 1024 | 45.80 | 14.62 |
+| proxy | 7168 | 40.86 | 15.37 |
+| proxy | 65536 | 64.70 | 32.65 |
+| proxy | 1048576 | 808.52 | 299.67 |
+| proxy | 4456448 | 3435.98 | 1346.30 |
+| wire | 0 | 10.78 | 8.12 |
+| wire | 1024 | 22.24 | 10.23 |
+| wire | 7168 | 24.93 | 13.29 |
+| wire | 65536 | 32.66 | 26.48 |
+| wire | 1048576 | 481.53 | 263.67 |
+| wire | 4456448 | 2617.26 | 1041.16 |
+| wrap | 64 | 1.41 | 0.72 |
+### 2 rails (primary DS41 target) median of 3 interleaved runs, p50 us
+| section | n | before | after |
+|---|---:|---:|---:|
+| calls | 0 | 4.00 | 4.00 |
+| calls | 1024 | 6.00 | 5.00 |
+| calls | 7168 | 6.00 | 5.00 |
+| calls | 65536 | 6.00 | 5.00 |
+| calls | 1048576 | 36.10 | 34.00 |
+| calls | 4456448 | 154.50 | 141.40 |
+| gap | 7168 | 193.15 | 46.06 |
+| proxy | 1024 | 29.32 | 18.18 |
+| proxy | 7168 | 39.05 | 21.63 |
+| proxy | 65536 | 54.51 | 41.12 |
+| proxy | 1048576 | 460.11 | 286.84 |
+| proxy | 4456448 | 1946.76 | 1148.89 |
+| wire | 0 | 27.88 | 17.17 |
+| wire | 1024 | 42.44 | 20.21 |
+| wire | 7168 | 42.05 | 22.27 |
+| wire | 65536 | 56.86 | 29.96 |
+| wire | 1048576 | 573.55 | 268.57 |
+| wire | 4456448 | 2740.30 | 1221.24 |
+| wrap | 64 | 1.47 | 0.74 |
+
+Row `calls` is device calls per exchange on rank 0. Row `wrap` is the per-syscall wrapper overhead (p10).
+
+## What changed (one commit each, `zig build test` + HIP sema green after each)
+
+| commit | change | effect on the breakdown |
+|---|---|---|
+| `cc40f2c` | Each I/O thread keeps one deadline timer, armed per operation and disarmed after it, instead of `timer_create`/`timer_delete` per syscall. The signal mask is touched only if the thread blocks the signal, and SIGPIPE is drained only after EPIPE. Driver `EAGAIN`/`ETIMEDOUT` now retries until the exchange deadline instead of poisoning `Timeout`. | wrapper 1.4 → 0.7 µs/op; busy_poll-compatible deadline (below) |
+| `af7779d` | Wire v2: each rail's 64 B header goes out in the same `writev` as its first chunk. Rank 1 checks rank 0's header before reading payload, and on a difference it answers with only its header, so both ranks still report `Mismatch` before any payload is accepted. | one RTT less per small gather; 4 → 3 device calls |
+| `0928349` | A one-chunk gather runs in the slot owner itself, with no worker handoff. The owner and workers spin 250 ms (was 20 ms) before sleeping, and `PR_SET_TIMERSLACK` is 1 µs. | proxy 7 KiB 41 → 15 µs; after a 30 ms gap 187 → 32 µs |
+| `efcfcc3` | Chunk pipelining per rail: a rank writes up to `TF_TBS_WINDOW_KIB` (default 2 chunks; `0` restores alternation) ahead of what it has read, so both directions stay on the link. The window is part of the handshake identity. | 4.25 MiB proxy 3.4 → 1.3 ms (1 rail), 1.9 → 1.1 ms (2 rails) |
+| `52c6e90` | Rail 0 always runs in the slot owner thread; persistent workers exist only for rails 1.. | 2-rail large gathers lose one handoff and one spinning thread |
+
+The byte layout, chunk→rail assignment, error mapping (`PeerLost`/`Mismatch`/`Aborted`/`CollectiveFailed`),
+first-error poison, Pair arbitration, and close/teardown bounds are unchanged. Every existing fixture still
+passes. New tests cover: an EAGAIN-returning read retried until data arrives and then until the deadline; the
+cached timer still interrupting a blocked read after 1000 operations; a one-chunk gather taking at most one write
+and one read set per rank; pipelined reconstruction on 1–4 rails with windows 2 KiB and 5 KiB; window
+env/validation/handshake; and rail 0 having no worker.
+
+## Deadline that coexists with busy_poll
+
+Observed: StrixFold with `busy_poll=1` → rank 1 `error: Timeout`; pingpong under the same setting is fine.
+A likely cause, found by reading the code and not yet confirmed on hardware: before this change `ioError`
+mapped `ETIMEDOUT` straight to `error.Timeout`, which poisons the wire, and mapped `EAGAIN` to
+`CollectiveFailed`. A busy-polling driver read that returns after its spin budget would fail the whole
+collective at once, even though the 2000 ms exchange deadline was far away. Now both errnos are `Interrupted`: `readAll`/`writeAll` check the shared failure word and `until`,
+then retry, so only the exchange deadline or an abort can end an operation. The repeating 10 ms per-thread timer
+signal stays armed during each call. A driver spin loop that checks `signal_pending()` still returns EINTR on
+abort or deadline. **Not proven on hardware:** if the driver's busy-poll loop ignores pending signals and never
+returns, userspace cannot bound it. The real-machine run below must check for that. The rank log must also show
+whether the Timeout came from `ETIMEDOUT`; if it still occurs, capture `strace -f -e trace=read,write -T` on
+rank 1.
+
+## Expected effect on the real link
+
+Per small all_gather (decode, about 94 per round), removed: one full RTT (header round trip, 9–18 µs), about
+3 µs of timer create/delete and mask syscalls (more on the real driver, where each signal setup is also a kernel
+entry), and a thread handoff. Also removed: the 50 µs nanosleep plus timer slack, which applied whenever more than
+20 ms passed since the previous gather (round boundaries, sampling, HTTP). The host shows proxy 7 KiB going from
+41 to 15 µs, and from 187 to 32 µs after an idle gap. The measured 179–281 µs on 1 rail and 152–197 µs on 2 rails
+also contain GPU `coll.stage`/`coll.collect` launch and poll latency, which TCP (89 µs) pays too and this host
+cannot measure. ≤ 40 µs is therefore a target to check with `COLL_TIME=sync`, not a host result. With 2 rails,
+small gathers still use rail 0 only, as before, so the 2-rail gain on small messages comes from these same fixes.
+
+prompt_gather (88 per prefill pass, up to a full 4.25 MiB slot): pipelining keeps both directions on the link,
+where before each 64 KiB chunk waited for the peer's chunk. On loopback, a 4.25 MiB wire exchange drops from
+2.6 ms to 1.0 ms on 1 rail and from 2.7 ms to 1.2 ms on 2 rails. Expect the 2-rail 22.4 ms per prompt_gather to
+move toward the bandwidth floor for its bytes over 2 × 8.9 Gb/s. Its other per-slot overheads are reduced the same
+way as for decode.
+
+Cost: after any gather, the slot owner (pinned to `COLL_PROXY_CPU`) and each rail-1.. worker spin for up to
+250 ms before they start sleeping. During serving that is one core per rail on each rank.
+
+## 實機驗證組態（操作者執行；本卡未連 rank-0/rank-1 hosts）
+
+**主要目標組態：2 rail（線 A 的兩條流）**，boot-time `thunderbolt.teardown_reset=0`：
+
+```
+TRANSPORT=tbstream
+TBS_DEVICES=/dev/tbstream0,/dev/tbstream2     # 兩端相同、peer order
+TBS_RAILS=2
+TBS_CHUNK_KIB=64
+TBS_DEADLINE_MS=2000
+TBS_WINDOW_KIB=                               # 空＝每 rail 2 chunk（128 KiB）寫入超前；0＝舊的交替
+COLL_PROXY_CPU=6
+COLL_SLOT_KIB=4352                            # 8 slots
+COLL_TIME=sync  GRAPHS=0                      # 量 all_gather / prompt_gather 每次時間時
+```
+
+量測順序（每組 bench×3 加一次 `COLL_TIME=sync`，對照 2 rail 基準 code 63–64／prose 34.6–35.4／prefill
+573–579，all_gather 152–197 µs，prompt_gather 22.4 ms）：
+
+1. 驅動預設值（`busy_poll=0`）：本分支的基本改善。
+2. 兩端 `busy_poll=1`：deadline 修正的驗收。預期不再出現 rank1 `Timeout`；若仍有，附 rank1 log 與上述 strace。
+3. 兩端 `rx_busy_poll=1`（`busy_poll=0`）：pingpong 9.9 µs。
+4. `TBS_WINDOW_KIB=0`：只關閉管線化，用來區分 prompt_gather 的改善來源；`TBS_WINDOW_KIB=256` 看視窗加大的效果。
+   視窗必須小於一個方向的 in-flight 容量（本端 TX ring＋對端 RX ring，ring_size 1024）。若出現雙端都卡在
+   write 直到 Timeout，就降回預設或 0。
+5. 次要：1 rail（`TBS_DEVICES=/dev/tbstream0`、`TBS_RAILS=1`），用來和 1 rail 基準 57／33／403 對照。
+
+兩端必須跑同一個 commit：wire 版本 2 和 `tbs_window` 都在握手 identity 裡，新舊版本混跑會回 `Mismatch`。
+
+## Raw tool output
+
+Base `7bdf2b9`, 1 rail:
+
+```
+tbstream perf (host loopback socketpair, 1 rail, chunk 64 KiB, window n/a (alternating) 128 KiB, slot 4352 KiB, iters 2000)
+devop  64B write+read  raw p10 0.73 p50 0.75 us  posix p10 3.55 p50 3.73 us  wrapper overhead/op (p10) 1.41 us
+n=       0  link p10     0.01 p50     0.01  wire p10     8.46 p50    10.78 p90    14.37  devcalls/call 2.0  in-call 11.06 us
+n=    1024  link p10     4.21 p50     4.53  wire p10    19.27 p50    23.90 p90    28.14  devcalls/call 4.0  in-call 24.01 us
+n=    7168  link p10     7.40 p50     9.24  wire p10    21.67 p50    24.93 p90    29.36  devcalls/call 4.0  in-call 25.28 us
+n=   65536  link p10    17.52 p50    20.55  wire p10    28.37 p50    32.66 p90    39.73  devcalls/call 4.0  in-call 33.30 us
+n= 1048576  link p10   225.31 p50   249.59  wire p10   431.88 p50   481.53 p90   577.92  devcalls/call 34.2  in-call 491.93 us
+n= 4456448  link p10  1445.08 p50  1619.22  wire p10  2219.13 p50  2617.26 p90  3120.71  devcalls/call 154.7  in-call 2618.62 us
+n=    1024  proxy ready->done p10    31.84 p50    45.80 p90    61.18  stage memcpy 0.04 us
+n=    7168  proxy ready->done p10    32.34 p50    40.86 p90    56.99  stage memcpy 0.22 us
+n=   65536  proxy ready->done p10    54.15 p50    64.70 p90    83.77  stage memcpy 1.96 us
+n= 1048576  proxy ready->done p10   911.43 p50  1023.92 p90  2059.31  stage memcpy 110.29 us
+n= 4456448  proxy ready->done p10  3813.15 p50  4106.29 p90  8461.27  stage memcpy 673.09 us
+n=    7168  proxy after 30 ms idle gap p50   199.64 p90  3232.84 (steady p50 40.86)
+```
+
+HEAD, 1 rail:
+
+```
+tbstream perf (host loopback socketpair, 1 rail, chunk 64 KiB, window set 128 KiB, slot 4352 KiB, iters 2000)
+devop  64B write+read  raw p10 0.65 p50 0.76 us  posix p10 2.07 p50 2.10 us  wrapper overhead/op (p10) 0.71 us
+n=       0  link p10     0.01 p50     0.01  wire p10     7.25 p50     8.04 p90     9.21  devcalls/call 2.0  in-call 7.94 us
+n=    1024  link p10     3.67 p50     3.83  wire p10     9.40 p50     9.92 p90    10.57  devcalls/call 3.0  in-call 9.76 us
+n=    7168  link p10     6.71 p50     8.25  wire p10    11.26 p50    11.90 p90    14.37  devcalls/call 3.0  in-call 12.40 us
+n=   65536  link p10    17.05 p50    18.61  wire p10    24.54 p50    26.48 p90    30.64  devcalls/call 3.0  in-call 26.78 us
+n= 1048576  link p10   232.41 p50   247.81  wire p10   245.56 p50   268.77 p90   314.65  devcalls/call 33.0  in-call 270.91 us
+n= 4456448  link p10  1064.09 p50  1261.66  wire p10   981.10 p50  1014.44 p90  1149.51  devcalls/call 137.0  in-call 1025.17 us
+n=    1024  proxy ready->done p10    11.44 p50    13.03 p90    16.64  stage memcpy 0.04 us
+n=    7168  proxy ready->done p10    14.06 p50    15.37 p90    20.83  stage memcpy 0.19 us
+n=   65536  proxy ready->done p10    28.89 p50    30.91 p90    35.48  stage memcpy 1.53 us
+n= 1048576  proxy ready->done p10   280.98 p50   299.67 p90   400.02  stage memcpy 96.32 us
+n= 4456448  proxy ready->done p10  1264.54 p50  1346.30 p90  1735.13  stage memcpy 461.36 us
+n=    7168  proxy after 30 ms idle gap p50    29.83 p90    45.93 (steady p50 17.43)
+```
+
+Base `7bdf2b9`, 2 rails:
+
+```
+tbstream perf (host loopback socketpair, 2 rail(s) for wire/proxy, chunk 64 KiB, window n/a (alternating) 128 KiB, slot 4352 KiB, iters 2000)
+devop  64B write+read  raw p10 0.73 p50 0.77 us  posix p10 3.67 p50 3.79 us  wrapper overhead/op (p10) 1.47 us
+n=       0  link p10     0.01 p50     0.01  wire p10    16.92 p50    19.58 p90    22.49  devcalls/call 4.0  in-call 19.65 us
+n=    1024  link p10     4.11 p50     4.39  wire p10    26.28 p50    33.23 p90    38.90  devcalls/call 6.0  in-call 32.63 us
+n=    7168  link p10     6.54 p50     7.65  wire p10    26.62 p50    30.73 p90    35.06  devcalls/call 6.0  in-call 30.38 us
+n=   65536  link p10    16.94 p50    17.89  wire p10    36.01 p50    38.67 p90    43.82  devcalls/call 6.0  in-call 39.00 us
+n= 1048576  link p10   193.20 p50   204.91  wire p10   380.49 p50   396.02 p90   436.21  devcalls/call 36.1  in-call 399.99 us
+n= 4456448  link p10  1061.13 p50  1126.45  wire p10  1624.64 p50  1823.07 p90  2046.46  devcalls/call 142.6  in-call 1852.61 us
+n=    1024  proxy ready->done p10    25.00 p50    27.57 p90    37.51  stage memcpy 0.06 us
+n=    7168  proxy ready->done p10    27.79 p50    31.25 p90    38.11  stage memcpy 0.19 us
+n=   65536  proxy ready->done p10    45.76 p50    51.38 p90    58.82  stage memcpy 1.91 us
+n= 1048576  proxy ready->done p10   380.21 p50   445.66 p90   898.50  stage memcpy 104.22 us
+n= 4456448  proxy ready->done p10  1578.59 p50  1907.46 p90  3023.88  stage memcpy 449.18 us
+n=    7168  proxy after 30 ms idle gap p50   193.15 p90   941.81 (steady p50 45.03)
+```
+
+HEAD, 2 rails:
+
+```
+tbstream perf (host loopback socketpair, 2 rail(s) for wire/proxy, chunk 64 KiB, window set 128 KiB, slot 4352 KiB, iters 2000)
+devop  64B write+read  raw p10 0.72 p50 0.77 us  posix p10 2.37 p50 2.68 us  wrapper overhead/op (p10) 0.83 us
+n=       0  link p10     0.01 p50     0.01  wire p10    14.29 p50    15.79 p90    21.75  devcalls/call 4.0  in-call 16.57 us
+n=    1024  link p10     3.71 p50     3.95  wire p10    16.05 p50    17.74 p90    19.90  devcalls/call 5.0  in-call 17.46 us
+n=    7168  link p10     8.89 p50     9.77  wire p10    22.08 p50    29.02 p90    36.24  devcalls/call 5.0  in-call 28.32 us
+n=   65536  link p10    17.71 p50    20.09  wire p10    26.87 p50    29.96 p90    38.23  devcalls/call 5.0  in-call 30.71 us
+n= 1048576  link p10   201.53 p50   210.08  wire p10   223.35 p50   227.78 p90   238.76  devcalls/call 34.0  in-call 226.38 us
+n= 4456448  link p10  1263.27 p50  1357.01  wire p10  1122.43 p50  1221.24 p90  1419.47  devcalls/call 141.4  in-call 1238.79 us
+n=    1024  proxy ready->done p10    16.11 p50    18.18 p90    22.18  stage memcpy 0.04 us
+n=    7168  proxy ready->done p10    18.46 p50    21.63 p90    28.55  stage memcpy 0.24 us
+n=   65536  proxy ready->done p10    32.59 p50    38.10 p90    46.89  stage memcpy 1.81 us
+n= 1048576  proxy ready->done p10   208.79 p50   286.84 p90   495.29  stage memcpy 108.21 us
+n= 4456448  proxy ready->done p10   861.21 p50   989.59 p90  1853.15  stage memcpy 497.23 us
+n=    7168  proxy after 30 ms idle gap p50    46.06 p90   108.53 (steady p50 23.95)
+```
+
+All six runs per configuration are summarized in the table above. Each run prints p10/p50/p90.
