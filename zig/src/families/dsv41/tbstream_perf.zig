@@ -59,11 +59,12 @@ const Counting = struct {
 };
 
 const Stats = struct {
+    p10: f64,
     p50: f64,
     p90: f64,
     fn of(samples: []u64) Stats {
         std.mem.sort(u64, samples, {}, std.sort.asc(u64));
-        return .{ .p50 = us(samples[samples.len / 2]), .p90 = us(samples[samples.len * 9 / 10]) };
+        return .{ .p10 = us(samples[samples.len / 10]), .p50 = us(samples[samples.len / 2]), .p90 = us(samples[samples.len * 9 / 10]) };
     }
     fn us(ns: u64) f64 {
         return @as(f64, @floatFromInt(ns)) / 1000.0;
@@ -328,17 +329,17 @@ pub fn report(iters: usize) !void {
     defer gpa.free(samples);
     p("tbstream perf (host loopback socketpair, 1 rail, chunk {d} KiB, slot {d} KiB, iters {d})\n", .{ chunk >> 10, slot_bytes >> 10, iters });
     const op = try devop(iters, samples);
-    p("devop  64B write+read  raw p50 {d:.2} us  posix p50 {d:.2} us  wrapper overhead/op {d:.2} us\n", .{ op.raw.p50, op.posix.p50, (op.posix.p50 - op.raw.p50) / 2.0 });
+    p("devop  64B write+read  raw p10 {d:.2} p50 {d:.2} us  posix p10 {d:.2} p50 {d:.2} us  wrapper overhead/op (p10) {d:.2} us\n", .{ op.raw.p10, op.raw.p50, op.posix.p10, op.posix.p50, (op.posix.p10 - op.raw.p10) / 2.0 });
     for ([_]usize{ 0, 1024, 7168, 65536, 1024 * 1024, slot_bytes }) |n| {
         const it = if (n >= 1024 * 1024) @max(iters / 20, 10) else iters;
         const l = try link(n, it, samples);
         const wr = try wireExchange(n, it, samples);
-        p("n={d:>8}  link p50 {d:>8.2} p90 {d:>8.2}  wire p50 {d:>8.2} p90 {d:>8.2}  devcalls/call {d:.1}  in-call {d:.2} us\n", .{ n, l.p50, l.p90, wr.stats.p50, wr.stats.p90, wr.calls, wr.in_call_us });
+        p("n={d:>8}  link p10 {d:>8.2} p50 {d:>8.2}  wire p10 {d:>8.2} p50 {d:>8.2} p90 {d:>8.2}  devcalls/call {d:.1}  in-call {d:.2} us\n", .{ n, l.p10, l.p50, wr.stats.p10, wr.stats.p50, wr.stats.p90, wr.calls, wr.in_call_us });
     }
     for ([_]usize{ 1024, 7168, 65536, 1024 * 1024, slot_bytes }) |n| {
         const it = if (n >= 1024 * 1024) @max(iters / 20, 10) else iters;
         const r = try proxyGather(n, it, 0);
-        p("n={d:>8}  proxy ready->done p50 {d:>8.2} p90 {d:>8.2}  stage memcpy {d:.2} us\n", .{ n, r.stats.p50, r.stats.p90, r.stage_us });
+        p("n={d:>8}  proxy ready->done p10 {d:>8.2} p50 {d:>8.2} p90 {d:>8.2}  stage memcpy {d:.2} us\n", .{ n, r.stats.p10, r.stats.p50, r.stats.p90, r.stage_us });
     }
     const g = try proxyGather(7168, @max(iters / 10, 40), 4);
     p("n=    7168  proxy after 30 ms idle gap p50 {d:>8.2} p90 {d:>8.2} (steady p50 {d:.2})\n", .{ g.gap.?.p50, g.gap.?.p90, g.stats.p50 });

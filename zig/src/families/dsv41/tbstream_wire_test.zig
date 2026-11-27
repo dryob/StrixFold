@@ -353,3 +353,56 @@ test "tbstream: invalid devices and oversized slots fail without I/O" {
     try t.expectError(error.CollectiveFailed, wire.exchange(7, "xx", &rx));
     try t.expectEqual(@as(usize, 0), m.len);
 }
+
+const LateWriter = struct {
+    fd: c.fd_t,
+    delay_ns: u64,
+    fn run(l: *LateWriter) void {
+        pause(l.delay_ns);
+        _ = c.write(l.fd, "late", 4);
+    }
+};
+
+test "tbstream: a driver read that gives up early (EAGAIN, busy_poll budget) retries until data or the deadline" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var sv: [2]c.fd_t = undefined;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &sv) != 0) return error.SocketFailed;
+    defer _ = c.close(sv[1]);
+    // SO_RCVTIMEO makes every blocking read return EAGAIN after 1 ms without data, like a bounded busy-poll spin.
+    const tv: c.timeval = .{ .sec = 0, .usec = 1000 };
+    try t.expectEqual(@as(c_int, 0), c.setsockopt(sv[0], c.SOL.SOCKET, c.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(c.timeval)));
+    var p: Posix = .{ .fd = sv[0] };
+    defer p.device().vtable.close(&p, w.monotonicNs() + std.time.ns_per_s) catch unreachable;
+    var failure: w.Failure = .{};
+    var late: LateWriter = .{ .fd = sv[1], .delay_ns = 30 * std.time.ns_per_ms };
+    const th = try std.Thread.spawn(.{}, LateWriter.run, .{&late});
+    var buf: [4]u8 = undefined;
+    try p.device().readAll(&buf, &failure, w.monotonicNs() + 2 * std.time.ns_per_s);
+    th.join();
+    try t.expectEqualStrings("late", &buf);
+    try failure.status();
+    // With no writer the same early returns still end at the exchange deadline, as Timeout.
+    const start = w.monotonicNs();
+    try t.expectError(error.Timeout, p.device().readAll(&buf, &failure, start + 100 * std.time.ns_per_ms));
+    const took = w.monotonicNs() - start;
+    try t.expect(took >= 100 * std.time.ns_per_ms and took < 600 * std.time.ns_per_ms);
+    try t.expectError(error.Timeout, failure.status());
+}
+
+test "tbstream: the cached per-thread deadline timer still interrupts a blocked read after many operations" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var sv: [2]c.fd_t = undefined;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &sv) != 0) return error.SocketFailed;
+    defer _ = c.close(sv[1]);
+    var p: Posix = .{ .fd = sv[0] };
+    defer p.device().vtable.close(&p, w.monotonicNs() + std.time.ns_per_s) catch unreachable;
+    var failure: w.Failure = .{};
+    var buf: [1]u8 = undefined;
+    for (0..1000) |_| {
+        try t.expectEqual(@as(isize, 1), c.write(sv[1], "x", 1));
+        try p.device().readAll(&buf, &failure, w.monotonicNs() + std.time.ns_per_s);
+    }
+    const start = w.monotonicNs();
+    try t.expectError(error.Timeout, p.device().readAll(&buf, &failure, start + 50 * std.time.ns_per_ms));
+    try t.expect(w.monotonicNs() - start < 500 * std.time.ns_per_ms);
+}
