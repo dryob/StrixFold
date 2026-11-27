@@ -382,7 +382,11 @@ pub const Model = struct {
             var plan: [512]u8 = undefined;
             const id = try m.identity(o, &plan);
             m.plan_text = try a.dupe(u8, id.plan);
-            m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
+            const tbstream = if (std.c.getenv("TF_COLL_KIND")) |kind| std.mem.eql(u8, std.mem.span(kind), "tbstream") else false;
+            m.coll = if (tbstream)
+                if (gpu.backend == .hip) try @import("tbstream_proxy.zig").open(gpa, io, ctx, m.kit, &m.fan, &id) else return error.UnsupportedWorld
+            else
+                try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
             m.coll = m.nccl.coll();

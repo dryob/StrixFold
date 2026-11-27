@@ -40,6 +40,7 @@ test {
     _ = @import("rdma_proxy.zig");
     _ = @import("tbstream_control.zig");
     _ = @import("tbstream_wire_test.zig");
+    _ = @import("tbstream_proxy_test.zig");
     _ = @import("fan.zig");
     _ = @import("config.zig");
     _ = @import("plan.zig");

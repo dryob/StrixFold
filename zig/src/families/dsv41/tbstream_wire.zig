@@ -208,26 +208,40 @@ pub const Wire = struct {
         }
     }
 
-    pub fn exchange(w: *Wire, site: u32, tx: []const u8, rx: []u8) Error!void {
+    pub fn begin(w: *Wire, tx_len: usize, rx_len: usize) Error!void {
         try w.check();
         if (w.state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null)
             return w.failure.poison(error.CollectiveFailed);
-        defer _ = w.state.fetchAnd(2, .release);
-        if (tx.len != rx.len or tx.len > w.settings.slot_bytes or w.seq == std.math.maxInt(u64))
+        if (tx_len != rx_len or tx_len > w.settings.slot_bytes or w.seq == std.math.maxInt(u64)) {
+            w.end();
             return w.failure.poison(error.CollectiveFailed);
-        w.seq += 1;
-        const until = monotonicNs() + w.settings.deadline_ms * std.time.ns_per_ms;
-        for (w.devices, 0..) |d, rail| {
-            const h = w.header(site, tx.len, rail);
-            var peer: [header_bytes]u8 = undefined;
-            try w.transfer(d, &h, &peer, until);
-            if (!std.mem.eql(u8, &h, &peer)) return w.failure.poison(error.Mismatch);
-            var offset: usize = rail * w.settings.chunk_bytes;
-            while (offset < tx.len) : (offset += w.devices.len * w.settings.chunk_bytes) {
-                const n = @min(w.settings.chunk_bytes, tx.len - offset);
-                try w.transfer(d, tx[offset..][0..n], rx[offset..][0..n], until);
-            }
         }
+        w.seq += 1;
+    }
+
+    pub fn end(w: *Wire) void {
+        _ = w.state.fetchAnd(2, .release);
+    }
+
+    /// Called by the sequence owner, or its single persistent worker for this rail.
+    pub fn exchangeRail(w: *Wire, site: u32, tx: []const u8, rx: []u8, rail: usize, active: usize, until: u64) Error!void {
+        const d = w.devices[rail];
+        const h = w.header(site, tx.len, rail);
+        var peer: [header_bytes]u8 = undefined;
+        try w.transfer(d, &h, &peer, until);
+        if (!std.mem.eql(u8, &h, &peer)) return w.failure.poison(error.Mismatch);
+        var offset: usize = rail * w.settings.chunk_bytes;
+        while (offset < tx.len) : (offset += active * w.settings.chunk_bytes) {
+            const n = @min(w.settings.chunk_bytes, tx.len - offset);
+            try w.transfer(d, tx[offset..][0..n], rx[offset..][0..n], until);
+        }
+    }
+
+    pub fn exchange(w: *Wire, site: u32, tx: []const u8, rx: []u8) Error!void {
+        try w.begin(tx.len, rx.len);
+        defer w.end();
+        const until = monotonicNs() + w.settings.deadline_ms * std.time.ns_per_ms;
+        for (0..w.devices.len) |rail| try w.exchangeRail(site, tx, rx, rail, w.devices.len, until);
         try w.failure.check(until);
     }
 
