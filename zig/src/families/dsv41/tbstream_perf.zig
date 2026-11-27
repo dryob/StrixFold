@@ -1,7 +1,7 @@
 //! Host-only timing breakdown of one tbstream all_gather over socketpair "rails" (no USB4 device, no GPU).
 //!
 //! Run: `zig run -OReleaseFast -lc zig/src/families/dsv41/tbstream_perf.zig` (or `tools/zig/tbstream_perf.sh`).
-//! Env: TBS_PERF_ITERS (default 2000). Each section prints p50/p90 in microseconds.
+//! Env: TBS_PERF_ITERS (default 2000), TBS_PERF_WINDOW_KIB (default 128). Sections print p10/p50/p90 in microseconds.
 //!   link     raw read/write ping-pong on the same socketpair: the loopback floor for one exchange.
 //!   devop    one Posix device write+read of 64 B that never blocks vs raw write+read: wrapper syscalls.
 //!   wire     Wire.exchange on both ranks (handshake + chunks), with device-call counts and in-call time.
@@ -20,8 +20,13 @@ const slot_bytes = 4352 * 1024;
 const nslot = 8;
 const devices_one = "/dev/tbstream0";
 
+/// Pipelining window per rail (TBS_PERF_WINDOW_KIB, default two chunks like TF_TBS_WINDOW_KIB; 0 alternates).
+var window_bytes: usize = 2 * chunk;
+
 fn settings(ms: u64) wire.Settings {
-    return .{ .devices = devices_one, .rails = 1, .chunk_bytes = chunk, .slot_bytes = slot_bytes, .slots = nslot, .deadline_ms = ms };
+    var s: wire.Settings = .{ .devices = devices_one, .rails = 1, .chunk_bytes = chunk, .slot_bytes = slot_bytes, .slots = nslot, .deadline_ms = ms };
+    if (@hasField(wire.Settings, "window_bytes")) s.window_bytes = window_bytes;
+    return s;
 }
 
 /// Wraps a device and accounts calls and in-call time for one rank's single rail thread.
@@ -336,7 +341,7 @@ pub fn report(iters: usize) !void {
     const gpa = std.heap.page_allocator;
     const samples = try gpa.alloc(u64, iters);
     defer gpa.free(samples);
-    p("tbstream perf (host loopback socketpair, 1 rail, chunk {d} KiB, slot {d} KiB, iters {d})\n", .{ chunk >> 10, slot_bytes >> 10, iters });
+    p("tbstream perf (host loopback socketpair, 1 rail, chunk {d} KiB, window {d} KiB, slot {d} KiB, iters {d})\n", .{ chunk >> 10, window_bytes >> 10, slot_bytes >> 10, iters });
     const op = try devop(iters, samples);
     p("devop  64B write+read  raw p10 {d:.2} p50 {d:.2} us  posix p10 {d:.2} p50 {d:.2} us  wrapper overhead/op (p10) {d:.2} us\n", .{ op.raw.p10, op.raw.p50, op.posix.p10, op.posix.p50, (op.posix.p10 - op.raw.p10) / 2.0 });
     for ([_]usize{ 0, 1024, 7168, 65536, 1024 * 1024, slot_bytes }) |n| {
@@ -357,6 +362,7 @@ pub fn report(iters: usize) !void {
 pub fn main() !void {
     var iters: usize = 2000;
     if (c.getenv("TBS_PERF_ITERS")) |v| iters = try std.fmt.parseInt(usize, std.mem.span(v), 10);
+    if (c.getenv("TBS_PERF_WINDOW_KIB")) |v| window_bytes = 1024 * try std.fmt.parseInt(usize, std.mem.span(v), 10);
     try report(@max(iters, 40));
 }
 
