@@ -529,6 +529,10 @@ pub fn openHost(gpa: std.mem.Allocator, d: *const gpu.Driver, rank: u32, se: Ses
 /// coll.Open for HIP builds: TF_COLL_KIND=host (default), proxy (tcp_proxy.zig) or rdma (rdma_proxy.zig), with the kit.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: ?*const coll.Kit, fan: *const Fan, id: *const coll.Identity) anyerror!coll.Coll {
     const kind = if (c.getenv("TF_COLL_KIND")) |v| std.mem.span(v) else "host";
+    if (std.mem.eql(u8, kind, "tbstream")) {
+        if (gpu.backend == .hip) return @import("tbstream_proxy.zig").open(gpa, io, ctx, kit, fan, id);
+        return error.UnsupportedWorld;
+    }
     const proxy = std.mem.eql(u8, kind, "proxy");
     if (proxy or std.mem.eql(u8, kind, "rdma")) {
         const k = kit orelse return error.ProxyNeedsKit;

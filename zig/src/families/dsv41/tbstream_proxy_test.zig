@@ -9,7 +9,6 @@ const coll = @import("coll.zig");
 const Gather = @import("tbstream_gather.zig").Gather;
 const t = std.testing;
 const c = std.c;
-
 const slot_bytes = 8192;
 const nslot = 4;
 const Rank = struct {
@@ -144,6 +143,7 @@ const HostGpu = struct {
     r: *Rank,
     q: u64 = 0,
     capture: bool = false,
+    all_gather: bool = false,
     g: Gather = undefined,
     err: ?coll.Error = null,
     send: []u8 = &.{},
@@ -189,6 +189,12 @@ const HostGpu = struct {
     fn run(h: *HostGpu) void {
         var collective = h.g.collective();
         collective.timer = &h.timer;
+        if (h.all_gather) {
+            collective.allGather(.at(.round_head, 3), @intFromPtr(h.send.ptr), @intFromPtr(h.recv.ptr), h.send.len, .u8, stream()) catch |err| {
+                h.err = err;
+            };
+            return;
+        }
         const pending = collective.gatherBegin(.at(.prompt_head, 3), @intFromPtr(h.send.ptr), @intFromPtr(h.recv.ptr), h.send.len, .u8, stream()) catch |err| {
             h.err = err;
             return;
@@ -223,6 +229,54 @@ test "tbstream proxy: Coll prompt_gather segments beyond a slot in rank order an
         try t.expectEqual(@as(u64, 4), host.q);
         try t.expect(host.g.collective().capturable);
         try t.expectEqual(@as(u64, 1), host.timer.rounds.calls[@backingInt(coll.Timer.Kind.prompt_gather)]);
+    }
+}
+
+test "tbstream proxy: Coll allGather covers zero, odd and full slots with capture refusal and sticky errors" {
+    var f: Fixture = .{};
+    try f.start(2000);
+    defer f.close();
+    var send: [2][slot_bytes + 1]u8 = undefined;
+    var recv: [2][2 * (slot_bytes + 1)]u8 = undefined;
+    var h: [2]HostGpu = .{ .{ .r = &f.ranks[0], .all_gather = true }, .{ .r = &f.ranks[1], .all_gather = true } };
+    for (&h, 0..) |*host, rank| {
+        host.init(@intCast(rank));
+        host.capture = true;
+        for (&send[rank], 0..) |*b, i| b.* = pattern(43, rank, i);
+    }
+    for ([_]usize{ 0, 1, 3, 1024, 1025, slot_bytes }) |n| {
+        for (&h, 0..) |*host, rank| {
+            host.send = send[rank][0..n];
+            host.recv = recv[rank][0 .. 2 * n];
+        }
+        const th = try std.Thread.spawn(.{}, HostGpu.run, .{&h[1]});
+        h[0].run();
+        th.join();
+        for (&h, 0..) |*host, rank| {
+            try t.expectEqual(null, host.err);
+            try t.expectEqualSlices(u8, send[0][0..n], recv[rank][0..n]);
+            try t.expectEqualSlices(u8, send[1][0..n], recv[rank][n .. 2 * n]);
+        }
+    }
+    for (&h) |*host| {
+        try t.expectEqual(@as(u64, 5), host.q);
+        try t.expectEqual(@as(u64, 6), host.timer.rounds.calls[@backingInt(coll.Timer.Kind.all_gather)]);
+    }
+    // A slot-sized captured call is valid; oversized capture fails before staging anything.
+    for (&h, 0..) |*host, rank| {
+        host.send = &send[rank];
+        host.recv = &recv[rank];
+    }
+    const th = try std.Thread.spawn(.{}, HostGpu.run, .{&h[1]});
+    h[0].run();
+    th.join();
+    for (&h) |*host| {
+        try t.expectEqual(error.CollectiveFailed, host.err.?);
+        try t.expectEqual(@as(u64, 5), host.q);
+        var collective = host.g.collective();
+        collective.abort(.shutdown);
+        try t.expectError(error.CollectiveFailed, collective.check());
+        try t.expectError(error.CollectiveFailed, collective.allGather(.at(.test_only, 0), 0, 0, 0, .u8, HostGpu.stream()));
     }
 }
 
