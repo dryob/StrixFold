@@ -112,7 +112,11 @@ The operation budget covers header and payload of an exchange, not a fresh budge
 per short syscall or rail. Timeout latches `Timeout`; abort latches `Aborted` only
 if no earlier error exists. All subsequent calls return that same first error.
 EOF and closed/reset peer map to `PeerLost`; a valid but different header maps to
-`Mismatch`; other I/O/setup errors map to `CollectiveFailed`. EINTR is internal.
+`Mismatch`; other I/O/setup errors map to `CollectiveFailed`. EINTR is internal, and so are
+EAGAIN/ETIMEDOUT from a driver read or write that gave up waiting without progress (busy_poll spin budget,
+receive timeout): they retry until the exchange deadline, so only that deadline or abort ends an operation.
+Each I/O thread keeps one deadline timer armed per operation and disarmed after it (deleted when the thread's
+loop exits) instead of creating and deleting one per syscall.
 Driver EIO is a device fault, not proof of an orderly peer close. Writes block
 and consume only newly generated SIGPIPE on their own thread, preserving the
 process handler and any signal that was already pending.

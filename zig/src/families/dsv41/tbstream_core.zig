@@ -2,6 +2,7 @@
 const std = @import("std");
 const wire = @import("tbstream_wire.zig");
 const slots = @import("tbstream_slots.zig");
+const device = @import("tbstream_device.zig");
 const c = std.c;
 pub const Shared = slots.Shared;
 
@@ -41,6 +42,7 @@ pub const Engine = struct {
     fn runRail(e: *Engine, i: usize) void {
         const worker = &e.workers[i];
         defer worker.exited.store(true, .release);
+        defer device.releaseThread();
         var prior: u64 = 0;
         var idle: u64 = 0;
         while (!e.stopping.load(.acquire)) {
