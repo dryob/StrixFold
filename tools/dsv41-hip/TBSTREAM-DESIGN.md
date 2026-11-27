@@ -61,8 +61,12 @@ at those offsets. Zero-byte calls still exchange a header on each rail.
 
 Every active rail first exchanges a fixed little-endian header: magic/version,
 epoch, sequence, total byte length, site, rail index/count and chunk size. The
-expected header is compared byte-for-byte before any payload on that rail. It
-therefore detects stale sessions, wrong calls and swapped rails. Payload is opaque
+expected header is compared byte-for-byte before any payload on that rail is
+accepted. It therefore detects stale sessions, wrong calls and swapped rails.
+Wire version 2 sends the header in the same gather write as the rail's first
+chunk (one round trip per small exchange instead of two). Rank 1 reads and checks
+rank 0's header before reading anything else; on a difference it answers with
+only its own header, so both ranks compare the same pair and report `Mismatch`. Payload is opaque
 and byte-exact; there is no payload checksum beyond the driver's link integrity.
 A bounded chunk uses rank-ordered send/receive (rank 0 writes then reads, rank 1
 reads then writes), avoiding both endpoints filling their TX queues at once.

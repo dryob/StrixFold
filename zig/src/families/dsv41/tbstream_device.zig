@@ -176,7 +176,7 @@ pub const Posix = struct {
         return .{ .ptr = p, .vtable = &vtable };
     }
 
-    const vtable: wire.Device.VTable = .{ .read = read, .write = write, .close = close };
+    const vtable: wire.Device.VTable = .{ .read = read, .write = write, .close = close, .write2 = write2 };
 
     fn read(ptr: *anyopaque, bytes: []u8, f: *wire.Failure, until: u64) wire.IoError!usize {
         const p: *Posix = @ptrCast(@alignCast(ptr));
@@ -195,6 +195,20 @@ pub const Posix = struct {
         defer wake.stop();
         const mask = try PipeMask.start();
         const n = c.write(p.fd, bytes.ptr, bytes.len);
+        const e = std.posix.errno(n);
+        mask.stop(n < 0 and e == .PIPE);
+        try f.check(until);
+        if (n < 0) return ioError(e);
+        return @intCast(n);
+    }
+
+    fn write2(ptr: *anyopaque, head: []const u8, body: []const u8, f: *wire.Failure, until: u64) wire.IoError!usize {
+        const p: *Posix = @ptrCast(@alignCast(ptr));
+        const wake = try Wake.start(f, until);
+        defer wake.stop();
+        const mask = try PipeMask.start();
+        const iov = [_]c.iovec_const{ .{ .base = head.ptr, .len = head.len }, .{ .base = body.ptr, .len = body.len } };
+        const n = c.writev(p.fd, &iov, if (body.len == 0) 1 else 2);
         const e = std.posix.errno(n);
         mask.stop(n < 0 and e == .PIPE);
         try f.check(until);

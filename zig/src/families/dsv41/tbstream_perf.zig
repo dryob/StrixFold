@@ -33,7 +33,16 @@ const Counting = struct {
     fn device(k: *Counting) wire.Device {
         return .{ .ptr = k, .vtable = &vtable };
     }
-    const vtable: wire.Device.VTable = .{ .read = read, .write = write, .close = close };
+    const vtable: wire.Device.VTable = .{ .read = read, .write = write, .close = close, .write2 = write2 };
+    fn write2(ptr: *anyopaque, h: []const u8, b: []const u8, f: *wire.Failure, until: u64) wire.IoError!usize {
+        const k: *Counting = @ptrCast(@alignCast(ptr));
+        const t0 = wire.monotonicNs();
+        defer {
+            k.calls += 1;
+            k.ns += wire.monotonicNs() - t0;
+        }
+        return k.inner.vtable.write2.?(k.inner.ptr, h, b, f, until);
+    }
     fn read(ptr: *anyopaque, b: []u8, f: *wire.Failure, until: u64) wire.IoError!usize {
         const k: *Counting = @ptrCast(@alignCast(ptr));
         const t0 = wire.monotonicNs();

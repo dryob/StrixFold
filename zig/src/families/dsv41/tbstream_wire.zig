@@ -4,7 +4,8 @@ const std = @import("std");
 pub const Error = error{ PeerLost, Timeout, Mismatch, Aborted, CollectiveFailed };
 pub const IoError = Error || error{Interrupted};
 pub const max_rails = 4;
-pub const version = 1;
+/// 2: the header travels with each rail's first chunk (no separate header round trip).
+pub const version = 2;
 pub const header_bytes = 64;
 
 pub fn monotonicNs() u64 {
@@ -54,7 +55,32 @@ pub const Device = struct {
         read: *const fn (*anyopaque, []u8, *Failure, u64) IoError!usize,
         write: *const fn (*anyopaque, []const u8, *Failure, u64) IoError!usize,
         close: *const fn (*anyopaque, u64) Error!void,
+        /// Optional gather write of `head` then `body` in one call (writev); returns total bytes taken from both.
+        write2: ?*const fn (*anyopaque, []const u8, []const u8, *Failure, u64) IoError!usize = null,
     };
+
+    /// Writes `head` then `body` exactly, in one device call when the device supports gather writes.
+    pub fn writeAll2(d: Device, head: []const u8, body: []const u8, f: *Failure, until: u64) Error!void {
+        const both = d.vtable.write2 orelse {
+            try d.writeAll(head, f, until);
+            return d.writeAll(body, f, until);
+        };
+        var off: usize = 0;
+        const total = head.len + body.len;
+        while (off < head.len) {
+            try f.check(until);
+            const n = both(d.ptr, head[off..], body, f, until) catch |e| {
+                switch (e) {
+                    error.Interrupted => continue,
+                    else => |err| return f.poison(err),
+                }
+            };
+            if (n == 0) return f.poison(error.PeerLost);
+            if (n > total - off) return f.poison(error.CollectiveFailed);
+            off += n;
+        }
+        return d.writeAll(body[off - head.len ..], f, until);
+    }
 
     pub fn readAll(d: Device, bytes: []u8, f: *Failure, until: u64) Error!void {
         var off: usize = 0;
@@ -229,9 +255,27 @@ pub const Wire = struct {
         const d = w.devices[rail];
         const h = w.header(site, tx.len, rail);
         var peer: [header_bytes]u8 = undefined;
-        try w.transfer(d, &h, &peer, until);
-        if (!std.mem.eql(u8, &h, &peer)) return w.failure.poison(error.Mismatch);
+        // The header travels with this rail's first chunk: one round trip, not a header round trip first. Rank 1
+        // reads the header before anything else and on a difference still answers with its own header (never its
+        // payload), so both ranks compare the same two headers and both report Mismatch before payload is accepted.
         var offset: usize = rail * w.settings.chunk_bytes;
+        const lead = @min(offset, tx.len);
+        const first = @min(w.settings.chunk_bytes, tx.len - lead);
+        if (w.rank == 0) {
+            try d.writeAll2(&h, tx[lead..][0..first], &w.failure, until);
+            try d.readAll(&peer, &w.failure, until);
+            if (!std.mem.eql(u8, &h, &peer)) return w.failure.poison(error.Mismatch);
+            try d.readAll(rx[lead..][0..first], &w.failure, until);
+        } else {
+            try d.readAll(&peer, &w.failure, until);
+            if (!std.mem.eql(u8, &h, &peer)) {
+                try d.writeAll(&h, &w.failure, until);
+                return w.failure.poison(error.Mismatch);
+            }
+            try d.readAll(rx[lead..][0..first], &w.failure, until);
+            try d.writeAll2(&h, tx[lead..][0..first], &w.failure, until);
+        }
+        offset += active * w.settings.chunk_bytes;
         while (offset < tx.len) : (offset += active * w.settings.chunk_bytes) {
             const n = @min(w.settings.chunk_bytes, tx.len - offset);
             try w.transfer(d, tx[offset..][0..n], rx[offset..][0..n], until);
