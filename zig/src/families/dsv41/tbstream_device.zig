@@ -1,6 +1,7 @@
 //! Linux blocking I/O with thread-targeted timer interrupts; no device polling or nonblocking mode.
-//! A driver that returns before data arrives (busy_poll's spin budget, a receive timeout) is retried against the
-//! exchange's own deadline rather than failing: only `until` and the shared failure word end an operation.
+//! With driver busy_poll/rx_busy_poll the stream driver spins until data or `signal_pending()` and then returns
+//! -ERESTARTSYS; the repeating per-thread timer signal turns that into EINTR, which is retried against the exchange
+//! deadline. EAGAIN/ETIMEDOUT are also retried, defensively: the trial driver's blocking read/write never return them.
 const std = @import("std");
 const wire = @import("tbstream_wire.zig");
 const c = std.c;
@@ -104,7 +105,8 @@ const Wake = struct {
 
 fn ioError(e: c.E) wire.IoError {
     return switch (e) {
-        // No progress before the driver gave up waiting (busy_poll budget, receive timeout): retry until `until`.
+        // EINTR: the timer signal ended a blocking or busy-poll wait. EAGAIN/ETIMEDOUT: defensive only (the trial
+        // stream driver returns them only for O_NONBLOCK and open waits); all retry until `until` or abort.
         .INTR, .AGAIN, .TIMEDOUT => error.Interrupted,
         .PIPE, .CONNRESET, .NODEV, .NXIO, .NODATA => error.PeerLost,
         else => error.CollectiveFailed,

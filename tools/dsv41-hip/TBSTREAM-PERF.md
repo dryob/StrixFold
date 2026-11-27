@@ -86,7 +86,7 @@ Row `calls` is device calls per exchange on rank 0. Row `wrap` is the per-syscal
 
 | commit | change | effect on the breakdown |
 |---|---|---|
-| `cc40f2c` | Each I/O thread keeps one deadline timer, armed per operation and disarmed after it, instead of `timer_create`/`timer_delete` per syscall. The signal mask is touched only if the thread blocks the signal, and SIGPIPE is drained only after EPIPE. Driver `EAGAIN`/`ETIMEDOUT` now retries until the exchange deadline instead of poisoning `Timeout`. | wrapper 1.4 → 0.7 µs/op; busy_poll-compatible deadline (below) |
+| `cc40f2c` | Each I/O thread keeps one deadline timer, armed per operation and disarmed after it, instead of `timer_create`/`timer_delete` per syscall. The signal mask is touched only if the thread blocks the signal, and SIGPIPE is drained only after EPIPE. Driver `EAGAIN`/`ETIMEDOUT` now retries until the exchange deadline instead of poisoning `Timeout`; this is defensive only, because the trial driver's blocking I/O never returns them (see below). | wrapper 1.4 → 0.7 µs/op; not the reason busy_poll works (below) |
 | `af7779d` | Wire v2: each rail's 64 B header goes out in the same `writev` as its first chunk. Rank 1 checks rank 0's header before reading payload, and on a difference it answers with only its header, so both ranks still report `Mismatch` before any payload is accepted. | one RTT less per small gather; 4 → 3 device calls |
 | `0928349` | A one-chunk gather runs in the slot owner itself, with no worker handoff. The owner and workers spin 250 ms (was 20 ms) before sleeping, and `PR_SET_TIMERSLACK` is 1 µs. | proxy 7 KiB 41 → 15 µs; after a 30 ms gap 187 → 32 µs |
 | `efcfcc3` | Chunk pipelining per rail: a rank writes up to `TF_TBS_WINDOW_KIB` (default 2 chunks; `0` restores alternation) ahead of what it has read, so both directions stay on the link. The window is part of the handshake identity. | 4.25 MiB proxy 3.4 → 1.3 ms (1 rail), 1.9 → 1.1 ms (2 rails) |
@@ -94,41 +94,70 @@ Row `calls` is device calls per exchange on rank 0. Row `wrap` is the per-syscal
 
 The byte layout, chunk→rail assignment, error mapping (`PeerLost`/`Mismatch`/`Aborted`/`CollectiveFailed`),
 first-error poison, Pair arbitration, and close/teardown bounds are unchanged. Every existing fixture still
-passes. New tests cover: an EAGAIN-returning read retried until data arrives and then until the deadline; the
+passes. New tests cover: an EAGAIN-returning read (defensive path) retried until data arrives and then until the deadline; the
 cached timer still interrupting a blocked read after 1000 operations; a one-chunk gather taking at most one write
 and one read set per rank; pipelined reconstruction on 1–4 rails with windows 2 KiB and 5 KiB; window
 env/validation/handshake; and rail 0 having no worker.
 
 ## Deadline that coexists with busy_poll
 
-Observed: StrixFold with `busy_poll=1` → rank 1 `error: Timeout`; pingpong under the same setting is fine.
-A likely cause, found by reading the code and not yet confirmed on hardware: before this change `ioError`
-mapped `ETIMEDOUT` straight to `error.Timeout`, which poisons the wire, and mapped `EAGAIN` to
-`CollectiveFailed`. A busy-polling driver read that returns after its spin budget would fail the whole
-collective at once, even though the 2000 ms exchange deadline was far away. Now both errnos are `Interrupted`: `readAll`/`writeAll` check the shared failure word and `until`,
-then retry, so only the exchange deadline or an abort can end an operation. The repeating 10 ms per-thread timer
-signal stays armed during each call. A driver spin loop that checks `signal_pending()` still returns EINTR on
-abort or deadline. **Not proven on hardware:** if the driver's busy-poll loop ignores pending signals and never
-returns, userspace cannot bound it. The real-machine run below must check for that. The rank log must also show
-whether the Timeout came from `ETIMEDOUT`; if it still occurs, capture `strace -f -e trace=read,write -T` on
-rank 1.
+Mechanism (from the trial kernel's `linux-drivers-thunderbolt/stream.c`, sha256 2cfedd16…, the driver actually
+built on S1/Z13): with `busy_poll` or `rx_busy_poll`, read (lines 1354–1357) and write (lines 1512–1515) spin with
+`if (signal_pending(current)) return -ERESTARTSYS; cond_resched();` and have no spin limit; only a signal ends the
+wait. The backend already arms a repeating 10 ms thread-targeted timer signal around every blocking call, so the
+spin returns -ERESTARTSYS, userspace sees EINTR, and `readAll`/`writeAll` check the shared failure word and
+`until` and retry. Base `7bdf2b9` already did this, so its deadline already coexisted with busy_poll. `pingpong.c`
+relies on the same EINTR path: any other errno exits 5 (lines 153–158), and `kn-bp-1024` exited 0 on both ends.
 
-## Expected effect on the real link
+The `EAGAIN`/`ETIMEDOUT` → retry mapping added in `cc40f2c` is defensive only. In this driver EAGAIN comes back only
+with nowait/O_NONBLOCK (lines 1288, 1351, 1509), which this backend never sets, and ETIMEDOUT only when open waits
+longer than `open_timeout_ms` (default 30 s, lines 1607, 1643) for the peer. Neither path is reachable from the
+backend's blocking read/write, so this change is not why busy_poll now works.
 
-Per small all_gather (decode, about 94 per round), removed: one full RTT (header round trip, 9–18 µs), about
-3 µs of timer create/delete and mask syscalls (more on the real driver, where each signal setup is also a kernel
-entry), and a thread handoff. Also removed: the 50 µs nanosleep plus timer slack, which applied whenever more than
-20 ms passed since the previous gather (round boundaries, sampling, HTTP). The host shows proxy 7 KiB going from
-41 to 15 µs, and from 187 to 32 µs after an idle gap. The measured 179–281 µs on 1 rail and 152–197 µs on 2 rails
-also contain GPU `coll.stage`/`coll.collect` launch and poll latency, which TCP (89 µs) pays too and this host
-cannot measure. ≤ 40 µs is therefore a target to check with `COLL_TIME=sync`, not a host result. With 2 rails,
-small gathers still use rail 0 only, as before, so the 2-rail gain on small messages comes from these same fixes.
+Why the earlier `busy_poll=1` run gave rank 1 `Timeout` is not established. One possible explanation, not proven:
+the driver state at the time. A runtime `teardown_reset=N` does not cancel a reset that is already queued, and a
+later hop teardown hung (t_2af24bc9). With boot-time `teardown_reset=0`, `b8c4efa` ran 1 rail with `busy_poll=1`
+and no Timeout (below).
 
-prompt_gather (88 per prefill pass, up to a full 4.25 MiB slot): pipelining keeps both directions on the link,
-where before each 64 KiB chunk waited for the peer's chunk. On loopback, a 4.25 MiB wire exchange drops from
-2.6 ms to 1.0 ms on 1 rail and from 2.7 ms to 1.2 ms on 2 rails. Expect the 2-rail 22.4 ms per prompt_gather to
-move toward the bandwidth floor for its bytes over 2 × 8.9 Gb/s. Its other per-slot overheads are reduced the same
-way as for decode.
+## Real-link results for `b8c4efa`（操作者，03:30–03:50，boot-time `teardown_reset=0`）
+
+Logs: `~/.hermes/ops/usb4-overnight-20261127/logs/trial-20261128/tbstream-v2-*`. Baseline rows are `7bdf2b9`/earlier
+packages from the same trial.
+
+| config | code tok/s | prose tok/s | prefill tok/s | all_gather per call (`COLL_TIME=sync`) | prompt_gather per call |
+|---|---|---|---|---|---|
+| 1 rail, base | 57 | 33 | 403 | 179–281 µs | 37.4 ms |
+| 1 rail, `b8c4efa` | 63.0–63.5 | 35.7–36.0 | 638–640 | 134–196 µs (most frequent 133.6, 138.2) | 19.8–19.9 ms |
+| 1 rail, `b8c4efa`, `busy_poll=1` | 64.5–65.2 | 36.3–36.5 | 692–696 | not measured | not measured |
+| 2 rail, base (package 6d0a03b) | 63.0–64.0 | 34.6–35.4 | 573–579 | 152–197 µs | 22.4 ms |
+| 2 rail, `b8c4efa` | not measured | — | — | — | — |
+| single-link TCP | 66 | 37 | 1,100 | 89 µs | 8.85 ms |
+
+- **≤ 40 µs per all_gather is not reached.** On 1 rail the per-call time fell 179–281 → 134–196 µs (about 45 µs at
+  the low end) and is still above TCP's 89 µs.
+- prompt_gather per call halved (37.4 → 19.9 ms), still about 2.2× TCP's 8.85 ms.
+- `busy_poll=1`: no Timeout, rank logs without errors, and the fastest decode of the tbstream runs.
+- 2 rail was not measured on `b8c4efa`: in that boot link B had a lane-bonding failure, `tbstream2` itself failed
+  pingpong and bulk transfer (S1 NHI config space timeout), and rank 1 got `Timeout` while connecting. That is a
+  driver or hardware fault, not this backend.
+
+## Expected vs measured on the real link
+
+| item | expected (host loopback) | measured (1 rail, real link) |
+|---|---|---|
+| small all_gather | proxy 7 KiB 41 → 15 µs; after an idle gap 187 → 32 µs | 179–281 → 134–196 µs per call; ≤ 40 µs not reached |
+| prompt_gather (4.25 MiB) | wire exchange 2.6 → 1.0 ms | 37.4 → 19.9 ms per call |
+| busy_poll | must not Timeout | no Timeout; code 64.5–65.2 |
+
+Removed per small all_gather: one header round trip (9–18 µs on the link), timer create/delete and mask syscalls,
+a thread handoff, and the 50 µs nanosleep after an idle gap. The host-predicted saving (about 25 µs, more after
+an idle gap) is close to the measured drop at the low end (about 45 µs). The remaining 134+ µs on the real link is
+mostly outside what the host tool measures: GPU `coll.stage`/`coll.collect` launch and poll latency (TCP pays this
+too) and the driver's per-syscall cost. Getting near 40 µs needs that latency measured on hardware first; more
+host-side trimming cannot get there. With 2 rails, small gathers still use rail 0 only.
+
+prompt_gather: pipelining keeps both directions on the link. The real link halved the time per call, but it is still
+well above the bandwidth floor for its bytes, so per-slot overheads other than the wire dominate there as well.
 
 Cost: after any gather, the slot owner (pinned to `COLL_PROXY_CPU`) and each rail-1.. worker spin for up to
 250 ms before they start sleeping. During serving that is one core per rail on each rank.
@@ -153,7 +182,8 @@ COLL_TIME=sync  GRAPHS=0                      # 量 all_gather / prompt_gather �
 573–579，all_gather 152–197 µs，prompt_gather 22.4 ms）：
 
 1. 驅動預設值（`busy_poll=0`）：本分支的基本改善。
-2. 兩端 `busy_poll=1`：deadline 修正的驗收。預期不再出現 rank1 `Timeout`；若仍有，附 rank1 log 與上述 strace。
+2. 兩端 `busy_poll=1`：1 rail 已在 `b8c4efa` 驗過沒有 Timeout；2 rail 要再確認。若出現 rank1 `Timeout`，附 rank1 log 與
+   `strace -f -e trace=read,write -T`，並記錄當次開機的 `teardown_reset` 與 driver 狀態。
 3. 兩端 `rx_busy_poll=1`（`busy_poll=0`）：pingpong 9.9 µs。
 4. `TBS_WINDOW_KIB=0`：只關閉管線化，用來區分 prompt_gather 的改善來源；`TBS_WINDOW_KIB=256` 看視窗加大的效果。
    視窗必須小於一個方向的 in-flight 容量（本端 TX ring＋對端 RX ring，ring_size 1024）。若出現雙端都卡在

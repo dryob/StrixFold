@@ -376,12 +376,13 @@ const LateWriter = struct {
     }
 };
 
-test "tbstream: a driver read that gives up early (EAGAIN, busy_poll budget) retries until data or the deadline" {
+test "tbstream: a read returning EAGAIN without data (defensive) retries until data or the deadline" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var sv: [2]c.fd_t = undefined;
     if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &sv) != 0) return error.SocketFailed;
     defer _ = c.close(sv[1]);
-    // SO_RCVTIMEO makes every blocking read return EAGAIN after 1 ms without data, like a bounded busy-poll spin.
+    // SO_RCVTIMEO makes every blocking read return EAGAIN after 1 ms without data. The trial stream driver never does
+    // this for blocking I/O; the test only pins the defensive retry path.
     const tv: c.timeval = .{ .sec = 0, .usec = 1000 };
     try t.expectEqual(@as(c_int, 0), c.setsockopt(sv[0], c.SOL.SOCKET, c.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(c.timeval)));
     var p: Posix = .{ .fd = sv[0] };
