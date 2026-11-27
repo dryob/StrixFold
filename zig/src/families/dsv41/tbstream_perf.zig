@@ -1,7 +1,7 @@
 //! Host-only timing breakdown of one tbstream all_gather over socketpair "rails" (no USB4 device, no GPU).
 //!
 //! Run: `zig run -OReleaseFast -lc zig/src/families/dsv41/tbstream_perf.zig` (or `tools/zig/tbstream_perf.sh`).
-//! Env: TBS_PERF_ITERS (default 2000), TBS_PERF_WINDOW_KIB (default 128). Sections print p10/p50/p90 in microseconds.
+//! Env: TBS_PERF_ITERS (default 2000), TBS_PERF_RAILS (1 or 2, default 1), TBS_PERF_WINDOW_KIB (default 128). Sections print p10/p50/p90 in microseconds.
 //!   link     raw read/write ping-pong on the same socketpair: the loopback floor for one exchange.
 //!   devop    one Posix device write+read of 64 B that never blocks vs raw write+read: wrapper syscalls.
 //!   wire     Wire.exchange on both ranks (handshake + chunks), with device-call counts and in-call time.
@@ -18,13 +18,15 @@ const c = std.c;
 const chunk = 64 * 1024;
 const slot_bytes = 4352 * 1024;
 const nslot = 8;
-const devices_one = "/dev/tbstream0";
+const device_names = [_][]const u8{ "/dev/tbstream0", "/dev/tbstream0,/dev/tbstream2" };
+/// Rails for the wire and proxy sections (TBS_PERF_RAILS, 1 or 2; 2 is DS41's cable-A target).
+var rails: usize = 1;
 
 /// Pipelining window per rail (TBS_PERF_WINDOW_KIB, default two chunks like TF_TBS_WINDOW_KIB; 0 alternates).
 var window_bytes: usize = 2 * chunk;
 
 fn settings(ms: u64) wire.Settings {
-    var s: wire.Settings = .{ .devices = devices_one, .rails = 1, .chunk_bytes = chunk, .slot_bytes = slot_bytes, .slots = nslot, .deadline_ms = ms };
+    var s: wire.Settings = .{ .devices = device_names[rails - 1], .rails = rails, .chunk_bytes = chunk, .slot_bytes = slot_bytes, .slots = nslot, .deadline_ms = ms };
     if (@hasField(wire.Settings, "window_bytes")) s.window_bytes = window_bytes;
     return s;
 }
@@ -190,13 +192,19 @@ const WirePeer = struct {
 const WireResult = struct { stats: Stats, calls: f64, in_call_us: f64 };
 
 fn wireExchange(n: usize, iters: usize, samples: []u64) !WireResult {
-    const sv = try pair();
-    var p = [_]Posix{ .{ .fd = sv[0] }, .{ .fd = sv[1] } };
-    var k = [_]Counting{ .{ .inner = p[0].device() }, .{ .inner = p[1].device() } };
-    var d0 = [_]wire.Device{k[0].device()};
-    var d1 = [_]wire.Device{k[1].device()};
-    var a = try wire.Wire.init(&d0, settings(60000), 0, @splat(4));
-    var b = try wire.Wire.init(&d1, settings(60000), 1, @splat(4));
+    var p: [2][2]Posix = undefined;
+    var k: [2][2]Counting = undefined;
+    var d: [2][2]wire.Device = undefined;
+    for (0..rails) |i| {
+        const sv = try pair();
+        for (0..2) |rank| {
+            p[rank][i] = .{ .fd = sv[rank] };
+            k[rank][i] = .{ .inner = p[rank][i].device() };
+            d[rank][i] = k[rank][i].device();
+        }
+    }
+    var a = try wire.Wire.init(d[0][0..rails], settings(60000), 0, @splat(4));
+    var b = try wire.Wire.init(d[1][0..rails], settings(60000), 1, @splat(4));
     defer a.close() catch {};
     defer b.close() catch {};
     const gpa = std.heap.page_allocator;
@@ -214,15 +222,22 @@ fn wireExchange(n: usize, iters: usize, samples: []u64) !WireResult {
     th.join();
     if (peer.err) |e| return e;
     const per = @as(f64, @floatFromInt(iters));
-    return .{ .stats = Stats.of(samples[0..iters]), .calls = @as(f64, @floatFromInt(k[0].calls)) / per, .in_call_us = @as(f64, @floatFromInt(k[0].ns)) / per / 1000.0 };
+    var calls: u64 = 0;
+    var ns: u64 = 0;
+    for (k[0][0..rails]) |*rail| {
+        calls += rail.calls;
+        ns += rail.ns;
+    }
+    // Wire.exchange runs rails one after another on this thread, so in-call time adds up across rails.
+    return .{ .stats = Stats.of(samples[0..iters]), .calls = @as(f64, @floatFromInt(calls)) / per, .in_call_us = @as(f64, @floatFromInt(ns)) / per / 1000.0 };
 }
 
 const Rank = struct {
     shared: slots.Shared = std.mem.zeroes(slots.Shared),
     tx: []u8 = &.{},
     rx: []u8 = &.{},
-    posix: [1]Posix = undefined,
-    devices: [1]wire.Device = undefined,
+    posix: [2]Posix = undefined,
+    devices: [2]wire.Device = undefined,
     engine: core.Engine = undefined,
     pair: core.Pair = undefined,
     proxy: core.Core = undefined,
@@ -236,13 +251,17 @@ const Proxy = struct {
     fn start(f: *Proxy) !void {
         var control: [2]c.fd_t = undefined;
         if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &control) != 0) return error.SocketFailed;
-        const sv = try pair();
+        for (0..rails) |i| {
+            const sv = try pair();
+            for (&f.ranks, 0..) |*r, rank| {
+                r.posix[i] = .{ .fd = sv[rank] };
+                r.devices[i] = r.posix[i].device();
+            }
+        }
         for (&f.ranks, 0..) |*r, rank| {
             r.tx = try std.heap.page_allocator.alloc(u8, nslot * slot_bytes);
             r.rx = try std.heap.page_allocator.alloc(u8, nslot * slot_bytes);
-            r.posix[0] = .{ .fd = sv[rank] };
-            r.devices[0] = r.posix[0].device();
-            r.engine = .{ .w = try wire.Wire.init(&r.devices, settings(60000), @intCast(rank), @splat(9)) };
+            r.engine = .{ .w = try wire.Wire.init(r.devices[0..rails], settings(60000), @intCast(rank), @splat(9)) };
             r.pair = .{ .fd = control[rank], .rank = @intCast(rank), .failure = &r.engine.w.failure, .shared = &r.shared };
             r.proxy = .{ .shared = &r.shared, .tx = r.tx, .rx = r.rx, .engine = &r.engine, .pair = &r.pair };
             try r.engine.start();
@@ -346,7 +365,7 @@ pub fn report(iters: usize) !void {
     const samples = try gpa.alloc(u64, iters);
     defer gpa.free(samples);
     const window: []const u8 = if (!@hasField(wire.Settings, "window_bytes")) "n/a (alternating)" else if (window_bytes == 0) "0 (alternating)" else "set";
-    p("tbstream perf (host loopback socketpair, 1 rail, chunk {d} KiB, window {s} {d} KiB, slot {d} KiB, iters {d})\n", .{ chunk >> 10, window, window_bytes >> 10, slot_bytes >> 10, iters });
+    p("tbstream perf (host loopback socketpair, {d} rail(s) for wire/proxy, chunk {d} KiB, window {s} {d} KiB, slot {d} KiB, iters {d})\n", .{ rails, chunk >> 10, window, window_bytes >> 10, slot_bytes >> 10, iters });
     const op = try devop(iters, samples);
     p("devop  64B write+read  raw p10 {d:.2} p50 {d:.2} us  posix p10 {d:.2} p50 {d:.2} us  wrapper overhead/op (p10) {d:.2} us\n", .{ op.raw.p10, op.raw.p50, op.posix.p10, op.posix.p50, (op.posix.p10 - op.raw.p10) / 2.0 });
     for ([_]usize{ 0, 1024, 7168, 65536, 1024 * 1024, slot_bytes }) |n| {
@@ -367,11 +386,16 @@ pub fn report(iters: usize) !void {
 pub fn main() !void {
     var iters: usize = 2000;
     if (c.getenv("TBS_PERF_ITERS")) |v| iters = try std.fmt.parseInt(usize, std.mem.span(v), 10);
+    if (c.getenv("TBS_PERF_RAILS")) |v| rails = std.math.clamp(try std.fmt.parseInt(usize, std.mem.span(v), 10), 1, 2);
     if (c.getenv("TBS_PERF_WINDOW_KIB")) |v| window_bytes = 1024 * try std.fmt.parseInt(usize, std.mem.span(v), 10);
     try report(@max(iters, 40));
 }
 
-test "tbstream perf: timing breakdown runs end to end on loopback" {
+test "tbstream perf: timing breakdown runs end to end on loopback with one and two rails" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-    try report(40);
+    defer rails = 1;
+    for ([_]usize{ 1, 2 }) |r| {
+        rails = r;
+        try report(40);
+    }
 }
