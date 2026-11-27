@@ -39,7 +39,7 @@ pub const Engine = struct {
     until: u64 = 0,
     generation: u64 = 0,
     outstanding: bool = false,
-    /// Gathers the owner ran itself on rail 0 (no worker handoff); owner-only diagnostics.
+    /// Gathers within one chunk (rail 0 only, no worker); owner-only diagnostics.
     direct: u64 = 0,
 
     const Worker = struct {
@@ -54,7 +54,8 @@ pub const Engine = struct {
             e.stopping.store(true, .release);
             for (&e.workers) |*worker| if (worker.thread) |th| th.join();
         }
-        for (0..e.w.devices.len) |i| e.workers[i].thread = try std.Thread.spawn(.{}, runRail, .{ e, i });
+        // Rail 0 always runs in the slot owner itself; only rails 1.. have a persistent worker.
+        for (1..e.w.devices.len) |i| e.workers[i].thread = try std.Thread.spawn(.{}, runRail, .{ e, i });
     }
 
     fn runRail(e: *Engine, i: usize) void {
@@ -67,7 +68,7 @@ pub const Engine = struct {
         while (!e.stopping.load(.acquire)) {
             const q = worker.ready.load(.acquire);
             if (q == prior) {
-                slots.idleWait(&idle);
+                ownerWait(&idle);
                 continue;
             }
             idle = 0;
@@ -90,16 +91,14 @@ pub const Engine = struct {
         // One rail for latency-sized gathers; larger slots stripe independent chunks.
         e.active = if (tx.len <= e.w.settings.chunk_bytes) 1 else e.w.devices.len;
         e.until = wire.monotonicNs() + e.w.settings.deadline_ms * std.time.ns_per_ms;
-        if (e.active == 1) {
-            // Latency-sized: the owner runs rail 0 itself; rail 0's worker only acts on a new generation, so it is idle.
-            e.direct += 1;
-            const r = e.w.exchangeRail(site, tx, rx, 0, 1, e.until);
-            e.finish();
-            try r;
-            return e.w.failure.check(e.until);
+        if (e.active == 1) e.direct += 1 else {
+            e.generation += 1;
+            for (e.workers[1..e.active]) |*worker| worker.ready.store(e.generation, .release);
         }
-        e.generation += 1;
-        for (e.workers[0..e.active]) |*worker| worker.ready.store(e.generation, .release);
+        // The owner runs rail 0 itself, so a one-rail gather has no thread handoff at all.
+        e.w.exchangeRail(site, tx, rx, 0, e.active, e.until) catch |err| {
+            _ = @intFromError(e.w.failure.poison(err));
+        };
         while (!e.drained()) {
             e.w.failure.check(e.until) catch |err| return err;
             std.atomic.spinLoopHint();
@@ -109,7 +108,8 @@ pub const Engine = struct {
     }
 
     fn drained(e: *Engine) bool {
-        for (e.workers[0..e.active]) |*worker| if (worker.done.load(.acquire) != e.generation) return false;
+        if (e.active < 2) return true;
+        for (e.workers[1..e.active]) |*worker| if (worker.done.load(.acquire) != e.generation) return false;
         return true;
     }
 

@@ -110,7 +110,7 @@ test "tbstream proxy: 2048 consecutive all-gathers preserve variable-size conten
     for (&f.ranks) |*r| try t.expectEqual(@as(u64, 2048), r.proxy.exchanged.load(.acquire));
 }
 
-test "tbstream proxy: small gather runs rail zero in the slot owner, large gather requires parallel rails" {
+test "tbstream proxy: small gather uses rail zero in the slot owner only, large gather requires parallel rails" {
     var f: Fixture = .{};
     try f.start(1000);
     defer f.close();
@@ -120,11 +120,14 @@ test "tbstream proxy: small gather runs rail zero in the slot owner, large gathe
     a.run();
     th.join();
     try t.expect(!a.failed and !b.failed);
-    // q=1..7 carry 3, 1023, 1024, 1025, 4097, 8192 and 1 bytes: the four within one chunk run on rail 0 in the
-    // slot owner itself, the three larger stripe over every rail's worker (one worker generation each).
+    // q=1..7 carry 3, 1023, 1024, 1025, 4097, 8192 and 1 bytes: the four within one chunk use rail 0 only, the
+    // three larger stripe over rails 1..3's workers too (one worker generation each). Rail 0 runs in the slot
+    // owner and has no worker thread.
     for (&f.ranks) |*r| {
         try t.expectEqual(@as(u64, 4), r.engine.direct);
-        for (r.engine.workers[0..4]) |*worker| try t.expectEqual(@as(u64, 3), worker.done.load(.acquire));
+        try t.expectEqual(null, r.engine.workers[0].thread);
+        try t.expectEqual(@as(u64, 0), r.engine.workers[0].done.load(.acquire));
+        for (r.engine.workers[1..4]) |*worker| try t.expectEqual(@as(u64, 3), worker.done.load(.acquire));
     }
 }
 
@@ -136,7 +139,8 @@ test "tbstream proxy: close interrupts in-flight slots within one second" {
     s.site = 7;
     @atomicStore(u64, &s.ready, 1, .release);
     const before = wire.monotonicNs();
-    while (f.ranks[0].engine.workers[0].ready.load(.acquire) == 0) core.pause();
+    // A full slot stripes over all four rails; rail 0 runs in the slot owner, rails 1..3 in their workers.
+    while (f.ranks[0].engine.workers[1].ready.load(.acquire) == 0) core.pause();
     f.close();
     try t.expect(wire.monotonicNs() - before < std.time.ns_per_s);
     try t.expectEqual(@as(u64, 0), s.done);

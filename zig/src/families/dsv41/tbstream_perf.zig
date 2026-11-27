@@ -38,7 +38,11 @@ const Counting = struct {
     fn device(k: *Counting) wire.Device {
         return .{ .ptr = k, .vtable = &vtable };
     }
-    const vtable: wire.Device.VTable = .{ .read = read, .write = write, .close = close, .write2 = write2 };
+    // Builds against the pre-optimization Device too (no write2), so one tool measures before and after.
+    const vtable: wire.Device.VTable = if (@hasField(wire.Device.VTable, "write2"))
+        .{ .read = read, .write = write, .close = close, .write2 = write2 }
+    else
+        .{ .read = read, .write = write, .close = close };
     fn write2(ptr: *anyopaque, h: []const u8, b: []const u8, f: *wire.Failure, until: u64) wire.IoError!usize {
         const k: *Counting = @ptrCast(@alignCast(ptr));
         const t0 = wire.monotonicNs();
@@ -46,7 +50,7 @@ const Counting = struct {
             k.calls += 1;
             k.ns += wire.monotonicNs() - t0;
         }
-        return k.inner.vtable.write2.?(k.inner.ptr, h, b, f, until);
+        return k.inner.vtable.write2.?(k.inner.ptr, h, b, f, until); // only referenced when the field exists
     }
     fn read(ptr: *anyopaque, b: []u8, f: *wire.Failure, until: u64) wire.IoError!usize {
         const k: *Counting = @ptrCast(@alignCast(ptr));
@@ -341,7 +345,8 @@ pub fn report(iters: usize) !void {
     const gpa = std.heap.page_allocator;
     const samples = try gpa.alloc(u64, iters);
     defer gpa.free(samples);
-    p("tbstream perf (host loopback socketpair, 1 rail, chunk {d} KiB, window {d} KiB, slot {d} KiB, iters {d})\n", .{ chunk >> 10, window_bytes >> 10, slot_bytes >> 10, iters });
+    const window: []const u8 = if (!@hasField(wire.Settings, "window_bytes")) "n/a (alternating)" else if (window_bytes == 0) "0 (alternating)" else "set";
+    p("tbstream perf (host loopback socketpair, 1 rail, chunk {d} KiB, window {s} {d} KiB, slot {d} KiB, iters {d})\n", .{ chunk >> 10, window, window_bytes >> 10, slot_bytes >> 10, iters });
     const op = try devop(iters, samples);
     p("devop  64B write+read  raw p10 {d:.2} p50 {d:.2} us  posix p10 {d:.2} p50 {d:.2} us  wrapper overhead/op (p10) {d:.2} us\n", .{ op.raw.p10, op.raw.p50, op.posix.p10, op.posix.p50, (op.posix.p10 - op.raw.p10) / 2.0 });
     for ([_]usize{ 0, 1024, 7168, 65536, 1024 * 1024, slot_bytes }) |n| {
