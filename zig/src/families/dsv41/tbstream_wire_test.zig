@@ -32,44 +32,49 @@ const Exchange = struct {
 test "tbstream: uneven chunks, one byte, odd sizes and full slots reconstruct on one to four rails" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const slot = 4352 * 1024;
-    for (1..5) |rails| {
-        var p: [2][4]Posix = undefined;
-        var devices: [2][4]w.Device = undefined;
-        for (0..rails) |i| {
-            var sv: [2]c.fd_t = undefined;
-            if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &sv) != 0) return error.SocketFailed;
-            for (0..2) |rank| {
-                p[rank][i] = .{ .fd = sv[rank] };
-                devices[rank][i] = p[rank][i].device();
+    // Strict alternation and two pipelined windows (the environment default is two chunks).
+    for ([_]usize{ 0, 2048, 5120 }) |window| {
+        for (1..5) |rails| {
+            var p: [2][4]Posix = undefined;
+            var devices: [2][4]w.Device = undefined;
+            for (0..rails) |i| {
+                var sv: [2]c.fd_t = undefined;
+                if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &sv) != 0) return error.SocketFailed;
+                for (0..2) |rank| {
+                    p[rank][i] = .{ .fd = sv[rank] };
+                    devices[rank][i] = p[rank][i].device();
+                }
             }
-        }
-        var wires = [_]w.Wire{
-            try w.Wire.init(devices[0][0..rails], settings(rails, slot), 0, @splat(3)),
-            try w.Wire.init(devices[1][0..rails], settings(rails, slot), 1, @splat(3)),
-        };
-        defer for (&wires) |*wire| wire.close() catch unreachable;
-        for ([_]usize{ 0, 1, 1023, 1025, 1024 * 7 + 3, slot }) |n| {
-            const tx0 = try t.allocator.alloc(u8, n);
-            defer t.allocator.free(tx0);
-            const tx1 = try t.allocator.alloc(u8, n);
-            defer t.allocator.free(tx1);
-            const rx0 = try t.allocator.alloc(u8, n);
-            defer t.allocator.free(rx0);
-            const rx1 = try t.allocator.alloc(u8, n);
-            defer t.allocator.free(rx1);
-            for (tx0, tx1, 0..) |*a, *b, i| {
-                a.* = @truncate(i *% 131);
-                b.* = @truncate((i *% 71) ^ 19);
+            var s = settings(rails, slot);
+            s.window_bytes = window;
+            var wires = [_]w.Wire{
+                try w.Wire.init(devices[0][0..rails], s, 0, @splat(3)),
+                try w.Wire.init(devices[1][0..rails], s, 1, @splat(3)),
+            };
+            defer for (&wires) |*wire| wire.close() catch unreachable;
+            for ([_]usize{ 0, 1, 1023, 1025, 1024 * 7 + 3, slot }) |n| {
+                const tx0 = try t.allocator.alloc(u8, n);
+                defer t.allocator.free(tx0);
+                const tx1 = try t.allocator.alloc(u8, n);
+                defer t.allocator.free(tx1);
+                const rx0 = try t.allocator.alloc(u8, n);
+                defer t.allocator.free(rx0);
+                const rx1 = try t.allocator.alloc(u8, n);
+                defer t.allocator.free(rx1);
+                for (tx0, tx1, 0..) |*a, *b, i| {
+                    a.* = @truncate(i *% 131);
+                    b.* = @truncate((i *% 71) ^ 19);
+                }
+                var a: Exchange = .{ .wire = &wires[0], .tx = tx0, .rx = rx0 };
+                var b: Exchange = .{ .wire = &wires[1], .tx = tx1, .rx = rx1 };
+                const th = try std.Thread.spawn(.{}, Exchange.run, .{&b});
+                a.run();
+                th.join();
+                try t.expectEqual(null, a.err);
+                try t.expectEqual(null, b.err);
+                try t.expectEqualSlices(u8, tx1, rx0);
+                try t.expectEqualSlices(u8, tx0, rx1);
             }
-            var a: Exchange = .{ .wire = &wires[0], .tx = tx0, .rx = rx0 };
-            var b: Exchange = .{ .wire = &wires[1], .tx = tx1, .rx = rx1 };
-            const th = try std.Thread.spawn(.{}, Exchange.run, .{&b});
-            a.run();
-            th.join();
-            try t.expectEqual(null, a.err);
-            try t.expectEqual(null, b.err);
-            try t.expectEqualSlices(u8, tx1, rx0);
-            try t.expectEqualSlices(u8, tx0, rx1);
         }
     }
 }
@@ -262,12 +267,13 @@ test "tbstream: writing a closed peer returns PeerLost without delivering SIGPIP
     try t.expectError(error.PeerLost, p.device().writeAll("x", &failure, w.monotonicNs() + std.time.ns_per_s));
 }
 
-test "tbstream: handshake refuses rail order, count, chunks, slots and deadlines with Mismatch" {
+test "tbstream: handshake refuses rail order, count, chunks, slots, deadlines and windows with Mismatch" {
     const s = settings(2, 4096);
     try s.match(s);
-    for (0..6) |field| {
+    for (0..7) |field| {
         var peer = s;
         switch (field) {
+            6 => peer.window_bytes = 2048,
             0 => peer.devices = "/dev/tbstream1,/dev/tbstream0",
             1 => {
                 peer.devices = "/dev/tbstream0";
@@ -316,7 +322,7 @@ test "tbstream: environment settings retain proxy slot defaults and page alignme
         extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
         extern "c" fn unsetenv([*:0]const u8) c_int;
     };
-    const keys = [_][:0]const u8{ "TF_TBS_DEVICES", "TF_TBS_RAILS", "TF_TBS_CHUNK_KIB", "TF_TBS_DEADLINE_MS", "TF_COLL_SLOT_KIB", "TF_COLL_SLOTS" };
+    const keys = [_][:0]const u8{ "TF_TBS_DEVICES", "TF_TBS_RAILS", "TF_TBS_CHUNK_KIB", "TF_TBS_DEADLINE_MS", "TF_COLL_SLOT_KIB", "TF_COLL_SLOTS", "TF_TBS_WINDOW_KIB" };
     defer for (keys) |key| {
         _ = env.unsetenv(key);
     };
@@ -330,6 +336,13 @@ test "tbstream: environment settings retain proxy slot defaults and page alignme
     const defaults = try w.Settings.fromEnv();
     try t.expectEqual(@as(usize, 4352 * 1024), defaults.slot_bytes);
     try t.expectEqual(@as(usize, 8), defaults.slots);
+    try t.expectEqual(@as(usize, 128 * 1024), defaults.window_bytes);
+    _ = env.setenv(keys[6], "0", 1);
+    try t.expectEqual(@as(usize, 0), (try w.Settings.fromEnv()).window_bytes);
+    _ = env.setenv(keys[6], "32", 1);
+    try t.expectError(error.BadSetting, w.Settings.fromEnv());
+    _ = env.setenv(keys[6], "256", 1);
+    try t.expectEqual(@as(usize, 256 * 1024), (try w.Settings.fromEnv()).window_bytes);
     _ = env.setenv(keys[4], "5", 1);
     _ = env.setenv(keys[5], "4", 1);
     const overrides = try w.Settings.fromEnv();

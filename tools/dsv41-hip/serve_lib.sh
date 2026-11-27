@@ -254,6 +254,8 @@ serve_env() {
   if [ "$TRANSPORT" = tbstream ]; then
     SERVE_ENV+=(TF_TBS_DEVICES="$TBS_DEVICES" TF_TBS_RAILS="$TBS_RAILS" TF_TBS_CHUNK_KIB="$TBS_CHUNK_KIB"
       TF_TBS_DEADLINE_MS="$TBS_DEADLINE_MS" TF_TBS_LAYOUT="$TBS_LAYOUT")
+    # empty: the engine's two chunks in flight per rail; 0: strict chunk alternation
+    [ -n "${TBS_WINDOW_KIB:-}" ] && SERVE_ENV+=(TF_TBS_WINDOW_KIB="$TBS_WINDOW_KIB")
   fi
   [ -n "${COLL_GPU_WAIT_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WAIT_S="$COLL_GPU_WAIT_S")  # (a conf without them: the engine's)
   [ -n "${MEMORY_RESERVE_GIB:-}" ] && SERVE_ENV+=(TENSORFOLD_MEMORY_RESERVE_GIB="$MEMORY_RESERVE_GIB")

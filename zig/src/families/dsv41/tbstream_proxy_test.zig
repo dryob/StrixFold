@@ -37,7 +37,7 @@ const Fixture = struct {
                 r.devices[i] = r.posix[i].device();
             }
         }
-        const settings: wire.Settings = .{ .devices = "/dev/tbstream0,/dev/tbstream1,/dev/tbstream2,/dev/tbstream3", .rails = 4, .chunk_bytes = 1024, .slot_bytes = slot_bytes, .slots = nslot, .deadline_ms = ms };
+        const settings: wire.Settings = .{ .devices = "/dev/tbstream0,/dev/tbstream1,/dev/tbstream2,/dev/tbstream3", .rails = 4, .chunk_bytes = 1024, .slot_bytes = slot_bytes, .slots = nslot, .deadline_ms = ms, .window_bytes = 2048 };
         for (&f.ranks, 0..) |*r, rank| {
             r.engine = .{ .w = try wire.Wire.init(&r.devices, settings, @intCast(rank), @splat(9)) };
             r.pair = .{ .fd = control[rank], .rank = @intCast(rank), .failure = &r.engine.w.failure, .shared = &r.shared };

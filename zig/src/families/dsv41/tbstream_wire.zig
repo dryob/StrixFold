@@ -124,10 +124,15 @@ pub const Settings = struct {
     slot_bytes: usize,
     slots: usize = 8,
     deadline_ms: u64,
+    /// Bytes a rank may write on one rail ahead of what it has read there; 0 alternates chunk by chunk (rank 0
+    /// writes, rank 1 answers). Must not exceed one direction's in-flight capacity (own TX ring plus peer RX ring):
+    /// both ranks can only block in write together when each has more than that capacity unread.
+    window_bytes: usize = 0,
 
     pub fn validate(s: Settings) error{BadSetting}!void {
         if (s.rails == 0 or s.rails > max_rails or s.chunk_bytes == 0 or s.chunk_bytes > 1024 * 1024 or
-            s.slot_bytes == 0 or s.slots < 2 or s.slots > 16 or s.deadline_ms == 0 or s.deadline_ms > 600000)
+            s.slot_bytes == 0 or s.slots < 2 or s.slots > 16 or s.deadline_ms == 0 or s.deadline_ms > 600000 or
+            (s.window_bytes != 0 and (s.window_bytes < s.chunk_bytes or s.window_bytes > 64 * 1024 * 1024)))
             return error.BadSetting;
         var it = std.mem.splitScalar(u8, s.devices, ',');
         var count: usize = 0;
@@ -147,10 +152,13 @@ pub const Settings = struct {
 
     pub fn fromEnv() !Settings {
         const devices = std.c.getenv("TF_TBS_DEVICES") orelse return error.BadSetting;
+        const chunk_bytes = (try envU("TF_TBS_CHUNK_KIB")) * 1024;
         const s: Settings = .{
             .devices = std.mem.span(devices),
             .rails = try envU("TF_TBS_RAILS"),
-            .chunk_bytes = (try envU("TF_TBS_CHUNK_KIB")) * 1024,
+            .chunk_bytes = chunk_bytes,
+            // Unset: two chunks in flight per direction; TF_TBS_WINDOW_KIB=0 restores strict alternation.
+            .window_bytes = if (std.c.getenv("TF_TBS_WINDOW_KIB") != null) (try envU("TF_TBS_WINDOW_KIB")) * 1024 else 2 * chunk_bytes,
             .slot_bytes = std.mem.alignForward(usize, (if (std.c.getenv("TF_COLL_SLOT_KIB") != null) try envU("TF_COLL_SLOT_KIB") else 4352) * 1024, 4096),
             .slots = if (std.c.getenv("TF_COLL_SLOTS") != null) try envU("TF_COLL_SLOTS") else 8,
             .deadline_ms = try envU("TF_TBS_DEADLINE_MS"),
@@ -169,7 +177,7 @@ pub const Settings = struct {
 
     pub fn identity(s: Settings, buf: []u8) ![]const u8 {
         try s.validate();
-        return std.fmt.bufPrint(buf, "kind=tbstream tbs_wire={d} tbs_devices={s} tbs_rails={d} tbs_chunk={d} slots={d} slot_bytes={d} tbs_ms={d}", .{ version, s.devices, s.rails, s.chunk_bytes, s.slots, s.slot_bytes, s.deadline_ms });
+        return std.fmt.bufPrint(buf, "kind=tbstream tbs_wire={d} tbs_devices={s} tbs_rails={d} tbs_chunk={d} tbs_window={d} slots={d} slot_bytes={d} tbs_ms={d}", .{ version, s.devices, s.rails, s.chunk_bytes, s.window_bytes, s.slots, s.slot_bytes, s.deadline_ms });
     }
 
     pub fn match(s: Settings, peer: Settings) Error!void {
@@ -276,9 +284,28 @@ pub const Wire = struct {
             try d.writeAll2(&h, tx[lead..][0..first], &w.failure, until);
         }
         offset += active * w.settings.chunk_bytes;
-        while (offset < tx.len) : (offset += active * w.settings.chunk_bytes) {
-            const n = @min(w.settings.chunk_bytes, tx.len - offset);
-            try w.transfer(d, tx[offset..][0..n], rx[offset..][0..n], until);
+        if (w.settings.window_bytes == 0) {
+            while (offset < tx.len) : (offset += active * w.settings.chunk_bytes) {
+                const n = @min(w.settings.chunk_bytes, tx.len - offset);
+                try w.transfer(d, tx[offset..][0..n], rx[offset..][0..n], until);
+            }
+            return;
+        }
+        // Pipelined: write ahead up to the window, otherwise read the oldest outstanding chunk. Both directions
+        // stay on the link while this thread waits in read, and the byte layout is the same as alternation.
+        const stride = active * w.settings.chunk_bytes;
+        var write_at = offset;
+        var read_at = offset;
+        while (read_at < tx.len) {
+            if (write_at < tx.len and write_at - read_at < w.settings.window_bytes / w.settings.chunk_bytes * stride) {
+                const n = @min(w.settings.chunk_bytes, tx.len - write_at);
+                try d.writeAll(tx[write_at..][0..n], &w.failure, until);
+                write_at += stride;
+            } else {
+                const n = @min(w.settings.chunk_bytes, tx.len - read_at);
+                try d.readAll(rx[read_at..][0..n], &w.failure, until);
+                read_at += stride;
+            }
         }
     }
 

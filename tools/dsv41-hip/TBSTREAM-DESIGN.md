@@ -70,6 +70,13 @@ only its own header, so both ranks compare the same pair and report `Mismatch`. 
 and byte-exact; there is no payload checksum beyond the driver's link integrity.
 A bounded chunk uses rank-ordered send/receive (rank 0 writes then reads, rank 1
 reads then writes), avoiding both endpoints filling their TX queues at once.
+With `TF_TBS_WINDOW_KIB` (default two chunks; `0` restores the alternation above)
+each rail's single thread instead writes up to that many bytes ahead of what it
+has read there, so both directions are on the link while it waits in read. Both
+ranks can block in write together only when each has more than one direction's
+in-flight capacity (own TX ring plus the peer's RX ring) unread, so the window
+must stay below it; it is part of the handshake identity, and its byte layout
+and per-rail order are unchanged.
 The standalone wire executes rails in deterministic order. The proxy's Engine
 starts one persistent worker per selected rail; one owner advances the sequence,
 publishes immutable generation work, and waits for every active worker before
