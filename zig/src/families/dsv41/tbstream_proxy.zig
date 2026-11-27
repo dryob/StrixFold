@@ -141,7 +141,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit_: ?
     if (!std.mem.eql(u8, &peer_epoch, &se.epoch)) return error.Mismatch;
     t.engine = .{ .w = try wire.Wire.init(t.devices[0..settings.rails], settings, @intCast(id.rank), se.epoch) };
     var made: usize = 0;
-    errdefer for (t.posix[0..made]) |*p| p.close(wire.monotonicNs() + std.time.ns_per_s) catch {};
+    errdefer for (t.posix[0..made]) |*p| device.Posix.close(p, wire.monotonicNs() + std.time.ns_per_s) catch {};
     const until = wire.monotonicNs() + settings.deadline_ms * std.time.ns_per_ms;
     var names = std.mem.splitScalar(u8, settings.devices, ',');
     while (names.next()) |name| {
