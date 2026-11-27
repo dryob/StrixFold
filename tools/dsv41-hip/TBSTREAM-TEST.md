@@ -45,7 +45,7 @@ free -h | tee "$EVIDENCE/memory-before.txt"
 
 ```bash
 # Both hosts
- touch "$HOME/fn-watch.disabled"
+touch "$HOME/fn-watch.disabled"
 # S1
 systemctl --user stop ds41-rank0.service
 podman exec strixfold bash -lc 'cd ~/tfp/deploy/current/tools/dsv41-hip && RUN_ID=ds41-prod TF_SERVE_CONF=$HOME/tfp/run/conf/my.conf ./serve-rank0.sh stop'
@@ -76,6 +76,7 @@ commit 與乾淨工作樹。不要拉另一個 HEAD 代替驗收 commit；不需
 ```bash
 # S1, inside the existing strixfold container
 podman exec -it strixfold bash
+set -euo pipefail
 cd ~/tfp/src/TensorFold
 test -z "$(git status --porcelain --untracked-files=no)"
 C=$(git rev-parse HEAD)
@@ -95,16 +96,22 @@ sha256sum -c --quiet SHA256SUMS
 DS41 旁邊編譯。保留完整 exit status、Build Summary、GPU 測試結果及工具鏈版本。
 任何編譯／ABI／GPU 測試失敗都停在這裡，不嘗試用舊 binary 配新 tools。
 
-依歷史升級流程以 LAN 複製整個 deployment 到 Z13；此處用 Owner 的既有 LAN SSH
-alias `z13-lan`（先確認它指向 `192.168.71.155`），不要沿用 trial 無效的 `10.40.x`。
-目的目錄是獨立試驗根，不能覆寫 production 部署。
+依歷史升級流程的受限 push key 與 `z13-share` staging 複製整個 deployment，
+目的 IP 改為 LAN `192.168.71.155`；不要沿用 trial 無效的 `10.40.x`。
+先由 Owner 確認該 key 仍允許此來源走 LAN；權限或路由不通就停，不調整 authorized_keys。
+Z13 本機再複製到獨立試驗根，不能覆寫 production 部署。
 
 ```bash
 # S1 host, after leaving the container; retain the exact C12 from above
-rsync -a "$HOME/tfp/deploy-tbstream/$C12/" "z13-lan:tfp/deploy-tbstream/$C12/"
+rsync -an -e 'ssh -i /home/mesugaki/.ssh/id_ed25519_z13_push -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8' "$HOME/tfp/deploy-tbstream/$C12/" "z13@192.168.71.155:z13-share/deploy-$C12/"
+rsync -a --chmod=Du+w,Fu+w -e 'ssh -i /home/mesugaki/.ssh/id_ed25519_z13_push -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8' "$HOME/tfp/deploy-tbstream/$C12/" "z13@192.168.71.155:z13-share/deploy-$C12/"
 # Z13
+mkdir -p "$HOME/tfp/deploy-tbstream"
+test ! -e "$HOME/tfp/deploy-tbstream/$C12"
+cp -a "/llm/strixfold/z13-share/deploy-$C12" "$HOME/tfp/deploy-tbstream/$C12"
 cd "$HOME/tfp/deploy-tbstream/$C12"
 sha256sum -c --quiet SHA256SUMS
+chmod -R a-w .
 ```
 
 兩台再讀 DEPLOY.json 的 commit/bin_commit 與檔案清單；逐檔驗 hash，確認 production
@@ -163,6 +170,18 @@ S1 服務 `0-1.0`／`0-3.0` 是當時拓樸；Z13 的 `[01]-2.*` 名稱每次 bo
 Z13 `0000:c6:00.5`，線 B 接 port 3 ↔ `0000:c6:00.6`。確認 driver 的 layout v2
 快照 `/run/usb4stream-layout.json`、live configfs 和 `/dev` 對得上，兩端 selected
 indices 的意義相同。保留 describe 輸出與 dmesg；openable 不是成功開啟的收據。
+歷史 setup 腳本會截短 stdout，而且沒有 `pipefail`，其 exit 0 不代表每個 setup 步驟成功；
+必須另讀完整 JSON 與檢查 live configfs，再進後續 checker。下列 describe 只讀不開 rings：
+
+```bash
+# S1
+sudo python3 "$HOME/usb4-kbuild/driver/tools/lab/usb4stream_describe.py" --until-stable 5 > "$EVIDENCE/describe.json"
+# Z13
+sudo python3 /llm/strixfold/usb4-kernel/lab/usb4stream_describe.py --until-stable 5 > "$EVIDENCE/describe.json"
+# Both hosts; inspect and retain the complete output
+python3 -m json.tool "$EVIDENCE/describe.json"
+sudo dmesg --ctime > "$EVIDENCE/dmesg-after-setup.txt"
+```
 
 **失聯時如何判斷：** setup 卡住、服務名稱無法對上或出現 quarantined／retained context
 即停止；不反覆 open。LAN 活但 USB4 壞是裝置故障，不重啟 DS41 壓過問題。
@@ -305,8 +324,9 @@ COLL_TIME 另開測量組態：兩台 `GRAPHS=0`、`COLL_TIME=sync`，重新核�
 與相同 eager TCP 設定對照；歷史小 all_gather 每次約 **84–120 µs**、每輪約 94 次，
 prompt_gather 約 88 次、約 8.8 ms/次。`COLL_TIME=1` 的 enqueue time 不可冒充完整鏈路延遲。
 
-LOGITS 另開 correctness 組態（不計速度）：兩端 `LOGITS_SHA=1`、rank 0
-`ROUND_LOGITS_SHA=1`，固定 `FROZEN_TIMING=1`，相同固定 prompts、greedy、順序、
+LOGITS 另開 correctness 組態（不計速度）：在兩端相同的 conf 都填 `LOGITS_SHA=1`、
+`ROUND_LOGITS_SHA=1`、`FROZEN_TIMING=1`（serve_lib 只將後兩項送給 rank 0），
+重新驗 raw SHA／bytes，維持相同固定 prompts、greedy、順序、
 冷／熱 cache 狀態、context/streams/drafts。保存完整 completion／token IDs、prompt
 logits SHA 及每 round 的 logits SHA。比較 eager vs graph、1 vs 2/4 rail，並與 stock
 TCP 同 commit 的獨立對照 run 比較。因 trial 沒有 thunderbolt_net，TCP 對照需在 stock
