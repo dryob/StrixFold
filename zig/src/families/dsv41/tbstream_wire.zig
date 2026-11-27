@@ -1,0 +1,249 @@
+//! Ordered, framed USB4STREAM bytes over an injectable blocking device interface.
+const std = @import("std");
+
+pub const Error = error{ PeerLost, Timeout, Mismatch, Aborted, CollectiveFailed };
+pub const IoError = Error || error{Interrupted};
+pub const max_rails = 4;
+pub const version = 1;
+pub const header_bytes = 64;
+
+pub fn monotonicNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+pub const Failure = struct {
+    code: std.atomic.Value(u8) = .init(0),
+
+    pub fn status(f: *const Failure) Error!void {
+        return switch (f.code.load(.acquire)) {
+            0 => {},
+            1 => error.PeerLost,
+            2 => error.Timeout,
+            3 => error.Mismatch,
+            4 => error.Aborted,
+            else => error.CollectiveFailed,
+        };
+    }
+
+    pub fn poison(f: *Failure, e: Error) Error {
+        const code: u8 = switch (e) {
+            error.PeerLost => 1,
+            error.Timeout => 2,
+            error.Mismatch => 3,
+            error.Aborted => 4,
+            error.CollectiveFailed => 5,
+        };
+        _ = f.code.cmpxchgStrong(0, code, .acq_rel, .acquire);
+        f.status() catch |first| return first;
+        unreachable;
+    }
+
+    pub fn check(f: *Failure, until: u64) Error!void {
+        try f.status();
+        if (monotonicNs() >= until) return f.poison(error.Timeout);
+    }
+};
+
+pub const Device = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        read: *const fn (*anyopaque, []u8, *Failure, u64) IoError!usize,
+        write: *const fn (*anyopaque, []const u8, *Failure, u64) IoError!usize,
+        close: *const fn (*anyopaque, u64) Error!void,
+    };
+
+    pub fn readAll(d: Device, bytes: []u8, f: *Failure, until: u64) Error!void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            try f.check(until);
+            const n = d.vtable.read(d.ptr, bytes[off..], f, until) catch |e| {
+                switch (e) {
+                    error.Interrupted => continue,
+                    else => |err| return f.poison(err),
+                }
+            };
+            if (n == 0) return f.poison(error.PeerLost);
+            if (n > bytes.len - off) return f.poison(error.CollectiveFailed);
+            off += n;
+        }
+        try f.check(until);
+    }
+
+    pub fn writeAll(d: Device, bytes: []const u8, f: *Failure, until: u64) Error!void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            try f.check(until);
+            const n = d.vtable.write(d.ptr, bytes[off..], f, until) catch |e| {
+                switch (e) {
+                    error.Interrupted => continue,
+                    else => |err| return f.poison(err),
+                }
+            };
+            if (n == 0) return f.poison(error.PeerLost);
+            if (n > bytes.len - off) return f.poison(error.CollectiveFailed);
+            off += n;
+        }
+        try f.check(until);
+    }
+};
+
+pub const Settings = struct {
+    devices: []const u8,
+    rails: usize,
+    chunk_bytes: usize,
+    slot_bytes: usize,
+    slots: usize = 8,
+    deadline_ms: u64,
+
+    pub fn validate(s: Settings) error{BadSetting}!void {
+        if (s.rails == 0 or s.rails > max_rails or s.chunk_bytes == 0 or s.chunk_bytes > 1024 * 1024 or
+            s.slot_bytes == 0 or s.slots < 2 or s.slots > 16 or s.deadline_ms == 0 or s.deadline_ms > 600000)
+            return error.BadSetting;
+        var it = std.mem.splitScalar(u8, s.devices, ',');
+        var count: usize = 0;
+        var names: [max_rails][]const u8 = undefined;
+        while (it.next()) |name| {
+            if (count == s.rails or !std.mem.startsWith(u8, name, "/dev/tbstream")) return error.BadSetting;
+            const suffix = name["/dev/tbstream".len..];
+            if (suffix.len == 0 or suffix.len > 3) return error.BadSetting;
+            for (suffix) |ch| if (!std.ascii.isDigit(ch)) return error.BadSetting;
+            if (suffix.len > 1 and suffix[0] == '0') return error.BadSetting;
+            for (names[0..count]) |prior| if (std.mem.eql(u8, prior, name)) return error.BadSetting;
+            names[count] = name;
+            count += 1;
+        }
+        if (count != s.rails) return error.BadSetting;
+    }
+
+    pub fn fromEnv() !Settings {
+        const devices = std.c.getenv("TF_TBS_DEVICES") orelse return error.BadSetting;
+        const s: Settings = .{
+            .devices = std.mem.span(devices),
+            .rails = try envU("TF_TBS_RAILS"),
+            .chunk_bytes = (try envU("TF_TBS_CHUNK_KIB")) * 1024,
+            .slot_bytes = std.mem.alignForward(usize, (if (std.c.getenv("TF_COLL_SLOT_KIB") != null) try envU("TF_COLL_SLOT_KIB") else 4352) * 1024, 4096),
+            .slots = if (std.c.getenv("TF_COLL_SLOTS") != null) try envU("TF_COLL_SLOTS") else 8,
+            .deadline_ms = try envU("TF_TBS_DEADLINE_MS"),
+        };
+        try s.validate();
+        return s;
+    }
+
+    fn envU(name: [:0]const u8) !usize {
+        const value = std.c.getenv(name) orelse return error.BadSetting;
+        const text = std.mem.span(value);
+        if (text.len == 0 or text.len > 7) return error.BadSetting;
+        for (text) |ch| if (!std.ascii.isDigit(ch)) return error.BadSetting;
+        return std.fmt.parseInt(usize, text, 10) catch error.BadSetting;
+    }
+
+    pub fn identity(s: Settings, buf: []u8) ![]const u8 {
+        try s.validate();
+        return std.fmt.bufPrint(buf, "kind=tbstream tbs_wire={d} tbs_devices={s} tbs_rails={d} tbs_chunk={d} slots={d} slot_bytes={d} tbs_ms={d}", .{ version, s.devices, s.rails, s.chunk_bytes, s.slots, s.slot_bytes, s.deadline_ms });
+    }
+
+    pub fn match(s: Settings, peer: Settings) Error!void {
+        var a: [512]u8 = undefined;
+        var b: [512]u8 = undefined;
+        const mine = s.identity(&a) catch return error.Mismatch;
+        const theirs = peer.identity(&b) catch return error.Mismatch;
+        if (!std.mem.eql(u8, mine, theirs)) return error.Mismatch;
+    }
+};
+
+pub const Wire = struct {
+    devices: []Device,
+    settings: Settings,
+    rank: u1,
+    epoch: [16]u8,
+    seq: u64 = 0,
+    failure: Failure = .{},
+    state: std.atomic.Value(u8) = .init(0),
+    closed: bool = false,
+
+    pub fn init(devices: []Device, settings: Settings, rank: u1, epoch: [16]u8) !Wire {
+        try settings.validate();
+        if (devices.len != settings.rails) return error.BadSetting;
+        return .{ .devices = devices, .settings = settings, .rank = rank, .epoch = epoch };
+    }
+
+    pub fn abort(w: *Wire) void {
+        _ = @intFromError(w.failure.poison(error.Aborted));
+    }
+
+    pub fn check(w: *Wire) Error!void {
+        return w.failure.status();
+    }
+
+    pub fn agree(w: *Wire, peer: Settings) Error!void {
+        try w.check();
+        w.settings.match(peer) catch |e| return w.failure.poison(e);
+    }
+
+    fn header(w: *Wire, site: u32, bytes: usize, rail: usize) [header_bytes]u8 {
+        var h: [header_bytes]u8 = @splat(0);
+        @memcpy(h[0..4], "TBS1");
+        std.mem.writeInt(u32, h[4..8], version, .little);
+        @memcpy(h[8..24], &w.epoch);
+        std.mem.writeInt(u64, h[24..32], w.seq, .little);
+        std.mem.writeInt(u64, h[32..40], bytes, .little);
+        std.mem.writeInt(u32, h[40..44], site, .little);
+        std.mem.writeInt(u32, h[44..48], @intCast(rail), .little);
+        std.mem.writeInt(u64, h[48..56], w.settings.chunk_bytes, .little);
+        std.mem.writeInt(u64, h[56..64], w.devices.len, .little);
+        return h;
+    }
+
+    fn transfer(w: *Wire, d: Device, tx: []const u8, rx: []u8, until: u64) Error!void {
+        if (w.rank == 0) {
+            try d.writeAll(tx, &w.failure, until);
+            try d.readAll(rx, &w.failure, until);
+        } else {
+            try d.readAll(rx, &w.failure, until);
+            try d.writeAll(tx, &w.failure, until);
+        }
+    }
+
+    pub fn exchange(w: *Wire, site: u32, tx: []const u8, rx: []u8) Error!void {
+        try w.check();
+        if (w.state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null)
+            return w.failure.poison(error.CollectiveFailed);
+        defer _ = w.state.fetchAnd(2, .release);
+        if (tx.len != rx.len or tx.len > w.settings.slot_bytes or w.seq == std.math.maxInt(u64))
+            return w.failure.poison(error.CollectiveFailed);
+        w.seq += 1;
+        const until = monotonicNs() + w.settings.deadline_ms * std.time.ns_per_ms;
+        for (w.devices, 0..) |d, rail| {
+            const h = w.header(site, tx.len, rail);
+            var peer: [header_bytes]u8 = undefined;
+            try w.transfer(d, &h, &peer, until);
+            if (!std.mem.eql(u8, &h, &peer)) return w.failure.poison(error.Mismatch);
+            var offset: usize = rail * w.settings.chunk_bytes;
+            while (offset < tx.len) : (offset += w.devices.len * w.settings.chunk_bytes) {
+                const n = @min(w.settings.chunk_bytes, tx.len - offset);
+                try w.transfer(d, tx[offset..][0..n], rx[offset..][0..n], until);
+            }
+        }
+        try w.failure.check(until);
+    }
+
+    /// The owner closes once; concurrent abort and an in-flight exchange are supported, not concurrent close calls.
+    pub fn close(w: *Wire) Error!void {
+        if (w.closed) return;
+        w.abort();
+        _ = w.state.fetchOr(2, .acq_rel);
+        const until = monotonicNs() + std.time.ns_per_s;
+        while (w.state.load(.acquire) & 1 != 0) {
+            if (monotonicNs() >= until) return error.Timeout;
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        for (w.devices) |d| try d.vtable.close(d.ptr, until);
+        w.closed = true;
+    }
+};
+
