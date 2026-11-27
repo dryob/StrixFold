@@ -6,6 +6,22 @@ const device = @import("tbstream_device.zig");
 const c = std.c;
 pub const Shared = slots.Shared;
 
+/// Sleeps of an idle wait end within a microsecond of their request instead of the default 50 µs timer slack.
+pub fn tightSlack() void {
+    _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_TIMERSLACK), 1000, 0, 0, 0);
+}
+
+/// The slot owner spins this long after its last gather before it starts sleeping between checks; decode rounds,
+/// sampling and short host gaps stay inside the window, so the next gather starts without a wake-up.
+pub const owner_spin_ns: u64 = 250 * std.time.ns_per_ms;
+
+fn ownerWait(since: *u64) void {
+    const now = wire.monotonicNs();
+    if (since.* == 0) since.* = now;
+    if (now - since.* < owner_spin_ns) return std.atomic.spinLoopHint();
+    slots.idleWait(since);
+}
+
 pub fn pause() void {
     var ts: c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_us };
     _ = c.nanosleep(&ts, null);
@@ -23,6 +39,8 @@ pub const Engine = struct {
     until: u64 = 0,
     generation: u64 = 0,
     outstanding: bool = false,
+    /// Gathers the owner ran itself on rail 0 (no worker handoff); owner-only diagnostics.
+    direct: u64 = 0,
 
     const Worker = struct {
         thread: ?std.Thread = null,
@@ -43,6 +61,7 @@ pub const Engine = struct {
         const worker = &e.workers[i];
         defer worker.exited.store(true, .release);
         defer device.releaseThread();
+        tightSlack();
         var prior: u64 = 0;
         var idle: u64 = 0;
         while (!e.stopping.load(.acquire)) {
@@ -71,6 +90,14 @@ pub const Engine = struct {
         // One rail for latency-sized gathers; larger slots stripe independent chunks.
         e.active = if (tx.len <= e.w.settings.chunk_bytes) 1 else e.w.devices.len;
         e.until = wire.monotonicNs() + e.w.settings.deadline_ms * std.time.ns_per_ms;
+        if (e.active == 1) {
+            // Latency-sized: the owner runs rail 0 itself; rail 0's worker only acts on a new generation, so it is idle.
+            e.direct += 1;
+            const r = e.w.exchangeRail(site, tx, rx, 0, 1, e.until);
+            e.finish();
+            try r;
+            return e.w.failure.check(e.until);
+        }
         e.generation += 1;
         for (e.workers[0..e.active]) |*worker| worker.ready.store(e.generation, .release);
         while (!e.drained()) {
@@ -225,6 +252,8 @@ pub const Core = struct {
 
     pub fn run(k: *Core) void {
         defer k.exited.store(true, .release);
+        defer device.releaseThread();
+        tightSlack();
         var q: u64 = 1;
         var idle: u64 = 0;
         while (!k.stop.load(.acquire)) {
@@ -243,7 +272,7 @@ pub const Core = struct {
                     k.pair.fail(error.Mismatch);
                     return;
                 }
-                slots.idleWait(&idle);
+                ownerWait(&idle);
                 continue;
             }
             idle = 0;

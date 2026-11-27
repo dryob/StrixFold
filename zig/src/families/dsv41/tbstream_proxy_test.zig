@@ -110,7 +110,7 @@ test "tbstream proxy: 2048 consecutive all-gathers preserve variable-size conten
     for (&f.ranks) |*r| try t.expectEqual(@as(u64, 2048), r.proxy.exchanged.load(.acquire));
 }
 
-test "tbstream proxy: small gather uses only rail zero, large gather requires parallel rails" {
+test "tbstream proxy: small gather runs rail zero in the slot owner, large gather requires parallel rails" {
     var f: Fixture = .{};
     try f.start(1000);
     defer f.close();
@@ -120,9 +120,12 @@ test "tbstream proxy: small gather uses only rail zero, large gather requires pa
     a.run();
     th.join();
     try t.expect(!a.failed and !b.failed);
-    // Last q=7 has one byte; inactive rails retain their earlier work generation.
-    try t.expectEqual(@as(u64, 7), f.ranks[0].engine.workers[0].done.load(.acquire));
-    try t.expect(f.ranks[0].engine.workers[1].done.load(.acquire) < 7);
+    // q=1..7 carry 3, 1023, 1024, 1025, 4097, 8192 and 1 bytes: the four within one chunk run on rail 0 in the
+    // slot owner itself, the three larger stripe over every rail's worker (one worker generation each).
+    for (&f.ranks) |*r| {
+        try t.expectEqual(@as(u64, 4), r.engine.direct);
+        for (r.engine.workers[0..4]) |*worker| try t.expectEqual(@as(u64, 3), worker.done.load(.acquire));
+    }
 }
 
 test "tbstream proxy: close interrupts in-flight slots within one second" {
