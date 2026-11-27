@@ -39,7 +39,7 @@ pub const Gather = struct {
     }
     fn counts(ptr: *anyopaque) coll.Coll.Counts {
         const g = self(ptr);
-        return .{ .staged = @atomicLoad(u64, &g.pair.shared.seq, .acquire), .cable1 = @atomicLoad(u64, &g.pair.shared.seq, .acquire) };
+        return .{ .staged = @atomicLoad(u64, &g.pair.shared.seq, .acquire), .cable1 = @atomicLoad(u64, &g.engine.w.seq, .monotonic) };
     }
     fn begin(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const g = self(ptr);

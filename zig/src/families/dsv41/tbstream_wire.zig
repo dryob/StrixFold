@@ -216,7 +216,8 @@ pub const Wire = struct {
             w.end();
             return w.failure.poison(error.CollectiveFailed);
         }
-        w.seq += 1;
+        // Host diagnostics may read the transport count while the slot owner advances it.
+        _ = @atomicRmw(u64, &w.seq, .Add, 1, .monotonic);
     }
 
     pub fn end(w: *Wire) void {
