@@ -534,6 +534,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: ?*
         const k = kit orelse return error.ProxyNeedsKit;
         return if (proxy) @import("tcp_proxy.zig").open(gpa, io, ctx, k, fan, id) else @import("rdma_proxy.zig").open(gpa, io, ctx, k, fan, id);
     }
+    if (std.mem.eql(u8, kind, "tbstream")) return error.TbstreamNeedsProxy;
     if (!std.mem.eql(u8, kind, "host")) return error.BadSetting;
     const se = try handshake(fan, id, "kind=host");
     const t = try openHost(gpa, ctx.d, id.rank, se, 0);

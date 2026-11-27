@@ -45,7 +45,7 @@ serve_load() {
   # share it while each request stays within CONTEXT (rank 0 TF_DS_POOL, rank 1 --pool; both ranks --context CONTEXT)
   POOL=${POOL:-$CONTEXT}
   [[ $POOL =~ ^[0-9]+$ ]] && [ "$POOL" -ge "$CONTEXT" ] || die "POOL $POOL must be a position count of at least CONTEXT ($CONTEXT)"
-  # the transport: tcp (COLL_KIND host or proxy) or rdma (rdma_proxy.zig; kind rdma, one QP per pair: no stripes)
+  # tcp preserves COLL_KIND; the other transports select their own proxy kind and refuse TCP stripes.
   TRANSPORT=${TRANSPORT:-tcp} RDMA_DEV0=${RDMA_DEV0:-} RDMA_DEV1=${RDMA_DEV1:-} RDMA_IFNAME=${RDMA_IFNAME:-} RDMA_GID=${RDMA_GID:-3}
   case $TRANSPORT in
     tcp) ;;
@@ -57,10 +57,36 @@ serve_load() {
         [ -n "$RDMA_DEV0" ] && [ -n "$RDMA_DEV1" ] || die "TRANSPORT=rdma: RDMA_DEV0 and RDMA_DEV1 come together (both or neither)"
       fi
       [[ $RDMA_GID =~ ^[0-9]+$ ]] && [ "$RDMA_GID" -le 255 ] || die "RDMA_GID must be a GID index 0..255, not $RDMA_GID";;
-    *) die "TRANSPORT must be tcp or rdma, not $TRANSPORT";;
+    tbstream)
+      COLL_KIND=tbstream
+      [ "$WORLD" = 2 ] || die "TRANSPORT=tbstream needs WORLD=2"
+      [ -z "$TP_STRIPE" ] || die "TRANSPORT=tbstream: TP_STRIPE must be empty"
+      [ "${COLL_PROXY_STRIPE_KIB:-0}" = 0 ] || die "TRANSPORT=tbstream: COLL_PROXY_STRIPE_KIB must be empty or 0"
+      python3 - "${TBS_DEVICES:-}" "${TBS_RAILS:-}" "${TBS_CHUNK_KIB:-}" "${TBS_DEADLINE_MS:-}" \
+        "${TBS_CONTROL_IP:-}" "${TBS_LAYOUT:-}" <<'PYTBS' || die "invalid tbstream settings"
+import ipaddress, re, sys
+names, rails, chunk, ms, ip, layout = sys.argv[1:]
+for text, lo, hi in ((rails, 1, 4), (chunk, 1, 1024), (ms, 1, 600000)):
+    if not re.fullmatch(r"[0-9]{1,6}", text) or not lo <= int(text) <= hi:
+        sys.exit("TBS_RAILS=1..4, TBS_CHUNK_KIB=1..1024, TBS_DEADLINE_MS=1..600000 are required")
+devices = names.split(",")
+if len(devices) != int(rails) or len(set(devices)) != len(devices):
+    sys.exit("TBS_DEVICES must list exactly TBS_RAILS unique devices in peer order")
+if any(not re.fullmatch(r"/dev/tbstream(0|[1-9][0-9]{0,2})", d) for d in devices):
+    sys.exit("TBS_DEVICES entries must be /dev/tbstreamN")
+try:
+    addr = ipaddress.IPv4Address(ip)
+except ipaddress.AddressValueError:
+    sys.exit("TBS_CONTROL_IP must name rank 0's LAN IPv4 address")
+if addr.is_unspecified or addr.is_multicast or addr.is_loopback or not layout.startswith("/"):
+    sys.exit("TBS_CONTROL_IP must be unicast LAN; TBS_LAYOUT must be absolute")
+PYTBS
+      TBS_RAILS=$((10#$TBS_RAILS)) TBS_CHUNK_KIB=$((10#$TBS_CHUNK_KIB)) TBS_DEADLINE_MS=$((10#$TBS_DEADLINE_MS))
+      MASTER_IP=$TBS_CONTROL_IP;;
+    *) die "TRANSPORT must be tcp, rdma or tbstream, not $TRANSPORT";;
   esac
-  case $COLL_KIND in host|proxy|rdma) ;; *) die "COLL_KIND must be host or proxy (over tcp), not $COLL_KIND";; esac
-  [ "$GRAPHS" = 0 ] || [ "$COLL_KIND" = proxy ] || [ "$COLL_KIND" = rdma ] || die "GRAPHS=1 needs COLL_KIND=proxy or TRANSPORT=rdma (tcp_host is not capturable)"
+  case $COLL_KIND in host|proxy|rdma|tbstream) ;; *) die "COLL_KIND must be host or proxy (over tcp), not $COLL_KIND";; esac
+  [ "$GRAPHS" = 0 ] || [ "$COLL_KIND" = proxy ] || [ "$COLL_KIND" = rdma ] || [ "$COLL_KIND" = tbstream ] || die "GRAPHS=1 needs a proxy transport"
   [ "$GRAPHS" = 0 ] || [ "$COLL_KIND" = host ] || [ $((ROUND_ROWS * 64640 * 4)) -le $((COLL_SLOT_KIB * 1024)) ] ||
     die "GRAPHS=1: the head gather at ROUND_ROWS=$ROUND_ROWS ($((ROUND_ROWS * 64640 * 4)) B) exceeds COLL_SLOT_KIB=$COLL_SLOT_KIB"
   # (a configuration written before these settings existed runs with them off)
@@ -171,6 +197,7 @@ if need_report == "1":
                  f"{r.get('manifest_sha256', 'not recorded')}; wanted pass for rank {rank} and manifest {sha}")
 PY
   [ "$TRANSPORT" = rdma ] && serve_rdma_check
+  [ "$TRANSPORT" = tbstream ] && serve_tbstream_check
   return 0
 }
 
@@ -185,6 +212,17 @@ serve_rdma_check() {
   [ -n "$RDMA_IFNAME" ] && args+=(--ifname "$RDMA_IFNAME")
   python3 "$SERVE_TOOLS/rdma_check.py" "${args[@]}" --gid "$RDMA_GID" --memlock-mib "$need" >&2 ||
     die "rank $RANK: the rdma check failed on $(hostname) (rdma_check.py above)"
+}
+
+# Static checks do not open rings; paired open is owned by the transport after its LAN handshake.
+serve_tbstream_check() {
+  local need source=shell
+  need=$(( (2 * 8 * COLL_SLOT_KIB + 1023) / 1024 ))
+  [ "$need" -ge 256 ] || need=256
+  [ "$SPAWN_UNIT" = 1 ] && source=unit
+  python3 "$SERVE_TOOLS/tbstream_check.py" --devices "$TBS_DEVICES" --rails "$TBS_RAILS" \
+    --layout "$TBS_LAYOUT" --memlock-mib "$need" --memlock-source "$source" >&2 ||
+    die "rank $RANK: the tbstream check failed"
 }
 
 # serve_idle (U25): this box is idle before a rank starts: no other engine process, and MemAvailable at least the
@@ -206,12 +244,16 @@ serve_env() {
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
-  case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
+  case $COLL_KIND in proxy|rdma|tbstream) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")
   if [ "$TRANSPORT" = rdma ]; then
     SERVE_ENV+=(TF_RDMA_GID_INDEX="$RDMA_GID")
     [ -n "$RDMA_DEV0" ] && SERVE_ENV+=(TF_RDMA_DEVICES="$RDMA_DEV0,$RDMA_DEV1")   # rank order: rank 0's, rank 1's
     [ -n "$RDMA_IFNAME" ] && SERVE_ENV+=(TF_RDMA_IFNAME="$RDMA_IFNAME")
+  fi
+  if [ "$TRANSPORT" = tbstream ]; then
+    SERVE_ENV+=(TF_TBS_DEVICES="$TBS_DEVICES" TF_TBS_RAILS="$TBS_RAILS" TF_TBS_CHUNK_KIB="$TBS_CHUNK_KIB"
+      TF_TBS_DEADLINE_MS="$TBS_DEADLINE_MS" TF_TBS_LAYOUT="$TBS_LAYOUT")
   fi
   [ -n "${COLL_GPU_WAIT_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WAIT_S="$COLL_GPU_WAIT_S")  # (a conf without them: the engine's)
   [ -n "${MEMORY_RESERVE_GIB:-}" ] && SERVE_ENV+=(TENSORFOLD_MEMORY_RESERVE_GIB="$MEMORY_RESERVE_GIB")

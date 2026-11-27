@@ -24,10 +24,12 @@ a TCP stripe. Both endpoints use the same ordered indices. Four rails are cable 
 
 `serve_lib.sh` maps these to `TF_TBS_*`, overrides `TF_TP_MASTER` with the explicit
 LAN control address, and resolves `TF_COLL_KIND=tbstream`. The control handshake
-uses `tcp_coll.handshake` on the existing Fan LAN connection. No USB4 IP interface
+uses `tbstream_control.handshake` over `tcp_coll.handshake` on the Fan LAN connection. No USB4 IP interface
 is needed. Its extra identity text comes from `tbstream_wire.Settings.identity`:
 protocol version, ordered device list, rail count, chunk bytes, slot bytes, slot
-count and deadline. Existing world, kit and model identity is still compared.
+count and deadline. Existing world, kit and model identity is still compared. This control helper is
+host-tested; the collective open currently returns `TbstreamNeedsProxy` before
+opening data links. The subsequent proxy must call the helper before paired open.
 The raw configuration-file SHA-256 calculation is unchanged: no canonicalization,
 implicit key insertion or filtering. An unchanged older configuration resolves
 to exactly its previous environment and command.
@@ -96,10 +98,15 @@ per short syscall or rail. Timeout latches `Timeout`; abort latches `Aborted` on
 if no earlier error exists. All subsequent calls return that same first error.
 EOF and closed/reset peer map to `PeerLost`; a valid but different header maps to
 `Mismatch`; other I/O/setup errors map to `CollectiveFailed`. EINTR is internal.
-Driver EIO is a device fault, not proof of an orderly peer close.
+Driver EIO is a device fault, not proof of an orderly peer close. Writes block
+and consume only newly generated SIGPIPE on their own thread, preserving the
+process handler and any signal that was already pending.
 
 Close first aborts and drains owned operations, then closes descriptors exactly
-once. The object and caller buffers must outlive all I/O callers. Cross-thread
+once within a shared one-second budget. `Device.close` receives that absolute
+deadline; the Linux adapter interrupts close and never retries a released fd.
+If draining expires, close returns `Timeout` and the owner retains the object
+and buffers until the outstanding operation exits. The object and caller buffers must outlive all I/O callers. Cross-thread
 close alone is not a cancellation mechanism. The subsequent proxy must propagate
 a wire failure to `Shared.abort` and shut down the LAN control connection so the
 other rank also fails, rather than waiting for a fresh data request. It must
