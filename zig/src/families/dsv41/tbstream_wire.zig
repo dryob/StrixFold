@@ -246,4 +246,3 @@ pub const Wire = struct {
         w.closed = true;
     }
 };
-

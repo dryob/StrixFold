@@ -115,6 +115,10 @@ test {
     refAll(coll);
     refAll(fan);
     refAll(blas);
+    if (@import("builtin").os.tag == .linux) {
+        _ = @import("tbstream_control.zig");
+        _ = @import("tbstream_wire_test.zig");
+    }
     _ = @import("png_test.zig");
     _ = @import("picture_test.zig");
 }

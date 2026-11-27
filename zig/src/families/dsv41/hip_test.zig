@@ -38,6 +38,8 @@ test {
     _ = @import("tcp_proxy.zig");
     _ = @import("coll_deadline_test.zig");
     _ = @import("rdma_proxy.zig");
+    _ = @import("tbstream_control.zig");
+    _ = @import("tbstream_wire_test.zig");
     _ = @import("fan.zig");
     _ = @import("config.zig");
     _ = @import("plan.zig");
