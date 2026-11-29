@@ -104,6 +104,19 @@ pub const Link = struct {
         }
     }
 
+    /// True when the peer's end is closed or failed (a read would see end of stream, a reset or a keepalive timeout);
+    /// data waiting or nothing to read: alive. It peeks, so it consumes nothing and is safe beside a reader.
+    pub fn peerGone(l: Link) bool {
+        var b: [1]u8 = undefined;
+        const r = c.recv(l.fd, &b, 1, c.MSG.PEEK | c.MSG.DONTWAIT);
+        if (r > 0) return false;
+        if (r == 0) return true;
+        return switch (c.errno(r)) {
+            .AGAIN, .INTR => false,
+            else => true,
+        };
+    }
+
     /// One frame: its length (u32, little-endian), then its bytes.
     pub fn send(l: Link, bytes: []const u8) !void {
         var len: [4]u8 = undefined;
@@ -196,6 +209,21 @@ test "frames cross a loopback link in order" {
     try std.testing.expectEqualStrings("polled", try l.recvSpin(&buf, 1000 * std.time.ns_per_ms));
     try std.testing.expectEqualStrings("late", try l.recvSpin(&buf, 0));
     t.join();
+}
+
+test "peerGone: an idle or sending peer is alive, one that closed its end is gone, and a peek consumes nothing" {
+    var sv: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &sv));
+    defer _ = c.close(sv[0]);
+    const mine: Link = .{ .fd = sv[0] };
+    const theirs: Link = .{ .fd = sv[1] };
+    try std.testing.expect(!mine.peerGone()); // idle
+    try theirs.send("x");
+    try std.testing.expect(!mine.peerGone()); // a frame waiting
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("x", try mine.recv(&buf)); // the peek left it whole
+    _ = c.close(sv[1]);
+    try std.testing.expect(mine.peerGone());
 }
 
 test "both ends of a link probe an idle peer: a lost one ends the wait within 60 s" {

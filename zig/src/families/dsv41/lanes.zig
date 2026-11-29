@@ -781,6 +781,7 @@ pub const Lanes = struct {
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        if (ln.peer != null) PeerWatch.start(m.followers());
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
@@ -796,6 +797,9 @@ pub const Lanes = struct {
         }
         self.snaps.deinit(self.gpa);
         for ([_]?Fill{ self.fill, self.held }) |f| if (f) |x| self.gpa.free(x.spans);
+        // stop the watch before sending done: each follower closes its end once it has done, and the watch would take
+        // that for a lost peer
+        PeerWatch.halt();
         if (self.peer != null) self.send(.done) catch {};
         if (self.disk) |d| d.close(); // (its queued writes finish first, as rank 1's do after done)
         self.disk = null;
@@ -2404,6 +2408,44 @@ fn ended(err: anyerror) void {
 }
 
 var exiting: std.atomic.Value(bool) = .init(false);
+
+/// Rank 0's watch on the control links, one to each follower (rank 1, or ranks 1-3 on the four-node split). Rank 0
+/// reads them only inside a request, so a follower that went away while the pair was idle (its box rebooted, the
+/// process killed) was seen only by the next request, and /health answered 200 until then. Every 250 ms the watch
+/// peeks at each link; a follower gone ends the pair as a failed primitive does (ended: /health 503, then rank 0
+/// exits). Lanes.deinit halts it before telling the followers done.
+const PeerWatch = struct {
+    var stop: std.atomic.Value(bool) = .init(false);
+    var thread: ?std.Thread = null;
+
+    /// `followers` is Model.followers(): the model's own links, which outlive the watch (deinit halts it first).
+    fn start(followers: []const ?link.Link) void {
+        stop.store(false, .release);
+        thread = std.Thread.spawn(.{}, run, .{followers}) catch |e| blk: {
+            std.log.warn("dsv41: no watch on the control links ({s}); a lost follower shows at the next request", .{@errorName(e)});
+            break :blk null;
+        };
+    }
+
+    fn run(followers: []const ?link.Link) void {
+        const tick: std.c.timespec = .{ .sec = 0, .nsec = 250 * std.time.ns_per_ms };
+        while (!stop.load(.acquire)) {
+            _ = std.c.nanosleep(&tick, null);
+            if (stop.load(.acquire)) return;
+            for (followers, 1..) |l, rank| if (l) |f| if (f.peerGone()) {
+                std.log.err("dsv41: rank {d}'s end of the control link closed", .{rank});
+                ended(error.PeerDown);
+                return;
+            };
+        }
+    }
+
+    fn halt() void {
+        stop.store(true, .release);
+        if (thread) |t| t.join();
+        thread = null;
+    }
+};
 
 /// Whether ended() saw the pair fail: rank 0 exits within half a second.
 pub fn pairFailed() bool {
