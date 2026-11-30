@@ -21,6 +21,9 @@ python3 -B "$h/run.py" --self-test
 bash "$h/build.sh" "$BUILD_DIR"
 ```
 
+The self-test also runs the host runner against a CPU-only HIP stand-in to check that late transport unavailability
+does not discard completed comparisons. It does not measure GPU latency.
+
 `build.sh` needs an existing ROCm toolchain (`ROCM_PATH`, default `/opt/rocm`; `HIPCC` can override the compiler).
 Use a private, empty output directory. Both code objects, the linked `wo-b-dot2` host executable, and the generated
 source are placed there, outside the engine build. A compile-only check can use an existing local Podman image and pipe
@@ -91,10 +94,11 @@ Each check reports bit mismatches, nonfinite pairs, maximum absolute and symmetr
 (`abs(a-b)/max(abs(a),abs(b))`, zero at two zeros), and RMSE; error magnitudes exclude nonfinite pairs. This is a
 cross-device/row-invariance gate, not an independent FP64 reference or an end-to-end model check.
 
-Timing is suppressed on any numerical mismatch or if neither return transport works. The single-request wall-clock
-interval starts with the requested input rows ready on the 8060S and ends once its FP32 output buffer is safe to pass
-to gather. It includes submission, synchronization, `wo_b`, and both transfer directions for offload. It excludes
-fixture I/O, weight uploads, allocation, warmup, verification and gather itself. Both weight copies stay resident.
+Timing is suppressed on any numerical mismatch, even if a later copy marks that transport unavailable, or if neither
+return transport works. The single-request wall-clock interval starts with the requested input rows ready on the
+8060S and ends once its FP32 output buffer is safe to pass to gather. It includes submission, synchronization,
+`wo_b`, and both transfer directions for offload. It excludes fixture I/O, weight uploads, allocation, warmup,
+verification and gather itself. Both weight copies stay resident.
 Each row count reports nearest-rank p50/p95 for 8060S-local, HIP P2P (requires peer access both ways), and explicit
 pinned-host staging, separately. Unsupported transports are reported as unavailable, not estimated or substituted.
 The HIP P2P label identifies the API and peer-access checks; it does not identify which physical link the driver uses.

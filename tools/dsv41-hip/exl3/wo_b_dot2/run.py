@@ -158,6 +158,38 @@ class InputTests(unittest.TestCase):
                 load_xh(path)
 
 
+class RunnerTests(unittest.TestCase):
+    def test_checks_survive_late_unsupported_return(self) -> None:
+        # Compile the real runner, replacing only HIP. No code objects or model files are opened.
+        abi = HERE.parents[3] / "zig/kernels/hip/dsv41"
+        k2 = K2_VALUES[0]
+        payload = b"".join((HEADER.pack(b"WOBDOT01", k2), bytes((K // 16) * (N // 16) * 16 * k2),
+                            struct.pack("<e", 1) * N,
+                            b"".join(struct.pack("<e", i + 1) * K for i in range(ROWS))))
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Path(directory) / "wo-b-dot2-test"
+            subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                            "-I", str(HERE / "test_shim"), "-I", str(abi), str(HERE / "main.cpp"),
+                            "-o", str(runner)], check=True, timeout=60)
+            for corrupt in (False, True):
+                with self.subTest(corrupt=corrupt):
+                    env = {"WOB_TEST_CORRUPT_FIRST_RETURN": "1"} if corrupt else {}
+                    proc = subprocess.run([str(runner), "--run-gpu", "0", "1", "unused", "unused", "0", "1", "0"],
+                                          input=payload, capture_output=True, env=env, timeout=10, check=False)
+                    lines = proc.stdout.decode().splitlines()
+                    checks = [line for line in lines if line.startswith("check HIP-P2P ")]
+                    failed = [line for line in lines if line.startswith("check ") and line.endswith(" pass=0")]
+                    timed = [line.split()[1] for line in lines if line.startswith("latency ")]
+                    observed = (proc.returncode, len(checks), len(failed), sorted(timed))
+                    expected = (1, 2, 1, []) if corrupt else (0, 2, 0, ["8060S-local"] * ROWS + ["pinned-host"] * ROWS)
+                    self.assertIn("unavailable HIP-P2P: hipMemcpyPeerAsync: hipErrorNotSupported", lines)
+                    self.assertEqual(observed, expected, proc.stderr.decode())
+                    self.assertTrue(checks[1].startswith("check HIP-P2P vs-8060S-solo rows=1 row=1 "))
+                    if corrupt:
+                        self.assertTrue(failed[0].startswith("check HIP-P2P vs-8060S-solo rows=1 row=0 "))
+                        self.assertIn(b"correctness failed; no timing", proc.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="run synthetic host tests without ROCm or any GPU")
@@ -175,7 +207,8 @@ def main() -> int:
     if args.self_test:
         if args.run_gpu or any(item is not None for item in gpu_args):
             parser.error("--self-test cannot take GPU or fixture arguments")
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(InputTests)
+        suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case)
+                                   for case in (InputTests, RunnerTests))
         if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
             return 1
         with tempfile.TemporaryDirectory() as directory:

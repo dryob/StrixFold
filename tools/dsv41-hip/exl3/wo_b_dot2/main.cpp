@@ -281,20 +281,41 @@ static bool report(std::string_view mode, std::string_view test, int m, int row,
     return e.pass();
 }
 
+static bool verify_batch(std::string_view mode, int m, const Solo& solo, const std::vector<float>& base,
+                         const std::vector<float>& candidate) {
+    bool pass = true;
+    for (int row = 0; row < m; ++row) {
+        const auto got = std::span(candidate).subspan(row * N, N);
+        pass &= report(mode, "solo-vs-batch", m, row, solo[row], got);
+        if (&base != &candidate) {
+            pass &= report(mode, "vs-8060S-batch", m, row, std::span(base).subspan(row * N, N), got);
+        }
+    }
+    return pass;
+}
+
 static bool verify(std::string_view mode, const Snapshots& base, const Snapshots& candidate) {
     bool pass = true;
     for (int row = 0; row < max_rows; ++row) {
         pass &= report(mode, "vs-8060S-solo", 1, row, base.solo[row], candidate.solo[row]);
     }
     for (int m = 2; m <= max_rows; ++m) {
-        for (int row = 0; row < m; ++row) {
-            const auto got = std::span(candidate.batch[m - 2]).subspan(row * N, N);
-            const auto ref = std::span(base.batch[m - 2]).subspan(row * N, N);
-            pass &= report(mode, "solo-vs-batch", m, row, candidate.solo[row], got);
-            if (&base != &candidate) pass &= report(mode, "vs-8060S-batch", m, row, ref, got);
-        }
+        pass &= verify_batch(mode, m, candidate.solo, base.batch[m - 2], candidate.batch[m - 2]);
     }
     return pass;
+}
+
+static void verify_offload(const Run& run, Mode mode, std::string_view name, const Snapshots& base, bool& pass) {
+    // Record each completed readback before a later transfer can mark the path unavailable.
+    Solo solo;
+    for (int row = 0; row < max_rows; ++row) {
+        solo[row] = run.snapshot_offload(mode, row, 1);
+        pass &= report(name, "vs-8060S-solo", 1, row, base.solo[row], solo[row]);
+    }
+    for (int m = 2; m <= max_rows; ++m) {
+        const auto batch = run.snapshot_offload(mode, 0, m);
+        pass &= verify_batch(name, m, solo, base.batch[m - 2], batch);
+    }
 }
 
 static void benchmark(const Run& run, const std::array<bool, modes.size()>& available, int warmups, int samples) {
@@ -376,8 +397,7 @@ static int run_gpu(char** argv) {
     for (std::size_t i = 1; i < modes.size(); ++i) {
         if (!available[i]) continue;
         try {
-            const auto result = snapshots([&](int start, int rows) { return run.snapshot_offload(modes[i], start, rows); });
-            pass &= verify(names[i], base, result);
+            verify_offload(run, modes[i], names[i], base, pass);
         } catch (const TransportUnavailable& err) {
             // Drain enqueued work before releasing mappings or continuing on a different transport.
             remote.select();
