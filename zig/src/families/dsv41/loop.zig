@@ -13,7 +13,7 @@ const o_lora = 1024;
 const shared_inter = 2304;
 const core_range = [2]usize{ 24, 36 };
 const coda_layers = [4]usize{ 36, 37, 38, 39 };
-const trained_passes = 3;
+pub const trained_passes = 3;
 const entry_rank = 128;
 const lora_rank = 16;
 
@@ -64,18 +64,19 @@ pub const Runtime = struct {
         return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
     }
 
-    /// The M1 serving path only admits explicit zero adapter mode above depth one.
+    /// Bounds the decode scheduler; bundle-specific hook admission is separate.
     pub fn checkDecode(cfg: Runtime) !void {
         try cfg.check();
         if (cfg.depth == 1) return;
-        if (!cfg.zero) return error.LoopAdapterDecodeUnsupported;
-        if (cfg.omega != 0) return error.BadLoopOmega;
+        if (cfg.depth > trained_passes) return error.BadLoopDepth;
+        if (cfg.zero and cfg.omega != 0) return error.BadLoopOmega;
     }
 
     /// Depth one retains the stock plan bytes, even if LOOP_ZERO was supplied.
     pub fn zeroHandshake(cfg: Runtime, buf: []u8) ![]const u8 {
         try cfg.checkDecode();
         if (cfg.depth == 1) return "";
+        if (!cfg.zero) return error.LoopAdapterRequiresHandshake;
         return std.fmt.bufPrint(buf, " loop=zero,{d},00000000,{s}", .{ cfg.depth, @tagName(cfg.ref) });
     }
 
@@ -300,6 +301,10 @@ pub const Tensor = struct {
     values: []const f32,
 };
 
+pub const DecodeTarget = enum { wq_a, wkv, wo_b };
+pub const EntryPart = enum { a, b, gm, gs };
+pub const LoraSide = enum { a, b };
+
 pub const Bundle = struct {
     arena: std.heap.ArenaAllocator,
     manifest: Manifest,
@@ -372,6 +377,24 @@ pub const Bundle = struct {
             .omega = cfg.omega,
             .ref = cfg.ref,
         };
+    }
+
+    /// Serving must not silently drop any of the mandatory R5-A hooks. The loader
+    /// still verifies the entire inventory; only entry and three projections are wired.
+    pub fn requireDecodeHooks(_: *const Bundle) error{LoopAdapterHooksUnsupported}!void {
+        return error.LoopAdapterHooksUnsupported; // wq_b, grouped wo_a and shared expert w1/w3/w2
+    }
+
+    pub fn entry(bundle: *const Bundle, pass: usize, part: EntryPart) !Tensor {
+        var buf: [64]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "entry.p{d}.{s}", .{ pass, @tagName(part) });
+        return bundle.tensors.get(key) orelse error.MissingLoopTensor;
+    }
+
+    pub fn decodeLora(bundle: *const Bundle, layer: usize, target: DecodeTarget, side: LoraSide) !Tensor {
+        var buf: [64]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "blocks.{d}.attn.linears.{s}.lora_{s}", .{ layer, @tagName(target), @tagName(side) });
+        return bundle.tensors.get(key) orelse error.MissingLoopTensor;
     }
 
     pub fn close(bundle: *Bundle) void {
@@ -518,6 +541,9 @@ test "loop: TP2 reassembles the R5-A inventory and both ranks bind the same full
     try expect.expectEqualStrings("4187f6040f1790474866991996b53bfb09fa54e8db969e27e6eb4eddc4c4eec2", &ranks[0].sha256);
     try expect.expectEqual(ranks[0].sha256, ranks[1].sha256);
     try expect.expectEqualStrings(" loop=4187f6040f179047,2,3e99999a,prev", hello);
+    try cfg.checkDecode();
+    try expect.expectError(error.LoopAdapterHooksUnsupported, ranks[0].requireDecodeHooks());
+    try expect.expectError(error.LoopAdapterRequiresHandshake, cfg.zeroHandshake(&buf1));
     try expect.expectError(error.LoopHandshakeMismatch, requirePeer(hello, ""));
     var peer = ranks[1]; // Borrow its arena/tensors; only the handshake settings change.
     peer.depth += 1;
@@ -594,7 +620,29 @@ test "loop: zero mode never reads files and has a distinct peer identity" {
     const deeper = try Runtime.parse(.{ .LOOP_ZERO = "1", .LOOP_DEPTH = "3" });
     try t.expectError(error.LoopHandshakeMismatch, requirePeer(hello, try deeper.zeroHandshake(&peer_buf)));
     try t.expectError(error.MissingLoopDirectory, (Runtime{ .depth = 2 }).checkDecode());
-    try t.expectError(error.LoopAdapterDecodeUnsupported, (Runtime{ .depth = 2, .dir = "unused" }).checkDecode());
+    try t.expectError(error.BadLoopDepth, (Runtime{ .depth = 4, .dir = "unused" }).checkDecode());
     try t.expectError(error.BadLoopDepth, Runtime.parse(.{ .LOOP_ZERO = "1", .LOOP_DEPTH = "4" }));
     try t.expectError(error.BadLoopZero, Runtime.parse(.{ .LOOP_ZERO = "yes" }));
+}
+
+test "loop: summing rank-local wo_b deltas matches the unsliced delta" {
+    const ref = @import("loop_ref.zig");
+    const a = [8]f32{ 1, -2, 3, 1, 2, 5, -4, 2 }; // A[4, 2], input rows split across TP2
+    const b = [6]f32{ 1, 2, -4, -3, 1, 2 }; // B[2, 3], replicated
+    const x = [4]f32{ 2, -3, 1, 5 };
+    const scale = 0.5;
+    var bytes: [a.len * 4]u8 = undefined;
+    for (a, 0..) |v, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], @bitCast(v), .little);
+    var mid: [2]f32 = undefined;
+    var full: [3]f32 = undefined;
+    var parts: [2][3]f32 = undefined;
+    ref.loraDelta(&full, &x, &a, &b, scale, &mid);
+    for (&parts, 0..) |*delta, rank| {
+        var local: [4]f32 = undefined;
+        const slice = try Slice.tp(.{ 4, 2 }, .rows, rank, 2);
+        slice.copy(&bytes, .{ 4, 2 }, &local);
+        ref.loraDelta(delta, x[rank * 2 ..][0..2], &local, &b, scale, &mid);
+    }
+    // Dyadic nonzero inputs avoid regrouping error in this partition test.
+    for (full, parts[0], parts[1]) |want, rank0, rank1| try std.testing.expectEqual(want, rank0 + rank1);
 }

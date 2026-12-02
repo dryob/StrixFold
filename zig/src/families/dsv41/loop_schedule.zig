@@ -11,8 +11,7 @@ pub const Pass = struct {
     id: usize = 0,
     ring: usize = 0, // 0 = model's base rings; 1.. = core-only tables
 
-    // M1 runs only base linears/experts on every pass and in the coda.
-    pub const lora = false;
+    lora: bool = false,
 
     pub fn site(pass: Pass, phase: coll.Phase, layer: usize) coll.Site {
         // Keep the original wire values for pass 0. High byte is the pass on repeats.
@@ -39,6 +38,7 @@ pub fn prefix(all: anytype, lo: usize, limit: usize) Span {
 
 pub const Tail = struct {
     depth: usize,
+    adapted: bool = false,
     next_pass: usize = 0,
 
     /// Core passes, then one coda carrying the last pass's result but using base rings.
@@ -46,8 +46,11 @@ pub const Tail = struct {
         const p = t.next_pass;
         if (p > t.depth) return null;
         t.next_pass += 1;
-        if (p == t.depth) return .{ .lo = core_end, .hi = layers, .pass = .{ .id = p - 1 } };
-        return .{ .lo = core_start, .hi = core_end, .pass = .{ .id = p, .ring = p } };
+        // plugin.py:run_looped_layers enables core LoRA on repeats and coda LoRA
+        // at depth > 1. R5-A control bundles (which also adapt pass 0) are not supported.
+        const adapted = t.adapted and t.depth > 1;
+        if (p == t.depth) return .{ .lo = core_end, .hi = layers, .pass = .{ .id = p - 1, .lora = adapted } };
+        return .{ .lo = core_start, .hi = core_end, .pass = .{ .id = p, .ring = p, .lora = adapted and p > 0 } };
     }
 };
 
@@ -70,7 +73,7 @@ const Trace = struct {
             .pass = span.pass.id,
             .ring = span.pass.ring,
             .ring_layer = if (has_ring) span.pass.ringLayer(layer) else null,
-            .lora = Pass.lora,
+            .lora = span.pass.lora and has_ring,
             .site = span.pass.site(phase, layer),
         };
         t.len += 1;
@@ -157,4 +160,22 @@ test "loop: depth two repeats only core on ring one, then returns to base rings"
 
 test "loop: depth three keeps all three core rings and sites distinct" {
     try checkTrace(3, &.{ .{ 0, 1, 0, 0 }, .{ 1, 14, 0, 0 }, .{ 14, 24, 0, 0 }, .{ 24, 36, 0, 0 }, .{ 24, 36, 1, 1 }, .{ 24, 36, 2, 2 }, .{ 36, 40, 2, 0 } });
+}
+
+test "loop: R5-A decode LoRA mask by layer and pass at depths one through three" {
+    // Each bit is one layer in 24..39; the high nibble is the coda.
+    const expected = [3][3]u16{
+        .{ 0, 0, 0 },
+        .{ 0, 0xffff, 0 },
+        .{ 0, 0x0fff, 0xffff },
+    };
+    for (expected, 1..) |want, depth| {
+        var tail: Tail = .{ .depth = depth, .adapted = true };
+        var got: [3]u16 = @splat(0);
+        while (tail.next()) |span| {
+            if (!span.pass.lora) continue;
+            for (span.lo..span.hi) |layer| got[span.pass.id] |= @as(u16, 1) << @intCast(layer - core_start);
+        }
+        try std.testing.expectEqual(want, got);
+    }
 }

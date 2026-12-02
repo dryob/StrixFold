@@ -11,6 +11,7 @@
 //! made on the host. A node of the four-node 2D split takes its column parts and their exchanges through round2d.zig's
 //! hooks (Engine.two).
 const loop = @import("loop.zig");
+const loop_gpu = @import("loop_gpu.zig");
 const schedule = @import("loop_schedule.zig");
 const hip_load = @import("hip_load.zig");
 const std = @import("std");
@@ -574,7 +575,7 @@ fn ropeOf(e: *const Engine, lay: weights.Layer) prompt.Rope {
 
 /// _attention2 with _kv_idx (kv_done: q_kv_norm wrote the window KV), the served switches, xh none (hc_rot off): the
 /// layer's attention partial pa [R, D] fp32 from its mixed rows x.
-fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ring: u64, sh: *prompt.Shared, li: usize) !void {
+fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ring: u64, sh: *prompt.Shared, li: usize, pass: schedule.Pass) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const t = e.t;
@@ -623,6 +624,18 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         const ldxs = [_]usize{ c.hidden, c.hidden, c.hidden, c.hidden };
         try prompt.grouped(e, ch, R, ls[0..n], xs[0..n], ldxs[0..n], outs[0..n], lds[0..n], dts[0..n]);
     }
+    // Stock, zero mode and core pass 0 retain the base projections byte for byte.
+    // Active wq_a/wkv weights and BF16 input rows are replicated, not gathered.
+    const adapter: ?*const loop_gpu.Decode = if (gpu.backend == .hip and pass.lora) blk: {
+        const b = if (rd.loop_buf) |*buf| buf else return error.MissingLoopBuffers;
+        break :blk if (b.adapter) |*open| open else return error.MissingLoopAdapter;
+    } else null;
+    if (gpu.backend == .hip) if (adapter) |a| {
+        const lora = &a.attention[li - schedule.core_start];
+        const kernel = rd.loop_buf.?.kernels.lora_add;
+        try lora.wq_a.add(kernel, e.s, R, rd.x, rd.qa, a.scale, false);
+        try lora.wkv.add(kernel, e.s, R, rd.x, rd.ykv, a.scale, false);
+    };
     try rd.mark(e, .a_in);
     // the indexer's top-k takes every entry it scans (short contexts): its selection needs no scores
     const has_idx = ratio != 0 and lay.idx_wq_b != null;
@@ -809,6 +822,13 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
+    // rd.u is the unrotated BF16 wo_a output even when its epilogue also writes rd.xb.
+    // This rank owns the matching rows of A; B is replicated. Add to
+    // the FP32 partial before the existing gather, without changing the base epilogue.
+    if (gpu.backend == .hip) if (adapter) |a| {
+        const lora = &a.attention[li - schedule.core_start];
+        try lora.wo_b.add(rd.loop_buf.?.kernels.lora_add, e.s, R, rd.u, rd.attnOut(e), a.scale, true);
+    };
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
 }
@@ -1079,25 +1099,28 @@ pub const LoopBuffers = if (gpu.backend == .hip) struct {
     zero_gate: u64,
     cd_ref: ?u64,
     kernels: hip_load.LoopKernels,
+    adapter: ?loop_gpu.Decode,
 
-    pub fn init(e: *const Engine, a: *prompt.Arena, kernels: hip_load.LoopKernels, cfg: loop.Runtime) !LoopBuffers {
+    pub fn init(e: *const Engine, a: *prompt.Arena, kernels: hip_load.LoopKernels, cfg: loop.Runtime, bundle: ?*const loop.Bundle) !LoopBuffers {
         const width = @as(usize, e.c.hc) * e.c.hidden;
         const h_bytes = e.round_rows * width * 2;
-        const zero_gate = try a.take(width * 4);
-        try prompt.fill(e, zero_gate, 0, width * 4);
+        if (!cfg.zero and bundle == null) return error.MissingLoopAdapter;
+        const zero_gate = if (cfg.zero) try a.take(width * 4) else 0;
+        if (cfg.zero) try prompt.fill(e, zero_gate, 0, width * 4);
         return .{
             .anchor_h = try a.take(h_bytes),
             .anchor_pre = try a.take(e.round_rows * e.c.hc * 4),
             .zero_gate = zero_gate,
             .cd_ref = if (cfg.omega != 0) try a.take(h_bytes) else null,
             .kernels = kernels,
+            .adapter = if (bundle) |weights_bundle| try loop_gpu.Decode.upload(e, a, weights_bundle) else null,
         };
     }
 } else void;
 
 fn loopTail(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, lp: LoopDecode) !void {
     if (gpu.backend != .hip) return error.LoopNeedsHip;
-    const b = rd.loop_buf orelse return error.MissingLoopBuffers;
+    const b = if (rd.loop_buf) |*buf| buf else return error.MissingLoopBuffers;
     const c = e.c;
     const n = rd.r * c.hc;
     const h_bytes = n * c.hidden * 2;
@@ -1105,15 +1128,21 @@ fn loopTail(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, r
     const launch: gpu.Config = .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = hip_load.LoopKernels.block } };
     try gpu.copyD2DAsync(e.d, e.s.handle, b.anchor_h, cy.h, h_bytes);
     try gpu.copyD2DAsync(e.d, e.s.handle, b.anchor_pre, cy.pre, pre_bytes);
-    var tail: schedule.Tail = .{ .depth = lp.cfg.depth };
+    var tail: schedule.Tail = .{ .depth = lp.cfg.depth, .adapted = b.adapter != null };
     while (tail.next()) |span| {
         const is_core = span.lo == schedule.core_start;
         if (is_core and span.pass.id != 0) {
             // Zero mode uses the kernel's bit-copy branch: both gates read the same zero buffer,
             // so the unused projections are never dereferenced. Write into the spare stream.
+            const slot: loop_gpu.Entry = if (b.adapter) |*adapter| adapter.entry[span.pass.id - 1] else .{
+                .a = 0,
+                .b = 0,
+                .gs = b.zero_gate,
+                .gm = b.zero_gate,
+            };
             try b.kernels.entry.launch(e.s, launch, .{ .a = .{
-                .anchor = b.anchor_h, .state = cy.h, .gs = b.zero_gate, .gm = b.zero_gate,
-                .a = 0, .b = 0, .out = cy.spare, .dim = @intCast(c.hidden), .hc = @intCast(c.hc),
+                .anchor = b.anchor_h, .state = cy.h, .gs = slot.gs, .gm = slot.gm,
+                .a = slot.a, .b = slot.b, .out = cy.spare, .dim = @intCast(c.hidden), .hc = @intCast(c.hc),
             } });
             std.mem.swap(u64, &cy.h, &cy.spare);
             try gpu.copyD2DAsync(e.d, e.s.handle, cy.pre, b.anchor_pre, pre_bytes);
@@ -1188,7 +1217,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             ntap += 1;
         }
         try Probe.check(probe, .attn_in, l, rd.x);
-        try attention(e, rd, ch, cs, rings[cy.pass.ringLayer(l)], &sh, l);
+        try attention(e, rd, ch, cs, rings[cy.pass.ringLayer(l)], &sh, l, cy.pass);
         try rd.mark(e, .attn);
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries

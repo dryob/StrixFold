@@ -277,6 +277,13 @@ pub const Model = struct {
             if (o.modalities != .text) return error.LoopNeedsText;
             if (o.disk) return error.LoopNoDiskCache;
         }
+        // Stock and zero-adapter startup never look at the adapter directory.
+        var loop_bundle = try loop.Bundle.open(gpa, io, loop_cfg, o.rank);
+        defer if (loop_bundle) |*bundle| bundle.close();
+        if (loop_bundle) |*bundle| bundle.requireDecodeHooks() catch |err| {
+            std.log.err("dsv41: real loop adapter not supported: missing wq_b, wo_a and shared-expert LoRA hooks", .{});
+            return err;
+        };
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;
@@ -408,7 +415,7 @@ pub const Model = struct {
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
             var plan: [512]u8 = undefined;
-            const id = try m.identity(o, &plan);
+            const id = try m.identity(o, &plan, if (loop_bundle) |*bundle| bundle else null);
             m.plan_text = try a.dupe(u8, id.plan);
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
@@ -561,7 +568,7 @@ pub const Model = struct {
                 r.* = try m.arena.take(bytes);
                 try gpu.fill8Async(d, m.stream.handle, r.*, 0, bytes);
             }
-            m.rd.loop_buf = try round.LoopBuffers.init(&m.eng, &m.arena, kernels, loop_cfg);
+            m.rd.loop_buf = try round.LoopBuffers.init(&m.eng, &m.arena, kernels, loop_cfg, if (loop_bundle) |*bundle| bundle else null);
         };
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
@@ -682,7 +689,7 @@ pub const Model = struct {
 
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
-    fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
+    fn identity(m: *const Model, o: Options, buf: []u8, loop_bundle: ?*const loop.Bundle) !coll.Identity {
         var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "" };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
@@ -716,7 +723,7 @@ pub const Model = struct {
             .strict = strict,
             .disk = o.disk,
             .edit = m.edit_id,
-            .loop_suffix = try m.loop_cfg.zeroHandshake(&lb),
+            .loop_suffix = if (loop_bundle != null) try loop.handshake(loop_bundle, &lb) else try m.loop_cfg.zeroHandshake(&lb),
             .hc_inline = tri_hc.inline_mix,
             .image_rows = o.image_rows,
         });
