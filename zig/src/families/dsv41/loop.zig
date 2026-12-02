@@ -24,10 +24,12 @@ pub const Runtime = struct {
     depth: u32 = 1,
     omega: f32 = 0,
     ref: CdRef = .prev,
+    zero: bool = false,
 
     pub const Keys = struct {
         LOOP_DIR: ?[]const u8 = null,
         LOOP_DEPTH: ?[]const u8 = null,
+        LOOP_ZERO: ?[]const u8 = null,
         LOOP_CD_OMEGA: ?[]const u8 = null,
         LOOP_CD_REF: ?[]const u8 = null,
     };
@@ -39,8 +41,42 @@ pub const Runtime = struct {
         if (keys.LOOP_DEPTH) |s| cfg.depth = std.fmt.parseInt(u32, trim(s), 10) catch return error.BadLoopDepth;
         if (keys.LOOP_CD_OMEGA) |s| cfg.omega = std.fmt.parseFloat(f32, trim(s)) catch return error.BadLoopOmega;
         if (keys.LOOP_CD_REF) |s| cfg.ref = std.meta.stringToEnum(CdRef, trim(s)) orelse return error.BadLoopCdRef;
+        if (keys.LOOP_ZERO) |s| {
+            const v = trim(s);
+            if (std.mem.eql(u8, v, "1")) cfg.zero = true else if (!std.mem.eql(u8, v, "0")) return error.BadLoopZero;
+        }
         try cfg.check();
+        if (cfg.zero) cfg.omega = 0;
         return cfg;
+    }
+
+    pub fn fromEnv() !Runtime {
+        return parse(.{
+            .LOOP_DIR = env("TF_DS_LOOP_DIR"),
+            .LOOP_DEPTH = env("TF_DS_LOOP_DEPTH"),
+            .LOOP_ZERO = env("TF_DS_LOOP_ZERO"),
+            .LOOP_CD_OMEGA = env("TF_DS_LOOP_CD_OMEGA"),
+            .LOOP_CD_REF = env("TF_DS_LOOP_CD_REF"),
+        });
+    }
+
+    fn env(comptime name: [:0]const u8) ?[]const u8 {
+        return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+    }
+
+    /// The M1 serving path only admits explicit zero adapter mode above depth one.
+    pub fn checkDecode(cfg: Runtime) !void {
+        try cfg.check();
+        if (cfg.depth == 1) return;
+        if (!cfg.zero) return error.LoopAdapterDecodeUnsupported;
+        if (cfg.omega != 0) return error.BadLoopOmega;
+    }
+
+    /// Depth one retains the stock plan bytes, even if LOOP_ZERO was supplied.
+    pub fn zeroHandshake(cfg: Runtime, buf: []u8) ![]const u8 {
+        try cfg.checkDecode();
+        if (cfg.depth == 1) return "";
+        return std.fmt.bufPrint(buf, " loop=zero,{d},00000000,{s}", .{ cfg.depth, @tagName(cfg.ref) });
     }
 
     fn trim(value: []const u8) []const u8 {
@@ -51,7 +87,10 @@ pub const Runtime = struct {
         if (cfg.depth == 0) return error.BadLoopDepth;
         if (!std.math.isFinite(cfg.omega)) return error.BadLoopOmega;
         if (std.mem.indexOfScalar(u8, cfg.dir, 0) != null) return error.BadLoopDirectory;
-        if (cfg.depth > 1 and cfg.dir.len == 0) return error.MissingLoopDirectory;
+        if (cfg.depth > 1) {
+            if (cfg.zero and cfg.depth > trained_passes) return error.BadLoopDepth;
+            if (!cfg.zero and cfg.dir.len == 0) return error.MissingLoopDirectory;
+        }
     }
 };
 
@@ -271,10 +310,10 @@ pub const Bundle = struct {
     omega: f32,
     ref: CdRef,
 
-    /// Null is reserved for explicit/default depth 1. All failures at depth > 1 propagate to the startup caller.
+    /// Depth one and explicit zero mode have no bundle. Real-adapter failures propagate.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, cfg: Runtime, rank: usize) !?Bundle {
         try cfg.check();
-        if (cfg.depth == 1) return null;
+        if (cfg.depth == 1 or cfg.zero) return null;
         if (rank >= tp_size) return error.BadLoopRank;
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
@@ -534,4 +573,25 @@ test "loop: pad before slicing on rows and columns" {
     empty.copy(&bytes, .{ 3, 2 }, &absent);
     try std.testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0, 0, 0 }, &absent);
     try std.testing.expectError(error.BadLoopPartition, Slice.tp(.{ 2, 3 }, .columns, 1, 1));
+}
+
+test "loop: zero mode never reads files and has a distinct peer identity" {
+    const t = std.testing;
+    const zero = try Runtime.parse(.{ .LOOP_ZERO = " 1 ", .LOOP_DEPTH = "2", .LOOP_DIR = "no-such-loop-fixture", .LOOP_CD_OMEGA = "0.3" });
+    try zero.checkDecode();
+    try t.expectEqual(@as(f32, 0), zero.omega);
+    try t.expect(try Bundle.open(t.allocator, t.io, zero, 0) == null);
+    var buf: [80]u8 = undefined;
+    const hello = try zero.zeroHandshake(&buf);
+    try t.expectEqualStrings(" loop=zero,2,00000000,prev", hello);
+    var peer_buf: [80]u8 = undefined;
+    const stock = try Runtime.parse(.{ .LOOP_ZERO = "1" });
+    try t.expectEqualStrings("", try stock.zeroHandshake(&peer_buf));
+    try t.expectError(error.LoopHandshakeMismatch, requirePeer(hello, try stock.zeroHandshake(&peer_buf)));
+    const deeper = try Runtime.parse(.{ .LOOP_ZERO = "1", .LOOP_DEPTH = "3" });
+    try t.expectError(error.LoopHandshakeMismatch, requirePeer(hello, try deeper.zeroHandshake(&peer_buf)));
+    try t.expectError(error.MissingLoopDirectory, (Runtime{ .depth = 2 }).checkDecode());
+    try t.expectError(error.LoopAdapterDecodeUnsupported, (Runtime{ .depth = 2, .dir = "unused" }).checkDecode());
+    try t.expectError(error.BadLoopDepth, Runtime.parse(.{ .LOOP_ZERO = "1", .LOOP_DEPTH = "4" }));
+    try t.expectError(error.BadLoopZero, Runtime.parse(.{ .LOOP_ZERO = "yes" }));
 }
