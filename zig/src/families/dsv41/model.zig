@@ -21,6 +21,8 @@ const exl3_prefill = @import("exl3_prefill.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const edit_mod = @import("edit.zig");
+const loop = @import("loop.zig");
+const loop_schedule = @import("loop_schedule.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const ops_mod = @import("ops.zig");
 const exact = @import("exact.zig");
@@ -202,6 +204,8 @@ pub const Model = struct {
     blas: blas.Blas,
     rings: []u64, // each layer's window rings, max_streams slots
     ring_view: []u64, // a filling stream's slot of them
+    loop_cfg: loop.Runtime,
+    loop_rings: []u64, // extra rings in (pass, core layer) order, each holding all slots
     rd: round.Round,
     graphs: ?round.Graphs = null,
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
@@ -264,6 +268,15 @@ pub const Model = struct {
         if (o.prefetch and gpu.backend != .hip and !gpu.features.l2_prefetch) return error.NoL2Prefetch;
         if (o.modalities == .text_image and !gpu.features.vision) return error.VisionUnsupported;
         if (o.image_rows < image_rows_min or o.image_rows > image_rows_max) return error.BadImageTokens;
+        const loop_cfg = try loop.Runtime.fromEnv();
+        try loop_cfg.checkDecode();
+        if (loop_cfg.depth > 1) {
+            if (gpu.backend != .hip or o.world != 2) return error.LoopNeedsHipTp2;
+            if (o.graphs) return error.LoopNeedsEager;
+            if (o.drafts) return error.LoopNeedsNoDrafts;
+            if (o.modalities != .text) return error.LoopNeedsText;
+            if (o.disk) return error.LoopNoDiskCache;
+        }
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;
@@ -272,6 +285,8 @@ pub const Model = struct {
         m.aux = .{};
         m.dk = null;
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
+        m.loop_cfg = loop_cfg;
+        m.loop_rings = &.{};
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         m.spans = .empty;
         m.img_buf = null;
@@ -333,6 +348,15 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
+        if (loop_cfg.depth > 1) {
+            if (c.layers != loop_schedule.layers or c.hidden != 5120 or c.hc != 4 or
+                !c.index_sources.has(loop_schedule.core_start) or c.candidate_source >= loop_schedule.core_start)
+                return error.BadLoopLayout;
+            for (c.engram_layers.slice()) |l| if (l >= loop_schedule.core_start) return error.BadLoopLayout;
+            // Per-pass cache state is only the SWA ring. No core layer may write shared compressed rows or taps.
+            for (c.kv_sources.slice()) |l| if (l >= loop_schedule.core_start and l < loop_schedule.core_end) return error.BadLoopLayout;
+            for (c.dspark_taps.slice()) |l| if (l >= loop_schedule.core_start and l < loop_schedule.core_end) return error.BadLoopLayout;
+        }
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
         // 32 MiB: a split prompt half's Engram rows (n x the projection's K bf16, 6 MiB at 1,024 rows) go up in one
@@ -350,6 +374,10 @@ pub const Model = struct {
             m.aux_which = try tri_aux.Which.fromEnv();
         }
         errdefer if (gpu.backend == .hip) m.kit.deinit();
+        // Bind only for loop mode; stock startup still works with pre-loop kits.
+        const loop_kernels = if (gpu.backend == .hip and loop_cfg.depth > 1)
+            try hip_load.loop(m.kit) orelse return error.MissingLoopKernels
+        else null;
 
         // the weights (and the DSpark blocks) from the lane's rank cache
         m.cache_dir = try std.Io.Dir.cwd().openDir(io, o.cache_dir, .{ .iterate = true });
@@ -526,6 +554,15 @@ pub const Model = struct {
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
+        if (gpu.backend == .hip) if (loop_kernels) |kernels| {
+            const bytes = m.streams * m.eng.ringBytes();
+            m.loop_rings = try a.alloc(u64, (loop_cfg.depth - 1) * loop_schedule.core_layers);
+            for (m.loop_rings) |*r| {
+                r.* = try m.arena.take(bytes);
+                try gpu.fill8Async(d, m.stream.handle, r.*, 0, bytes);
+            }
+            m.rd.loop_buf = try round.LoopBuffers.init(&m.eng, &m.arena, kernels, loop_cfg);
+        };
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
             m.graphs = round.Graphs.init(gpa);
@@ -660,6 +697,7 @@ pub const Model = struct {
         // rank caches) and serve.conf's hash, each a 16-hex prefix; the KV caches' formats; strict mode
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [128]u8 = undefined;
+        var lb: [80]u8 = undefined;
         id.plan = try planText(buf, .{
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
@@ -678,6 +716,7 @@ pub const Model = struct {
             .strict = strict,
             .disk = o.disk,
             .edit = m.edit_id,
+            .loop_suffix = try m.loop_cfg.zeroHandshake(&lb),
             .hc_inline = tri_hc.inline_mix,
             .image_rows = o.image_rows,
         });
@@ -708,6 +747,7 @@ pub const Model = struct {
         strict: bool,
         disk: bool, // sf-disk: " disk=1" at the end, only when on (the text is the stock one when off)
         edit: []const u8 = "", // TF_DS_EDIT's file by its hash: " edit=<16 hex>" at the end, only when set
+        loop_suffix: []const u8 = "", // nonempty only for loop serving
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
     };
@@ -718,12 +758,12 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
-            img,
+            img, p.loop_suffix,
         });
     }
 
@@ -826,7 +866,7 @@ pub const Model = struct {
             if (k != 0) n += pb;
             if (sc != 0) n += pb;
         }
-        return n;
+        return n + m.loop_rings.len * m.eng.ringBytes();
     }
 
     /// Slot `slot`'s own state into `buf` (save: true) or back from it, in the stream's order (no wait): with the
@@ -844,6 +884,11 @@ pub const Model = struct {
                 try m.copyState(live + slot * pb, at, pb, save);
                 at += pb;
             };
+        }
+        // Append only the extra rings; the stock snapshot layout is byte-for-byte unchanged.
+        for (m.loop_rings) |r| {
+            try m.copyState(r + slot * rb, at, rb, save);
+            at += rb;
         }
     }
 
@@ -943,6 +988,20 @@ pub const Model = struct {
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head. pre_read: rank
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
+        const head = try m.fillChunkBase(seq, start, n, replay, pre_read);
+        // Only zero mode can copy pass 0's KV. Do so at head-producing chunk boundaries on both
+        // ranks, including a continuation from a kept prompt. Encoder-only chunks never touch it.
+        if (head and m.loop_rings.len != 0) {
+            const rb = m.eng.ringBytes();
+            for (m.loop_rings, 0..) |dst, i| {
+                const src = m.ring_view[loop_schedule.core_start + i % loop_schedule.core_layers];
+                try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, dst + m.fill_slot * rb, src, rb);
+            }
+        }
+        return head;
+    }
+
+    fn fillChunkBase(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
@@ -1319,7 +1378,11 @@ pub const Model = struct {
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        if (m.loop_cfg.depth == 1) {
+            try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        } else {
+            try round.forwardLoop(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, rows, m.context_cap, m.loop_cfg, m.loop_rings);
+        }
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
             try m.stream.synchronize();

@@ -393,7 +393,10 @@ pub fn requirePeer(local: []const u8, peer: []const u8) !void {
 
 const fixture = @import("loop_fixture.zig");
 comptime {
-    if (@import("builtin").is_test) _ = @import("loop_ref.zig");
+    if (@import("builtin").is_test) {
+        _ = @import("loop_ref.zig");
+        _ = @import("loop_schedule.zig");
+    }
 }
 
 test "loop: serve settings are opt-in and depth one has no file or handshake dependency" {

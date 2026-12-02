@@ -129,6 +129,15 @@ fn finishSplit(t: Tri, x: u64, part: u64, base: u64, scale: u64, pre_in: u64, no
     }), &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024), ci("NROT", 0), ci("RSPLIT", 1), ci("SINK", @intFromBool(!deferred)), t.pdlConst() });
 }
 
+/// Materialize the bf16 streams with the same explicit fmas as the posted decode mix.
+pub fn postOnly(t: Tri, h: u64, ps: Posted, post: u64, comb: u64, rows: usize, d: usize) !void {
+    std.debug.assert(ps.h_out != h);
+    try t.run("_hc_post_only", .{ u(rows), hc_blocks, 1 }, &.{
+        p("X", "*bf16", h),       p("XO", "*bf16", ps.h_out), p("G", "*fp32", ps.gathered), aot.int("RS", @intCast(rows * d)),
+        p("POST", "*fp32", post), p("COMB", "*fp32", comb),
+    }, &.{ ci("WIDE", 4 * d), ci("D", d), ci("KB", 4 * d / hc_blocks), ci("WORLD", ps.world), t.pdlConst() });
+}
+
 /// _hc_sinkhorn: the finish's Sinkhorn half (pre_out, post, comb from the mixes' partial sums), a program a row.
 fn sinkhorn(t: Tri, part: u64, base: u64, scale: u64, pre_out: u64, post: u64, comb: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize) !void {
     try t.run("_hc_sinkhorn", .{ u(rows), 1, 1 }, &.{
@@ -155,10 +164,7 @@ pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, nor
     if (sink != null and posted != null and hcDotsOn(d)) {
         // hc_dots: the post alone and the finish here, the mixes of the stored streams and the Sinkhorn on the side one
         const ps = posted.?;
-        try t.run("_hc_post_only", .{ u(rows), hc_blocks, 1 }, &.{
-            p("X", "*bf16", h),       p("XO", "*bf16", ps.h_out), p("G", "*fp32", ps.gathered), aot.int("RS", @intCast(rows * d)),
-            p("POST", "*fp32", post), p("COMB", "*fp32", comb),
-        }, &.{ ci("WIDE", 4 * d), ci("D", d), ci("KB", 4 * d / hc_blocks), ci("WORLD", ps.world), t.pdlConst() });
+        try postOnly(t, h, ps, post, comb, rows, d);
         if (fuse and sink.?.cnt != 0) {
             try fused(t, ps.h_out, fn_w, part, sink.?.cnt, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, rows, d);
             return ps.h_out;
