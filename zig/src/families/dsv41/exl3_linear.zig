@@ -139,11 +139,11 @@ fn template3(s: []const u8) ?[3]u32 {
 
 /// Exl3Group.rotated's `rot` for a layer: its outputs also rotated into the next layer's input rows (rot_many's bits
 /// of y): that layer's suh, its rotated rows (fp16, row stride ldr) and the output's column offset there.
-pub const RotOut = struct { suh: u64, xh: u64, ldr: i64, off: u32 };
+pub const RotOut = @import("exl3_fold.zig").RotOut;
 
 /// Exl3Group.rotated's `rope` for a layer: its bf16 outputs leave with rope_heads applied (cos / sin fp32 [*, rd / 2],
 /// positions int64 [M], heads of hd columns, RoPE on their last rd).
-pub const RopeOut = struct { cos: u64, sin: u64, pos: u64, hd: u32, rd: u32 };
+pub const RopeOut = @import("exl3_fold.zig").RopeOut;
 
 /// One layer's call: its rotated input rows, its output rows and dtype, its split-K counters (int32 [8 N / 128], left
 /// zero by the kernel) and, for SK > 1, its partials' place in the launch's Z; the folds its epilogue makes.

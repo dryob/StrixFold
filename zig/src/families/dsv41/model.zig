@@ -281,7 +281,7 @@ pub const Model = struct {
         var loop_bundle = try loop.Bundle.open(gpa, io, loop_cfg, o.rank);
         defer if (loop_bundle) |*bundle| bundle.close();
         if (loop_bundle) |*bundle| bundle.requireDecodeHooks() catch |err| {
-            std.log.err("dsv41: real loop adapter not supported: missing wq_b, wo_a and shared-expert LoRA hooks", .{});
+            std.log.err("dsv41: real loop adapter not supported: missing shared-expert LoRA hooks (w1/w3/w2)", .{});
             return err;
         };
         const m = try gpa.create(Model);
@@ -568,7 +568,7 @@ pub const Model = struct {
                 r.* = try m.arena.take(bytes);
                 try gpu.fill8Async(d, m.stream.handle, r.*, 0, bytes);
             }
-            m.rd.loop_buf = try round.LoopBuffers.init(&m.eng, &m.arena, kernels, loop_cfg, if (loop_bundle) |*bundle| bundle else null);
+            m.rd.loop_buf = try round.LoopBuffers.init(&m.eng, &m.arena, kernels, loop_cfg, if (loop_bundle) |*bundle| bundle else null, sp);
         };
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {

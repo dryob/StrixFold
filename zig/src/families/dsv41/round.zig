@@ -13,6 +13,7 @@
 const loop = @import("loop.zig");
 const loop_gpu = @import("loop_gpu.zig");
 const schedule = @import("loop_schedule.zig");
+const plan = @import("plan.zig");
 const hip_load = @import("hip_load.zig");
 const std = @import("std");
 const gpu = @import("gpu");
@@ -655,11 +656,18 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             const xh = rd.xhq + n * R * c.q_lora * 2;
             rot[n] = .{ .suh = l.suh, .h = xh };
             calls[n] = .{ .layer = l, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = xh, .y = outs[n], .ldy = @intCast(l.n), .y_dtype = .bf16, .counters = 0 };
-            if (n == 0) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
+            if (n == 0) calls[n].rope = exl3_linear.RopeOut.forDecode(.{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) }, adapter != null);
             n += 1;
         }
         try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..n], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
         try prompt.groupedRotated(e, ch, R, calls[0..n]);
+        // hooked_wq_b_proj adds to q before RoPE, from wq_b's post-q-RMSNorm
+        // latent (rd.qr), not the pre-norm rd.qa or the EXL3-rotated rd.xhq.
+        if (gpu.backend == .hip) if (adapter) |a| {
+            const lora = &a.attention[li - schedule.core_start];
+            try lora.wq_b.add(rd.loop_buf.?.kernels.lora_add, e.s, R, rd.qr, rd.q, a.scale, false);
+            try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
+        };
     }
     // the prefetch: this layer's wo_a and wo_b behind q's linears
     {
@@ -801,21 +809,32 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const uw = lay.groups * lay.wo_a[0].n;
     var col: usize = 0;
     var off: usize = 0;
-    // a dense wo_b (weights.Linear.dense) reads u as it is: wo_a's epilogue rotates no rows for it
+    // Dense wo_b reads u as-is. With wo_a LoRA, EXL3 wo_b also waits for
+    // the delta before rotating u; inactive passes retain the original fold.
     const dense_wo_b = lay.wo_b.dense != 0;
     if ((dense_wo_b or lay.wo_b_edit != null) and two2d(e) != null) return error.NotPortedYet;
     for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-        const rot: ?exl3_linear.RotOut = if (two2d(e)) |tw| round2d.woRot(tw, lay, col) else if (dense_wo_b) null else .{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
+        const rot: ?exl3_linear.RotOut = if (two2d(e)) |tw| round2d.woRot(tw, lay, col) else exl3_linear.RotOut.forDecode(.{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) }, dense_wo_b, adapter != null);
         calls[gi] = .{ .layer = wo, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xhwo + off * 2, .y = rd.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = 0, .rot = rot };
         col += wo.n;
         off += R * wo.k;
     }
     try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
+    // math_ops.grouped_wo_a_lora_delta consumes inverse-RoPE heads. In
+    // _sparse_attn_merge_rot2, OUT (rd.o) is written AFTER inverse RoPE,
+    // as row-major BF16. Only XH (rd.xhwo) has the additional EXL3 rotation
+    // and FP16 conversion. Each group is a contiguous span of local heads.
+    if (gpu.backend == .hip) if (adapter) |a| {
+        const lora = &a.attention[li - schedule.core_start];
+        try lora.wo_a.add(rd.loop_buf.?.kernels.wo_a, e.s, R, rd.o, rd.u, a.scale);
+    };
     try rd.mark(e, .a_woa);
     if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
     try rd.mark(e, .a_x);
     if (dense_wo_b) {
         try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+    } else if (adapter != null) {
+        try prompt.grouped(e, ch, R, &.{lay.wo_b}, &.{rd.u}, &.{uw}, &.{rd.attnOut(e)}, &.{lay.wo_b.n}, &.{.f32});
     } else {
         var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
         try prompt.groupedRotated(e, ch, R, &cb_call);
@@ -824,7 +843,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     // rd.u is the unrotated BF16 wo_a output even when its epilogue also writes rd.xb.
     // This rank owns the matching rows of A; B is replicated. Add to
-    // the FP32 partial before the existing gather, without changing the base epilogue.
+    // the FP32 partial before the existing gather.
     if (gpu.backend == .hip) if (adapter) |a| {
         const lora = &a.attention[li - schedule.core_start];
         try lora.wo_b.add(rd.loop_buf.?.kernels.lora_add, e.s, R, rd.u, rd.attnOut(e), a.scale, true);
@@ -1101,7 +1120,7 @@ pub const LoopBuffers = if (gpu.backend == .hip) struct {
     kernels: hip_load.LoopKernels,
     adapter: ?loop_gpu.Decode,
 
-    pub fn init(e: *const Engine, a: *prompt.Arena, kernels: hip_load.LoopKernels, cfg: loop.Runtime, bundle: ?*const loop.Bundle) !LoopBuffers {
+    pub fn init(e: *const Engine, a: *prompt.Arena, kernels: hip_load.LoopKernels, cfg: loop.Runtime, bundle: ?*const loop.Bundle, split: plan.Split) !LoopBuffers {
         const width = @as(usize, e.c.hc) * e.c.hidden;
         const h_bytes = e.round_rows * width * 2;
         if (!cfg.zero and bundle == null) return error.MissingLoopAdapter;
@@ -1113,7 +1132,8 @@ pub const LoopBuffers = if (gpu.backend == .hip) struct {
             .zero_gate = zero_gate,
             .cd_ref = if (cfg.omega != 0) try a.take(h_bytes) else null,
             .kernels = kernels,
-            .adapter = if (bundle) |weights_bundle| try loop_gpu.Decode.upload(e, a, weights_bundle) else null,
+            // Zero mode has no bundle and takes the same allocations and fills as before.
+            .adapter = if (bundle) |weights_bundle| try loop_gpu.Decode.upload(e, a, weights_bundle, split) else null,
         };
     }
 } else void;

@@ -301,7 +301,7 @@ pub const Tensor = struct {
     values: []const f32,
 };
 
-pub const DecodeTarget = enum { wq_a, wkv, wo_b };
+pub const DecodeTarget = enum { wq_a, wq_b, wkv, wo_b };
 pub const EntryPart = enum { a, b, gm, gs };
 pub const LoraSide = enum { a, b };
 
@@ -380,9 +380,9 @@ pub const Bundle = struct {
     }
 
     /// Serving must not silently drop any of the mandatory R5-A hooks. The loader
-    /// still verifies the entire inventory; only entry and three projections are wired.
+    /// still verifies the entire inventory; entry and all five attention projections are wired.
     pub fn requireDecodeHooks(_: *const Bundle) error{LoopAdapterHooksUnsupported}!void {
-        return error.LoopAdapterHooksUnsupported; // wq_b, grouped wo_a and shared expert w1/w3/w2
+        return error.LoopAdapterHooksUnsupported; // shared expert w1/w3/w2
     }
 
     pub fn entry(bundle: *const Bundle, pass: usize, part: EntryPart) !Tensor {
@@ -394,6 +394,13 @@ pub const Bundle = struct {
     pub fn decodeLora(bundle: *const Bundle, layer: usize, target: DecodeTarget, side: LoraSide) !Tensor {
         var buf: [64]u8 = undefined;
         const key = try std.fmt.bufPrint(&buf, "blocks.{d}.attn.linears.{s}.lora_{s}", .{ layer, @tagName(target), @tagName(side) });
+        return bundle.tensors.get(key) orelse error.MissingLoopTensor;
+    }
+
+    /// Groups are keyed by global id, not by their slot in the rank's packed buffer.
+    pub fn decodeWoA(bundle: *const Bundle, layer: usize, group: usize, side: LoraSide) !Tensor {
+        var buf: [64]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "blocks.{d}.attn.linears.wo_a.g{d}.lora_{s}", .{ layer, group, @tagName(side) });
         return bundle.tensors.get(key) orelse error.MissingLoopTensor;
     }
 
@@ -419,6 +426,7 @@ comptime {
     if (@import("builtin").is_test) {
         _ = @import("loop_ref.zig");
         _ = @import("loop_schedule.zig");
+        _ = @import("exl3_fold.zig");
     }
 }
 
@@ -645,4 +653,108 @@ test "loop: summing rank-local wo_b deltas matches the unsliced delta" {
     }
     // Dyadic nonzero inputs avoid regrouping error in this partition test.
     for (full, parts[0], parts[1]) |want, rank0, rank1| try std.testing.expectEqual(want, rank0 + rank1);
+}
+
+test "loop: concatenating rank-local wq_b head deltas matches the unsliced delta" {
+    const ref = @import("loop_ref.zig");
+    const config = @import("config.zig");
+    const Split = @import("plan.zig").Split;
+    // Keep the model's head count but use two scalars per head for the oracle.
+    const hd = 2;
+    const cols = q_heads * hd;
+    const rank_dim = 2;
+    var why: config.Why = .{};
+    var c = try config.parse(std.testing.allocator, config.test_config, &why);
+    c.head_dim = hd;
+    const a = [6]f32{ 1, -2, 3, 1, 2, 5 };
+    const x = [3]f32{ 2, -3, 1 };
+    const scale = 0.5;
+    var b: [rank_dim * cols]f32 = undefined;
+    var bytes: [b.len * 4]u8 = undefined;
+    for (&b, 0..) |*v, i| {
+        v.* = @floatFromInt(@as(i32, @intCast(i)) - 7);
+        std.mem.writeInt(u32, bytes[i * 4 ..][0..4], @bitCast(v.*), .little);
+    }
+    var a_bytes: [a.len * 4]u8 = undefined;
+    for (a, 0..) |v, i| std.mem.writeInt(u32, a_bytes[i * 4 ..][0..4], @bitCast(v), .little);
+    var mid: [rank_dim]f32 = undefined;
+    var full: [cols]f32 = undefined;
+    var joined: [cols]f32 = undefined;
+    ref.loraDelta(&full, &x, &a, &b, scale, &mid);
+    for (0..tp_size) |rank| {
+        const split: Split = .{ .rank = @intCast(rank), .world = tp_size };
+        const begin, const end = split.wqB(c);
+        const width = cols / tp_size;
+        try std.testing.expectEqual([2]usize{ rank * width, (rank + 1) * width }, .{ begin, end });
+        const a_slice = try Slice.tp(.{ x.len, rank_dim }, .replicated, rank, rank_dim);
+        const b_slice = try Slice.tp(.{ rank_dim, cols }, .columns, rank, width);
+        var local_a: [a.len]f32 = undefined;
+        var local_b: [rank_dim * width]f32 = undefined;
+        a_slice.copy(&a_bytes, .{ x.len, rank_dim }, &local_a);
+        b_slice.copy(&bytes, .{ rank_dim, cols }, &local_b);
+        ref.loraDelta(joined[begin..end], &x, &local_a, &local_b, scale, &mid);
+    }
+    try std.testing.expectEqualSlices(f32, &full, &joined);
+}
+
+test "loop: TP2 wo_a preserves contiguous head-group order and grouped deltas" {
+    const ref = @import("loop_ref.zig");
+    const config = @import("config.zig");
+    const Split = @import("plan.zig").Split;
+    const t = std.testing;
+    var why: config.Why = .{};
+    const c = try config.parse(t.allocator, config.test_config, &why);
+    const per_rank = o_groups / tp_size;
+    const tokens = 2;
+    const k = 8; // one synthetic scalar per head in the group
+    const n = 3;
+    const rank_dim = 2;
+    const scale = 0.25;
+    const layer = 36;
+    var x: [tokens * o_groups * k]f32 = undefined;
+    var a: [o_groups * k * rank_dim]f32 = undefined;
+    var b: [o_groups * rank_dim * n]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @floatFromInt(1 + i);
+    for (&a, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 23)) - 11);
+    for (&b, 0..) |*v, i| v.* = @floatFromInt(1 + i);
+    var mid: [rank_dim]f32 = undefined;
+    var full: [tokens * o_groups * n]f32 = undefined;
+    var sum: [tokens * o_groups * n]f32 = @splat(0);
+    ref.groupedWoALoraDelta(&full, &x, &a, &b, o_groups, scale, &mid);
+    for (0..tp_size) |rank| {
+        const split: Split = .{ .rank = @intCast(rank), .world = tp_size };
+        const first, const count = split.woAGroups(c);
+        try t.expectEqual([2]usize{ rank * per_rank, per_rank }, .{ first, count });
+        try t.expectEqual([2]usize{ first * k, count * k }, split.headSpan(c));
+
+        // Assemble a small rank-local Bundle with plugin's global keys. Use the
+        // same accessor as GPU upload to pack each group's A and B.
+        var bundle: Bundle = undefined;
+        bundle.arena = std.heap.ArenaAllocator.init(t.allocator);
+        bundle.tensors = .empty;
+        defer bundle.close();
+        const alloc = bundle.arena.allocator();
+        for (first..first + count) |g| {
+            try bundle.tensors.put(alloc, try std.fmt.allocPrint(alloc, "blocks.36.attn.linears.wo_a.g{d}.lora_a", .{g}), .{ .shape = .{ k, rank_dim }, .values = a[g * k * rank_dim ..][0 .. k * rank_dim] });
+            try bundle.tensors.put(alloc, try std.fmt.allocPrint(alloc, "blocks.36.attn.linears.wo_a.g{d}.lora_b", .{g}), .{ .shape = .{ rank_dim, n }, .values = b[g * rank_dim * n ..][0 .. rank_dim * n] });
+        }
+        try t.expectError(error.MissingLoopTensor, bundle.decodeWoA(layer, (first + count) % o_groups, .a));
+        var local_a: [per_rank * k * rank_dim]f32 = undefined;
+        var local_b: [per_rank * rank_dim * n]f32 = undefined;
+        for (0..count) |g| {
+            @memcpy(local_a[g * k * rank_dim ..][0 .. k * rank_dim], (try bundle.decodeWoA(layer, first + g, .a)).values);
+            @memcpy(local_b[g * rank_dim * n ..][0 .. rank_dim * n], (try bundle.decodeWoA(layer, first + g, .b)).values);
+        }
+        var local_x: [tokens * per_rank * k]f32 = undefined;
+        var local_delta: [tokens * per_rank * n]f32 = undefined;
+        for (0..tokens) |r| @memcpy(local_x[r * per_rank * k ..][0 .. per_rank * k], x[(r * o_groups + first) * k ..][0 .. per_rank * k]);
+        ref.groupedWoALoraDelta(&local_delta, &local_x, &local_a, &local_b, count, scale, &mid);
+        // Grouped outputs are disjoint; summing zero-extended partials preserves the global order.
+        for (0..tokens) |r| {
+            const out = sum[(r * o_groups + first) * n ..][0 .. per_rank * n];
+            const delta = local_delta[r * per_rank * n ..][0 .. per_rank * n];
+            for (out, delta) |*v, d| v.* += d;
+        }
+    }
+    try t.expectEqualSlices(f32, &full, &sum);
 }
