@@ -122,6 +122,37 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
     return .{ .gemv = gemv orelse return error.MissingKernel, .swiglu = swiglu orelse return error.MissingKernel, .edit = try optional(kit, "dense.edit", params.DenseEdit) };
 }
 
+/// Typed bindings share the by-value structs in abi.h. Grid and element strides are documented there.
+pub const LoopKernels = struct {
+    pub const LoraAdd = gpu.Kernel("loop.lora_add", extern struct { a: gpu.kernel_abi.tf_ds_loop_lora_args });
+    pub const WoA = gpu.Kernel("loop.wo_a", LoraAdd.Params);
+    pub const Entry = gpu.Kernel("loop.entry", extern struct { a: gpu.kernel_abi.tf_ds_loop_entry_args });
+    pub const Cd = gpu.Kernel("loop.cd", extern struct { a: gpu.kernel_abi.tf_ds_loop_cd_args });
+
+    pub const block: u32 = gpu.kernel_abi.TF_DS_LOOP_BLOCK;
+
+    lora_add: LoraAdd,
+    wo_a: WoA,
+    entry: Entry,
+    cd: Cd,
+};
+
+/// The loop adapter is optional: old kits with none of its kernels still load.
+/// Partial kits or incompatible kernargs are errors, not a silent fallback.
+pub fn loop(kit: *const gpu.Kit) !?LoopKernels {
+    const K = LoopKernels;
+    if (kit.find(K.LoraAdd.kernel_id, &.{}) == null and
+        kit.find(K.WoA.kernel_id, &.{}) == null and
+        kit.find(K.Entry.kernel_id, &.{}) == null and
+        kit.find(K.Cd.kernel_id, &.{}) == null) return null;
+    return .{
+        .lora_add = try K.LoraAdd.bind(kit, &.{}),
+        .wo_a = try K.WoA.bind(kit, &.{}),
+        .entry = try K.Entry.bind(kit, &.{}),
+        .cd = try K.Cd.bind(kit, &.{}),
+    };
+}
+
 /// vision.hip's kernels (the tower, for text_image): null when the kit has none of them, an error when only some.
 pub fn vision(kit: *const gpu.Kit) !?vit_hip.Kernels {
     const vp = vit_hip.params;

@@ -67,16 +67,22 @@ const Header = struct {
     }
 };
 
+/// The tensor fixtures and kernel parity tests use the same seeded values in [-1, -0.5] or [0.5, 1].
+pub const seed: u32 = 0x5eed;
+
+pub fn sample(state: *u32) f32 {
+    state.* ^= state.* << 13;
+    state.* ^= state.* >> 17;
+    state.* ^= state.* << 5;
+    return @bitCast((state.* & 0x807fffff) | 0x3f000000);
+}
+
 // A seeded periodic payload keeps full-size fixtures cheap while avoiding row-aligned repetitions.
 fn pattern(file: File) [4093 * 4]u8 {
     var bytes: [4093 * 4]u8 = undefined;
-    var state: u32 = 0x5eed + @as(u32, @backingInt(file));
+    var state = seed + @as(u32, @backingInt(file));
     for (0..bytes.len / 4) |i| {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        const bits = (state & 0x807fffff) | 0x3f000000;
-        std.mem.writeInt(u32, bytes[4 * i ..][0..4], bits, .little);
+        std.mem.writeInt(u32, bytes[4 * i ..][0..4], @bitCast(sample(&state)), .little);
     }
     return bytes;
 }

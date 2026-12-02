@@ -213,7 +213,7 @@ fn readelfNotes(b: *std.Build, o: Options, object: std.Build.LazyPath) std.Build
 }
 
 /// The dsv41 kit's HIP sources (registry.json, kit "dsv41") and their code objects' names.
-const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "exl3.hip", "exl3.hsaco" }, .{ "exl3_pf.hip", "exl3_pf.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "vision.hip", "vision.hsaco" } };
+const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "exl3.hip", "exl3.hsaco" }, .{ "exl3_pf.hip", "exl3_pf.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "vision.hip", "vision.hsaco" }, .{ "loop.hip", "loop.hsaco" } };
 
 /// The engine graph of a HIP server or its host tests: the shared tokenizer, core, lanes and engine API, the HIP `gpu`
 /// module, the dsv41 family over them, and native/hip.zig (the engine host) as `native_engines`.
@@ -395,6 +395,19 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .imports = &.{ .{ .name = "gpu", .module = rs_gpu }, .{ .name = "dsv41", .module = rs_family } },
     }) });
     gpu_test.dependOn(&b.addInstallArtifact(glue_test, .{ .dest_dir = .{ .override = install_test } }).step);
+    // The loop adapter's numerical gate is standalone and only runs during GPU maintenance.
+    const loop_check = b.addExecutable(.{ .name = "tf-dsv41-loop-check", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/dsv41_hip/loop_check.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "gpu", .module = rs_gpu }, .{ .name = "dsv41", .module = rs_family } },
+    }) });
+    for ([_][]const u8{ "loop_ref", "loop_fixture" }) |name| {
+        loop_check.root_module.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("zig/src/families/dsv41/{s}.zig", .{name})) });
+    }
+    gpu_test.dependOn(&b.addInstallArtifact(loop_check, .{ .dest_dir = .{ .override = install_test } }).step);
+    gpu_test.dependOn(noNvidia(b, loop_check));
     // the vision tower against the host reference, step by step (tools/dsv41-hip/vision-reference's dumps)
     const vision_check = b.addExecutable(.{ .name = "tf-dsv41-vision-check", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_hip/vision_check.zig"),

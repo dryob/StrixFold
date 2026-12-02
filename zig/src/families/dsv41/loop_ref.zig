@@ -1,4 +1,4 @@
-//! Scalar f32 oracles for the loop adapter, imported by loop.zig's host tests only.
+//! Scalar f32 oracles for the loop adapter's host and GPU parity tests.
 const std = @import("std");
 
 const eps: f32 = 1e-6;
@@ -15,7 +15,7 @@ fn allZero(x: []const f32) bool {
 }
 
 /// One [in] row through A[in, rank] and B[rank, out].
-fn loraDelta(out: []f32, x: []const f32, a: []const f32, b: []const f32, scale: f32, mid: []f32) void {
+pub fn loraDelta(out: []f32, x: []const f32, a: []const f32, b: []const f32, scale: f32, mid: []f32) void {
     const rank = mid.len;
     std.debug.assert(a.len == x.len * rank and b.len == rank * out.len);
     for (mid, 0..) |*m, k| {
@@ -30,7 +30,7 @@ fn loraDelta(out: []f32, x: []const f32, a: []const f32, b: []const f32, scale: 
 }
 
 /// x/out are [tokens, groups, dim]; A/B each start with the group axis.
-fn groupedWoALoraDelta(out: []f32, x: []const f32, a: []const f32, b: []const f32, groups: usize, scale: f32, mid: []f32) void {
+pub fn groupedWoALoraDelta(out: []f32, x: []const f32, a: []const f32, b: []const f32, groups: usize, scale: f32, mid: []f32) void {
     const rank = mid.len;
     const in_dim = a.len / (groups * rank);
     const out_dim = b.len / (groups * rank);
@@ -49,7 +49,7 @@ fn groupedWoALoraDelta(out: []f32, x: []const f32, a: []const f32, b: []const f3
 }
 
 /// anchor/state/out are [tokens, hc, dim]; gs/gm are [hc, dim]. Scratch: pair[2 * dim], mid[rank].
-fn entryApply(out: []f32, anchor: []const f32, state: []const f32, gs: []const f32, gm: []const f32, a: []const f32, b: []const f32, dim: usize, pair: []f32, mid: []f32) void {
+pub fn entryApply(out: []f32, anchor: []const f32, state: []const f32, gs: []const f32, gm: []const f32, a: []const f32, b: []const f32, dim: usize, pair: []f32, mid: []f32) void {
     if (allZero(gs) and allZero(gm)) {
         @memcpy(out, anchor);
         return;
@@ -74,7 +74,7 @@ fn entryApply(out: []f32, anchor: []const f32, state: []const f32, gs: []const f
 }
 
 /// Contrast each [dim] row and restore its final-pass RMS.
-fn loopCd(out: []f32, final: []const f32, ref: []const f32, omega: f32, dim: usize) void {
+pub fn loopCd(out: []f32, final: []const f32, ref: []const f32, omega: f32, dim: usize) void {
     if (omega == 0) {
         @memcpy(out, final);
         return;

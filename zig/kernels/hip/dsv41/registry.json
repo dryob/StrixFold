@@ -240,6 +240,17 @@
    ]
   },
   {
+   "source": "loop.hip",
+   "owner": "loop",
+   "kit": "dsv41",
+   "kernels": [
+    {"id": "loop.lora_add", "symbol": "tf_ds_lora_add", "block": [256, 1, 1], "numerics": "loop_fp32_ordered_lora"},
+    {"id": "loop.wo_a", "symbol": "tf_ds_lora_wo_a", "block": [256, 1, 1], "numerics": "loop_fp32_ordered_lora"},
+    {"id": "loop.entry", "symbol": "tf_ds_loop_entry", "block": [256, 1, 1], "numerics": "loop_fp32_ordered_entry_bf16"},
+    {"id": "loop.cd", "symbol": "tf_ds_loop_cd", "block": [256, 1, 1], "numerics": "loop_fp32_ordered_cd_bf16"}
+   ]
+  },
+  {
    "source": "vision.hip",
    "owner": "vision",
    "kit": "dsv41",

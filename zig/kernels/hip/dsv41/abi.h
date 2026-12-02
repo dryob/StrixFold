@@ -17,6 +17,81 @@
 #define TF_DS_ASSERT(c, m) _Static_assert(c, m)
 #endif
 
+/* Optional loop.hip kernels. New ids do not change any existing ABI v1 entry. */
+#define TF_DS_LOOP_BLOCK 256
+#define TF_DS_LOOP_LORA_RANK 16
+#define TF_DS_LOOP_ENTRY_RANK 128
+#define TF_DS_LOOP_MAX_DIM 5120
+
+/* lora_add / wo_a: BF16 x, FP32 A/B, in-place BF16 y (output_f32 == 0) or FP32 y.
+ * ldx/ldy are strides in elements; groups is 1 for lora_add. Grid: tokens * groups. */
+typedef struct {
+    uint64_t x;
+    uint64_t a;
+    uint64_t b;
+    uint64_t y;
+    int64_t ldx;
+    int64_t ldy;
+    int32_t k;
+    int32_t n;
+    int32_t groups;
+    float scale;
+    int32_t output_f32;
+    int32_t pad0;
+} tf_ds_loop_lora_args;
+TF_DS_ASSERT(sizeof(tf_ds_loop_lora_args) == 72, "tf_ds_loop_lora_args size");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, x) == 0, "x");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, a) == 8, "a");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, b) == 16, "b");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, y) == 24, "y");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, ldx) == 32, "ldx");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, ldy) == 40, "ldy");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, k) == 48, "k");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, n) == 52, "n");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, groups) == 56, "groups");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, scale) == 60, "scale");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, output_f32) == 64, "output_f32");
+TF_DS_ASSERT(offsetof(tf_ds_loop_lora_args, pad0) == 68, "pad0");
+
+/* entry: contiguous BF16 [tokens, hc, dim], FP32 gates and A/B; 0 < dim <= TF_DS_LOOP_MAX_DIM.
+ * Grid: tokens * hc. out may exactly alias either activation input. */
+typedef struct {
+    uint64_t anchor;
+    uint64_t state;
+    uint64_t gs;
+    uint64_t gm;
+    uint64_t a;
+    uint64_t b;
+    uint64_t out;
+    int32_t dim;
+    int32_t hc;
+} tf_ds_loop_entry_args;
+TF_DS_ASSERT(sizeof(tf_ds_loop_entry_args) == 64, "tf_ds_loop_entry_args size");
+TF_DS_ASSERT(offsetof(tf_ds_loop_entry_args, anchor) == 0, "anchor");
+TF_DS_ASSERT(offsetof(tf_ds_loop_entry_args, state) == 8, "state");
+TF_DS_ASSERT(offsetof(tf_ds_loop_entry_args, gs) == 16, "gs");
+TF_DS_ASSERT(offsetof(tf_ds_loop_entry_args, gm) == 24, "gm");
+TF_DS_ASSERT(offsetof(tf_ds_loop_entry_args, a) == 32, "a");
+TF_DS_ASSERT(offsetof(tf_ds_loop_entry_args, b) == 40, "b");
+TF_DS_ASSERT(offsetof(tf_ds_loop_entry_args, out) == 48, "out");
+TF_DS_ASSERT(offsetof(tf_ds_loop_entry_args, dim) == 56, "dim");
+TF_DS_ASSERT(offsetof(tf_ds_loop_entry_args, hc) == 60, "hc");
+
+/* LoopCD: contiguous BF16 rows, one block per (token, hc stream). out may exactly alias either input. */
+typedef struct {
+    uint64_t final;
+    uint64_t ref;
+    uint64_t out;
+    int32_t dim;
+    float omega;
+} tf_ds_loop_cd_args;
+TF_DS_ASSERT(sizeof(tf_ds_loop_cd_args) == 32, "tf_ds_loop_cd_args size");
+TF_DS_ASSERT(offsetof(tf_ds_loop_cd_args, final) == 0, "final");
+TF_DS_ASSERT(offsetof(tf_ds_loop_cd_args, ref) == 8, "ref");
+TF_DS_ASSERT(offsetof(tf_ds_loop_cd_args, out) == 16, "out");
+TF_DS_ASSERT(offsetof(tf_ds_loop_cd_args, dim) == 24, "dim");
+TF_DS_ASSERT(offsetof(tf_ds_loop_cd_args, omega) == 28, "omega");
+
 /* ABI test (tf-dsv41-hip-abi-test): one of each member width, with padding the layout must reproduce. */
 typedef struct {
     uint64_t addr;
