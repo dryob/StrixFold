@@ -100,7 +100,7 @@ test "loop: LoRA orientation, scale and group isolation on two tokens" {
     loraDelta(out[0..2], &.{ 2, 3 }, &.{ 1, 0, 2, -1 }, &.{ 1, 2, -4, 1 }, 0.5, &mid);
     try std.testing.expectEqualSlices(f32, &.{ 10, 6.5 }, out[0..2]);
     groupedWoALoraDelta(&out, &.{ 2, 3, 5, 7, -1, 2, 4, 1 }, &.{ 1, 0, 2, -1, 2, 1, -1, 3 },
-        &.{ 1, 2, -4, 1, 3, -2, 0, 1 }, 0.5, &mid);
+        &.{ 1, 2, -4, 1, 3, -2, 0, 1 }, 2, 0.5, &mid);
     try std.testing.expectEqualSlices(f32, &.{ 10, 6.5, 4.5, 10, 5.5, 2, 10.5, -3.5 }, &out);
 }
 
@@ -117,7 +117,7 @@ test "loop: entry orders normalized state before anchor and gates per stream" {
     entryApply(&out, &anchor, &state, &gs, &gm, &a, &b, 2, &pair, &mid);
     try expectApprox(&.{ 2.647042, 6.141425, -2.395285, -0.778781 }, &out);
     const stock = [_]f32{ -0.0, 4, -2, 1 };
-    const zero = [_]f32{0} ** 4;
+    const zero: [4]f32 = @splat(0);
     entryApply(&out, &stock, &state, &zero, &zero, &a, &b, 2, &pair, &mid);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&stock), std.mem.sliceAsBytes(&out));
 }
