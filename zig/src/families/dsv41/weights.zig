@@ -5,6 +5,7 @@ const std = @import("std");
 const gpu = @import("gpu");
 const Config = @import("config.zig").Config;
 const plan = @import("plan.zig");
+const schedule = @import("loop_schedule.zig");
 const rank_cache = @import("rank_cache.zig");
 const checkpoint = @import("checkpoint.zig");
 const edit_mod = @import("edit.zig");
@@ -22,8 +23,7 @@ const span_piece = 64 << 20;
 /// w2; checkpoint.zig part "dense"): its rows on the device, words / suh / svh / k2 zero; dense.zig runs it.
 pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0 };
 
-/// A block's shared expert run alone (its w2 dense, or EXL3 with an edit of its output: not in the grouped experts'
-/// table): gate and up EXL3 by output columns as the table's entries are split, down by input rows.
+/// Standalone shared expert: gate/up split by output columns, down by input rows.
 pub const SharedFfn = struct { w1: Linear, w3: Linear, w2: Linear, edit: ?Edit = null };
 
 /// edit.zig's edit of one projection's output rows, on the device: r and g fp32 [D] (dense.zig's edit).
@@ -91,6 +91,7 @@ pub const Layer = struct {
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
     experts: Experts = undefined, // the routed experts and, unless `shared` is set, the shared one last
     shared: ?SharedFfn = null, // the shared expert alone (w2 dense or edited): experts.count is the routed experts'
+    shared_loop: ?SharedFfn = null, // standalone EXL3 copy, without removing the shared slot from experts
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
 };
@@ -174,6 +175,7 @@ const Loader = struct {
     src: Source,
     w: *Weights,
     edits: ?*const edit_mod.File = null, // the blocks' edits (load's `edits`)
+    loop_shared: bool = false,
     host: std.ArrayList(u8) = .empty,
     aux: std.ArrayList(u8) = .empty,
     // A layer's expert entries read whole: experts() visits them out of file order, which defeats kernel readahead.
@@ -551,9 +553,10 @@ const Loader = struct {
         if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
         const shared_alone = dense_w2 or w2_edit != null;
         lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone);
-        if (shared_alone) {
+        const loop_layer = L.loop_shared and i >= schedule.core_start and i < schedule.layers;
+        if (shared_alone or loop_layer) {
             var pb: [256]u8 = undefined;
-            lay.shared = .{
+            const shared: SharedFfn = .{
                 .w1 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w1", .{p}), xp.gu, null),
                 .w3 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w3", .{p}), xp.gu, null),
                 .w2 = if (dense_w2)
@@ -562,6 +565,8 @@ const Loader = struct {
                     try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half),
                 .edit = w2_edit,
             };
+            // Dense/edited layers reuse their copy; stock EXL3 keeps both layouts.
+            if (shared_alone) lay.shared = shared else lay.shared_loop = shared;
         }
         if (c.engram_layers.has(i)) {
             lay.engram_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
@@ -585,9 +590,21 @@ const Loader = struct {
 
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order); `edits`: edit.zig's file.
 pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File) !Weights {
+    return loadWithOptions(gpa, d, src, c, s, .{ .dspark = dspark, .edits = edits });
+}
+
+pub const LoadOptions = struct {
+    dspark: bool,
+    edits: ?*const edit_mod.File,
+    loop_shared: bool = false,
+};
+
+pub fn loadWithOptions(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, opts: LoadOptions) !Weights {
+    if (opts.loop_shared and (gpu.backend != .hip or s.world != 2 or s.pair != null or c.layers != schedule.layers))
+        return error.BadLoopLayout;
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = opts.edits, .loop_shared = opts.loop_shared };
     defer L.deinit();
     w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
@@ -599,7 +616,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     w.layers = try gpa.alloc(Layer, c.layers);
     var nb: [64]u8 = undefined;
     for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts);
-    if (dspark and c.dspark_block > 0) {
+    if (opts.dspark and c.dspark_block > 0) {
         const blocks = try gpa.alloc(Layer, c.draft_layers);
         errdefer gpa.free(blocks);
         // DSpark stays TP2 inside the pair on a 2D node (weights.py _load_2d)

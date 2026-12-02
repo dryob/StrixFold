@@ -99,10 +99,12 @@ pub const GroupedWoA = struct {
 };
 
 pub const Attention = struct { wq_a: Lora, wq_b: Lora, wkv: Lora, wo_a: GroupedWoA, wo_b: Lora };
+pub const Shared = struct { w1: Lora, w3: Lora, w2: Lora };
 
 pub const Decode = struct {
     entry: [loop.trained_passes - 1]Entry, // pass p uses slot p - 1
     attention: [schedule.layers - schedule.core_start]Attention,
+    shared: [schedule.layers - schedule.core_start]Shared,
     scale: f32,
 
     pub fn upload(e: *const prompt.Engine, arena: *prompt.Arena, bundle: *const loop.Bundle, split: plan.Split) !Decode {
@@ -116,7 +118,7 @@ pub const Decode = struct {
             .gm = try uploadTensor(e, arena, try bundle.entry(p, .gm)),
             .gs = try uploadTensor(e, arena, try bundle.entry(p, .gs)),
         };
-        for (&result.attention, schedule.core_start..) |*attn, li| {
+        for (&result.attention, &result.shared, schedule.core_start..) |*attn, *shared, li| {
             const lay = &e.w.layers[li];
             const uw = @as(usize, lay.groups) * lay.wo_a[0].n;
             if (lay.wo_b.k != uw or lay.wo_b.n != e.c.hidden or lay.wkv.n != e.c.head_dim) return error.BadLoopLayout;
@@ -128,6 +130,17 @@ pub const Decode = struct {
                 .wkv = try Lora.upload(e, arena, bundle, li, .wkv, e.c.hidden, e.c.head_dim),
                 .wo_a = try GroupedWoA.upload(e, arena, bundle, li, wo_groups),
                 .wo_b = try Lora.upload(e, arena, bundle, li, .wo_b, uw, e.c.hidden),
+            };
+            const sh = lay.shared orelse lay.shared_loop orelse return error.MissingLoopSharedWeights;
+            const d = e.c.hidden;
+            const iw = sh.w1.n;
+            if (sh.w1.k != d or sh.w3.k != d or sh.w3.n != iw or sh.w2.k != iw or sh.w2.n != d)
+                return error.BadLoopLayout;
+            // Bundle.open owns TP2 slicing, with 1152 channels and no padding.
+            shared.* = .{
+                .w1 = try Lora.upload(e, arena, bundle, li, .w1, d, iw),
+                .w3 = try Lora.upload(e, arena, bundle, li, .w3, d, iw),
+                .w2 = try Lora.upload(e, arena, bundle, li, .w2, iw, d),
             };
         }
         return result;

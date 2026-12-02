@@ -280,8 +280,8 @@ pub const Model = struct {
         // Stock and zero-adapter startup never look at the adapter directory.
         var loop_bundle = try loop.Bundle.open(gpa, io, loop_cfg, o.rank);
         defer if (loop_bundle) |*bundle| bundle.close();
-        if (loop_bundle) |*bundle| bundle.requireDecodeHooks() catch |err| {
-            std.log.err("dsv41: real loop adapter not supported: missing shared-expert LoRA hooks (w1/w3/w2)", .{});
+        if (loop_bundle) |*bundle| bundle.requirePrefill() catch |err| {
+            std.log.err("dsv41: real loop adapter requires loop-aware prefill; serving is not supported yet", .{});
             return err;
         };
         const m = try gpa.create(Model);
@@ -404,7 +404,11 @@ pub const Model = struct {
             try edits.?.check(c.layers, c.hidden);
             m.edit_id = try a.dupe(u8, edits.?.sha256[0..16]);
         };
-        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
+        m.w = try weights.loadWithOptions(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, .{
+            .dspark = o.drafts,
+            .edits = if (edits) |*x| x else null,
+            .loop_shared = loop_bundle != null,
+        });
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
 
@@ -487,6 +491,8 @@ pub const Model = struct {
             std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
             return error.MissingKernel;
         };
+        // Split shared-expert LoRA still uses dense.hip's SwiGLU with EXL3 weights.
+        if (loop_bundle != null and m.dk == null) return error.MissingKernel;
         // an edited projection (TF_DS_EDIT) needs dense.hip's edit too (a kit built before it has none)
         var n_edits: usize = 0;
         for (m.w.layers) |lay| {
@@ -561,6 +567,8 @@ pub const Model = struct {
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
+        // Dense-only standalone packs do not otherwise need an FP32 down temporary.
+        if (loop_bundle != null and m.rd.sh_y == 0) m.rd.sh_y = try m.arena.take(m.eng.round_rows * c.hidden * @sizeOf(f32));
         if (gpu.backend == .hip) if (loop_kernels) |kernels| {
             const bytes = m.streams * m.eng.ringBytes();
             m.loop_rings = try a.alloc(u64, (loop_cfg.depth - 1) * loop_schedule.core_layers);

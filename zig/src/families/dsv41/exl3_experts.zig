@@ -492,7 +492,12 @@ pub const DecodeLaunch = struct {
 /// before_down nothing waits before down. Three launches on `s`: decode_prep plain, gate / up and down as programmatic
 /// dependents.
 pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
-    var ls = try decodeLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
+    return decodeAdding(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit, 0);
+}
+
+/// Add a standalone expert's contiguous FP32 rows after the routed slots, inside the existing combine.
+pub fn decodeAdding(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64) !void {
+    var ls = try decodeLaunchesAdding(ex, sc, x, x_stride, pick, wts, out, r, limit, add);
     var fs: [3]gpu.Function = undefined;
     for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
         .prep => k.decode_prep,
@@ -505,6 +510,10 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeS
 /// decode's three launches in order: experts.py _routed_fused, experts.cu exl3x_decode_prep_cuda and
 /// exl3x_grouped_decode_cuda, experts_grouped.cuh grouped_cp_launch.
 pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) ![3]DecodeLaunch {
+    return decodeLaunchesAdding(ex, sc, x, x_stride, pick, wts, out, r, limit, 0);
+}
+
+fn decodeLaunchesAdding(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64) ![3]DecodeLaunch {
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = ex.count;
@@ -529,7 +538,7 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
     for ([_]usize{ d, slots, e, r }) |v| i32a(&prep, v);
     for ([_]u64{ sc.ids, sc.count, sc.members }) |v| prep.add(v);
     i32a(&prep, r); // maxm: the member lists' stride
-    for ([_]u64{ wts, sc.y, 0, out }) |v| prep.add(v); // no add
+    for ([_]u64{ wts, sc.y, add, out }) |v| prep.add(v);
     for ([_]usize{ d, 1 }) |v| i32a(&prep, v); // store_y: a slot that is not routed adds the y it finds
     prep.add(sc.epoch);
     const prep_warps = prep_threads / 32;
@@ -551,7 +560,7 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
     var dn: gpu.Args = .{};
     for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| dn.add(v);
     for ([_]usize{ i, d, p, 1, r, slots }) |v| i32a(&dn, v);
-    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
+    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .add = add, .out = out, .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
 
     return .{
         .{ .kernel = .prep, .cfg = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = prep_threads }, .shared = @intCast(2 * p * 4) }, .args = prep },

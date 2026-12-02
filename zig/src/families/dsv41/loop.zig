@@ -301,7 +301,7 @@ pub const Tensor = struct {
     values: []const f32,
 };
 
-pub const DecodeTarget = enum { wq_a, wq_b, wkv, wo_b };
+pub const DecodeTarget = enum { wq_a, wq_b, wkv, wo_b, w1, w3, w2 };
 pub const EntryPart = enum { a, b, gm, gs };
 pub const LoraSide = enum { a, b };
 
@@ -379,10 +379,9 @@ pub const Bundle = struct {
         };
     }
 
-    /// Serving must not silently drop any of the mandatory R5-A hooks. The loader
-    /// still verifies the entire inventory; entry and all five attention projections are wired.
-    pub fn requireDecodeHooks(_: *const Bundle) error{LoopAdapterHooksUnsupported}!void {
-        return error.LoopAdapterHooksUnsupported; // shared expert w1/w3/w2
+    /// Refuse real adapters until prefill owns the loop state and hooks.
+    pub fn requirePrefill(_: *const Bundle) error{LoopAdapterPrefillUnsupported}!void {
+        return error.LoopAdapterPrefillUnsupported;
     }
 
     pub fn entry(bundle: *const Bundle, pass: usize, part: EntryPart) !Tensor {
@@ -393,7 +392,11 @@ pub const Bundle = struct {
 
     pub fn decodeLora(bundle: *const Bundle, layer: usize, target: DecodeTarget, side: LoraSide) !Tensor {
         var buf: [64]u8 = undefined;
-        const key = try std.fmt.bufPrint(&buf, "blocks.{d}.attn.linears.{s}.lora_{s}", .{ layer, @tagName(target), @tagName(side) });
+        const prefix = switch (target) {
+            .w1, .w3, .w2 => "ffn.shared_experts",
+            else => "attn.linears",
+        };
+        const key = try std.fmt.bufPrint(&buf, "blocks.{d}.{s}.{s}.lora_{s}", .{ layer, prefix, @tagName(target), @tagName(side) });
         return bundle.tensors.get(key) orelse error.MissingLoopTensor;
     }
 
@@ -498,6 +501,57 @@ fn checkReassembly(name: []const u8, full: st.Tensor, zero: ?Tensor, one: ?Tenso
     }
 }
 
+fn checkSharedDeltas(core: *const st.File, ranks: *const [2]Bundle) !void {
+    const t = std.testing;
+    const ref = @import("loop_ref.zig");
+    const width = shared_inter / tp_size;
+    const layer = core_range[0];
+    // Use the real fixture shapes and the decode lookup, not a separate TP slicer.
+    inline for ([_]DecodeTarget{ .w1, .w3, .w2 }) |target| {
+        const down = target == .w2;
+        const input = if (down) shared_inter else hidden;
+        const output = if (down) hidden else shared_inter;
+        const key = std.fmt.comptimePrint("blocks.{d}.ffn.shared_experts.{s}.lora_", .{ layer, @tagName(target) });
+        const a = try t.allocator.alloc(f32, input * lora_rank);
+        defer t.allocator.free(a);
+        const b = try t.allocator.alloc(f32, output * lora_rank);
+        defer t.allocator.free(b);
+        (try Slice.tp(.{ input, lora_rank }, .replicated, 0, lora_rank)).copy(core.get(key ++ "a").?.bytes, .{ input, lora_rank }, a);
+        (try Slice.tp(.{ lora_rank, output }, .replicated, 0, output)).copy(core.get(key ++ "b").?.bytes, .{ lora_rank, output }, b);
+        // Nonzero inputs on both ranks, including across the 1152 boundary.
+        var x: [input]f32 = @splat(0);
+        x[7] = 0.5;
+        x[width - 1] = -0.25;
+        x[width] = 0.125;
+        x[input - 1] = -0.375;
+        var mid: [lora_rank]f32 = undefined;
+        var full: [output]f32 = undefined;
+        var joined: [output]f32 = undefined;
+        const scale = ranks[0].manifest.lora_scale;
+        ref.loraDelta(&full, &x, a, b, scale, &mid);
+        if (down) {
+            var parts: [tp_size][output]f32 = undefined;
+            for (ranks, &parts, 0..) |*rank, *part, i| {
+                const aa = try rank.decodeLora(layer, target, .a);
+                const bb = try rank.decodeLora(layer, target, .b);
+                try t.expectEqual([2]usize{ width, lora_rank }, aa.shape);
+                try t.expectEqual([2]usize{ lora_rank, output }, bb.shape);
+                ref.loraDelta(part, x[i * width ..][0..width], aa.values, bb.values, scale, &mid);
+            }
+            for (full, parts[0], parts[1]) |want, p0, p1| try t.expectApproxEqAbs(want, p0 + p1, 0.00002);
+        } else {
+            for (ranks, 0..) |*rank, i| {
+                const aa = try rank.decodeLora(layer, target, .a);
+                const bb = try rank.decodeLora(layer, target, .b);
+                try t.expectEqual([2]usize{ input, lora_rank }, aa.shape);
+                try t.expectEqual([2]usize{ lora_rank, width }, bb.shape);
+                ref.loraDelta(joined[i * width ..][0..width], &x, aa.values, bb.values, scale, &mid);
+            }
+            try t.expectEqualSlices(f32, &full, &joined);
+        }
+    }
+}
+
 fn checkFixture(dir: std.Io.Dir, root: []const u8, ranks: *const [2]Bundle) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -511,6 +565,7 @@ fn checkFixture(dir: std.Io.Dir, root: []const u8, ranks: *const [2]Bundle) !voi
         for (original.names.keys()) |name| {
             try checkReassembly(name, original.get(name).?, ranks[0].tensors.get(name), ranks[1].tensors.get(name));
         }
+        if (file == .core) try checkSharedDeltas(&original, ranks);
     }
     const file = try dir.openFile(io, fixture.File.coda.path(), .{ .mode = .read_write });
     defer file.close(io);
@@ -550,7 +605,7 @@ test "loop: TP2 reassembles the R5-A inventory and both ranks bind the same full
     try expect.expectEqual(ranks[0].sha256, ranks[1].sha256);
     try expect.expectEqualStrings(" loop=4187f6040f179047,2,3e99999a,prev", hello);
     try cfg.checkDecode();
-    try expect.expectError(error.LoopAdapterHooksUnsupported, ranks[0].requireDecodeHooks());
+    for (&ranks) |*rank| try expect.expectError(error.LoopAdapterPrefillUnsupported, rank.requirePrefill());
     try expect.expectError(error.LoopAdapterRequiresHandshake, cfg.zeroHandshake(&buf1));
     try expect.expectError(error.LoopHandshakeMismatch, requirePeer(hello, ""));
     var peer = ranks[1]; // Borrow its arena/tensors; only the handshake settings change.

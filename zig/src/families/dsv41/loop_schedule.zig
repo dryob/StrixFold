@@ -29,6 +29,22 @@ pub const Span = struct {
     pass: Pass = .{},
 };
 
+pub const SharedRoute = struct {
+    id: u32,
+    slots: usize,
+    lora_index: ?usize,
+
+    pub fn forDecode(pass: Pass, layer: usize, count: u32, slots: usize, stock_alone: bool) SharedRoute {
+        const lora = if (pass.lora and layer >= core_start and layer < layers) layer - core_start else null;
+        // Keep the router's original shared ID; drop its last slot only from the standalone launch's inputs.
+        return .{
+            .id = count - @intFromBool(!stock_alone),
+            .slots = slots - @intFromBool(stock_alone or lora != null),
+            .lora_index = lora,
+        };
+    }
+};
+
 /// The stock Engram cut; loop mode calls it only up to the core boundary.
 pub fn prefix(all: anytype, lo: usize, limit: usize) Span {
     var hi = lo + 1;
@@ -178,4 +194,20 @@ test "loop: R5-A decode LoRA mask by layer and pass at depths one through three"
         }
         try std.testing.expectEqual(want, got);
     }
+}
+
+test "loop: only adapted shared visits compact a normally fused table" {
+    const t = std.testing;
+    const masks = [3][3]u16{ .{ 0, 0, 0 }, .{ 0, 0xffff, 0 }, .{ 0, 0x0fff, 0xffff } };
+    for (masks, 1..) |mask, depth| for ([_]bool{ false, true }) |adapted| {
+        const stock: SharedRoute = .{ .id = 384, .slots = 7, .lora_index = null };
+        for (0..core_start) |l| try t.expectEqualDeep(stock, SharedRoute.forDecode(.{}, l, 385, 7, false));
+        var tail: Tail = .{ .depth = depth, .adapted = adapted };
+        while (tail.next()) |span| for (span.lo..span.hi) |l| {
+            const active = adapted and (mask[span.pass.id] >> @intCast(l - core_start)) & 1 == 1;
+            const want = if (active) SharedRoute{ .id = 384, .slots = 6, .lora_index = l - core_start } else stock;
+            try t.expectEqualDeep(want, SharedRoute.forDecode(span.pass, l, 385, 7, false));
+            try t.expectEqualDeep(SharedRoute{ .id = 384, .slots = 6, .lora_index = want.lora_index }, SharedRoute.forDecode(span.pass, l, 384, 7, true));
+        };
+    };
 }

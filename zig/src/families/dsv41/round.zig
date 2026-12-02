@@ -205,7 +205,7 @@ pub const Round = struct {
     sh_g: u64 = 0,
     sh_u: u64 = 0,
     sh_h: u64 = 0,
-    sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [R, D]; zero when no block is edited)
+    sh_y: u64 = 0, // edited or LoRA shared down's FP32 partial rows [R, D]
     pm: u64, // fp32 [R, D]
     gm: u64, // fp32 [world, R, D]
     // Engram
@@ -350,7 +350,7 @@ pub const Round = struct {
         rd.sh_h = 0;
         rd.sh_y = 0;
         for (w.layers) |lay| {
-            const sh = lay.shared orelse continue;
+            const sh = lay.shared orelse lay.shared_loop orelse continue;
             rd.pick_r = try a.take(R * (e.slots() - 1) * 4);
             rd.mw_r = try a.take(R * (e.slots() - 1) * 4);
             rd.sh_g = try a.take(R * sh.w1.n * 4);
@@ -358,11 +358,12 @@ pub const Round = struct {
             rd.sh_h = try a.take(R * sh.w1.n * 2);
             break;
         }
-        // an edited down's rows before their edit (prompt.SharedBufs.y)
-        for (w.layers) |lay| if (lay.shared) |sh| if (sh.edit != null) {
-            rd.sh_y = try a.take(R * d * 4);
-            break;
-        };
+        for (w.layers) |lay| {
+            if (lay.shared_loop != null or (lay.shared != null and lay.shared.?.edit != null)) {
+                rd.sh_y = try a.take(R * d * 4);
+                break;
+            }
+        }
         rd.e_in = 0;
         rd.ek = 0;
         rd.ekg = 0;
@@ -852,23 +853,57 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
 }
 
+/// Adapt FP32 gate/up before SwiGLU and the FP32 down partial before MoE gather.
+fn sharedLoop(e: *const Engine, rd: *Round, ch: *const Chunk, index: usize, sh: weights.SharedFfn) !void {
+    const b = if (rd.loop_buf) |*buf| buf else return error.MissingLoopBuffers;
+    const adapter = if (b.adapter) |*a| a else return error.MissingLoopAdapter;
+    const lora = &adapter.shared[index];
+    const dk = e.dk orelse return error.NoDenseKernels;
+    const R = rd.r;
+    const d = e.c.hidden;
+    const iw = sh.w1.n;
+    const scratch: prompt.SharedBufs = .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y };
+    // plugin.py adds w1/w3 to the gate_up_proj halves before act_fn.
+    try prompt.sharedGateUp(e, ch, sh, rd.x, R, scratch);
+    try lora.w1.add(b.kernels.lora_add, e.s, R, rd.x, scratch.g, adapter.scale, true);
+    try lora.w3.add(b.kernels.lora_add, e.s, R, rd.x, scratch.u, adapter.scale, true);
+    try dense.swiglu(dk, e.s, scratch.g, scratch.u, iw, scratch.h, iw, R, iw, e.c.swiglu_limit);
+    if (sh.w2.dense != 0) {
+        try dense.gemv(dk, e.s, sh.w2, scratch.h, iw, scratch.y, d, R, false);
+    } else {
+        // Unlike the stock standalone helper, EXL3 down here does not require an edit.
+        try prompt.grouped(e, ch, R, &.{sh.w2}, &.{scratch.h}, &.{iw}, &.{scratch.y}, &.{d}, &.{.f32});
+        if (sh.edit) |ed| try dense.edit(dk, e.s, ed, scratch.y, d, scratch.y, d, d, R, false);
+    }
+    // As with wo_b, adding locally preserves the algebra, not the reference's BF16/reduction order.
+    try lora.w2.add(b.kernels.lora_add, e.s, R, scratch.h, scratch.y, adapter.scale, true);
+}
+
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
 /// (rowmm_gate), the routing with the shared expert in every row's last slot, the routed experts' decode path.
-fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
+fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, pass: schedule.Pass) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const R = rd.r;
     const sl = e.slots();
+    const route = schedule.SharedRoute.forDecode(if (gpu.backend == .hip) pass else .{}, li, lay.experts.count, sl, lay.shared != null);
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
     // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
-    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - @intFromBool(lay.shared == null), rd.pick, rd.mw, R, c.experts, sl);
+    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, route.id, rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
-    if (lay.shared) |sh| {
+    if (gpu.backend == .hip and route.lora_index != null) {
+        const sh = lay.shared orelse lay.shared_loop orelse return error.MissingLoopSharedWeights;
+        try sharedLoop(e, rd, ch, route.lora_index.?, sh);
+        try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
+        var xsd = ch.xsd;
+        xsd.slots = route.slots;
+        try exl3_experts.decodeAdding(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, rd.sh_y);
+    } else if (lay.shared) |sh| {
         // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
         if (two2d(e) != null) return error.NotPortedYet;
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
-        xsd.slots = sl - 1;
+        xsd.slots = route.slots;
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
         try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
     } else if (two2d(e)) |tw| {
@@ -1249,7 +1284,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
-        try moe(e, rd, ch, l);
+        try moe(e, rd, ch, l, cy.pass);
         try rd.mark(e, .moe);
         try Probe.check(probe, .moe_out, l, rd.moeOut(e));
         try Probe.check(probe, .route_in, l, rd.gl);

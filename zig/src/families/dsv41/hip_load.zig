@@ -339,6 +339,11 @@ const Coverage = struct {
             c.dense(sh.w3, prompt);
             c.dense(sh.w2, prompt); // an edited block's EXL3 down (a dense one returns at once)
         }
+        if (lay.shared_loop) |sh| {
+            c.dense(sh.w1, false);
+            c.dense(sh.w3, false);
+            c.dense(sh.w2, false);
+        }
         c.experts(lay.experts);
     }
 };

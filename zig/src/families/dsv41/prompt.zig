@@ -563,8 +563,8 @@ fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max
     ls[10] = lay.idx_wq_b;
     ls[11] = lay.idx_wk;
     ls[12] = lay.engram_wkv;
-    if (lay.shared) |sh| {
-        // the shared expert alone: gate and up as one group
+    if (lay.shared orelse lay.shared_loop) |sh| {
+        // Also register decode-only copies, without changing prefill's expert path.
         const g = [_]weights.Linear{ sh.w1, sh.w3 };
         max_gk.* = @max(max_gk.*, sh.w1.k + sh.w3.k);
         max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&g, 128));
@@ -1213,6 +1213,18 @@ pub fn compactSlots(e: *const Engine, pick: u64, wts: u64, pick_r: u64, wts_r: u
 /// A shared expert's scratch: gate and up (fp32 [rows, I]) and their activation (bf16 [rows, I]).
 pub const SharedBufs = struct { g: u64, u: u64, h: u64, y: u64 = 0 }; // y: an edited down's rows, fp32 [rows, D]
 
+/// Standalone shared gate/up: BF16 x [n, D] -> separate contiguous FP32 rows.
+pub fn sharedGateUp(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x: u64, n: usize, b: SharedBufs) !void {
+    const d = e.c.hidden;
+    const iw: usize = sh.w1.n;
+    if (n <= 128) {
+        try grouped(e, ch, n, &.{ sh.w1, sh.w3 }, &.{ x, x }, &.{ d, d }, &.{ b.g, b.u }, &.{ iw, iw }, &.{ .f32, .f32 });
+    } else {
+        try mm(e, ch, sh.w1, x, d, b.g, .fp32, iw);
+        try mm(e, ch, sh.w3, x, d, b.u, .fp32, iw);
+    }
+}
+
 /// A block's shared expert run alone (weights.Layer.shared: its down dense, or EXL3 and edited) on n rows of x (bf16
 /// [n, D]), added to out (fp32 [n, D], the routed slots' sum: the served sum adds the shared slot, weight 1, last):
 /// gate and up through the EXL3 group (1..128 rows) or the prompt GEMM, the activation in fp32 then bf16 (swiglu), a
@@ -1221,12 +1233,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     const d = e.c.hidden;
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
-    if (n <= 128) {
-        try grouped(e, ch, n, &.{ sh.w1, sh.w3 }, &.{ x, x }, &.{ d, d }, &.{ b.g, b.u }, &.{ iw, iw }, &.{ .f32, .f32 });
-    } else {
-        try mm(e, ch, sh.w1, x, d, b.g, .fp32, iw);
-        try mm(e, ch, sh.w3, x, d, b.u, .fp32, iw);
-    }
+    try sharedGateUp(e, ch, sh, x, n, b);
     try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
     if (sh.w2.dense == 0) {
         const ed = sh.edit orelse return error.SharedDownNotEdited;
