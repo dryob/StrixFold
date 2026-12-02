@@ -1,0 +1,537 @@
+//! Host-side admission for the R5-A@300 sushi export on DSV41 TP2.
+const std = @import("std");
+const st = @import("core").safetensors;
+
+const tp_size = 2;
+const hidden = 5120;
+const hc_mult = 4;
+const q_lora = 1280;
+const head_dim = 512;
+const q_heads = 64;
+const o_groups = 8;
+const o_lora = 1024;
+const shared_inter = 2304;
+const core_range = [2]usize{ 24, 36 };
+const coda_layers = [4]usize{ 36, 37, 38, 39 };
+const trained_passes = 3;
+const entry_rank = 128;
+const lora_rank = 16;
+
+pub const CdRef = enum { prev, first };
+
+pub const Runtime = struct {
+    dir: []const u8 = "",
+    depth: u32 = 1,
+    omega: f32 = 0,
+    ref: CdRef = .prev,
+
+    pub const Keys = struct {
+        LOOP_DIR: ?[]const u8 = null,
+        LOOP_DEPTH: ?[]const u8 = null,
+        LOOP_CD_OMEGA: ?[]const u8 = null,
+        LOOP_CD_REF: ?[]const u8 = null,
+    };
+
+    /// Parse unquoted serve.conf values; the result borrows the directory string.
+    pub fn parse(keys: Keys) !Runtime {
+        var cfg: Runtime = .{};
+        if (keys.LOOP_DIR) |s| cfg.dir = trim(s);
+        if (keys.LOOP_DEPTH) |s| cfg.depth = std.fmt.parseInt(u32, trim(s), 10) catch return error.BadLoopDepth;
+        if (keys.LOOP_CD_OMEGA) |s| cfg.omega = std.fmt.parseFloat(f32, trim(s)) catch return error.BadLoopOmega;
+        if (keys.LOOP_CD_REF) |s| cfg.ref = std.meta.stringToEnum(CdRef, trim(s)) orelse return error.BadLoopCdRef;
+        try cfg.check();
+        return cfg;
+    }
+
+    fn trim(value: []const u8) []const u8 {
+        return std.mem.trim(u8, value, " \t\r\n");
+    }
+
+    fn check(cfg: Runtime) !void {
+        if (cfg.depth == 0) return error.BadLoopDepth;
+        if (!std.math.isFinite(cfg.omega)) return error.BadLoopOmega;
+        if (std.mem.indexOfScalar(u8, cfg.dir, 0) != null) return error.BadLoopDirectory;
+        if (cfg.depth > 1 and cfg.dir.len == 0) return error.MissingLoopDirectory;
+    }
+};
+
+pub const Manifest = struct {
+    core: [2]usize,
+    coda: [4]usize,
+    passes: usize,
+    hidden: usize,
+    hc_mult: usize,
+    entry_rank: usize,
+    lora_rank: usize,
+    lora_scale: f32,
+    control: bool = false,
+
+    fn parse(a: std.mem.Allocator, bytes: []const u8) !Manifest {
+        const parsed = try std.json.parseFromSlice(Manifest, a, bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const m = parsed.value;
+        if (!std.mem.eql(usize, &m.core, &core_range) or !std.mem.eql(usize, &m.coda, &coda_layers) or
+            m.passes != trained_passes or m.hidden != hidden or m.hc_mult != hc_mult or
+            m.entry_rank != entry_rank or m.lora_rank != lora_rank or
+            !std.math.isFinite(m.lora_scale) or m.lora_scale <= 0 or m.control)
+            return error.BadLoopManifest;
+        return m;
+    }
+};
+
+const Partition = enum { replicated, rows, columns };
+const Target = struct {
+    path: []const u8,
+    input: usize,
+    output: usize,
+    a_partition: Partition = .replicated,
+    b_partition: Partition = .replicated,
+};
+
+// Trainer layout is A[in, rank], B[rank, out]; the 1152 shared-expert channels per rank need no padding.
+const targets = [_]Target{
+    .{ .path = "attn.linears.wq_a", .input = hidden, .output = q_lora },
+    .{ .path = "attn.linears.wq_b", .input = q_lora, .output = q_heads * head_dim, .b_partition = .columns },
+    .{ .path = "attn.linears.wkv", .input = hidden, .output = head_dim },
+    .{ .path = "attn.linears.wo_b", .input = o_groups * o_lora, .output = hidden, .a_partition = .rows },
+    .{ .path = "ffn.shared_experts.w1", .input = hidden, .output = shared_inter, .b_partition = .columns },
+    .{ .path = "ffn.shared_experts.w3", .input = hidden, .output = shared_inter, .b_partition = .columns },
+    .{ .path = "ffn.shared_experts.w2", .input = shared_inter, .output = hidden, .a_partition = .rows },
+};
+
+const entry_parts = [_]struct { name: []const u8, shape: [2]usize }{
+    .{ .name = "a", .shape = .{ 2 * hidden, entry_rank } },
+    .{ .name = "b", .shape = .{ entry_rank, hidden } },
+    .{ .name = "gm", .shape = .{ hc_mult, hidden } },
+    .{ .name = "gs", .shape = .{ hc_mult, hidden } },
+};
+
+const Part = enum {
+    entry,
+    core,
+    coda,
+
+    fn path(part: Part) []const u8 {
+        return switch (part) {
+            .entry => "entry.safetensors",
+            .core => "core/adapter.safetensors",
+            .coda => "coda/adapter.safetensors",
+        };
+    }
+};
+
+const Spec = struct {
+    name: []const u8,
+    shape: [2]usize,
+    partition: Partition = .replicated,
+    group: ?usize = null,
+};
+
+fn specs(a: std.mem.Allocator, part: Part) ![]const Spec {
+    var out: std.ArrayList(Spec) = .empty;
+    if (part == .entry) {
+        for (1..trained_passes) |pass| for (entry_parts) |field| {
+            try out.append(a, .{
+                .name = try std.fmt.allocPrint(a, "entry.p{d}.{s}", .{ pass, field.name }),
+                .shape = field.shape,
+            });
+        };
+    } else {
+        const end = coda_layers[coda_layers.len - 1] + 1;
+        const span = if (part == .core) core_range else [2]usize{ core_range[1], end };
+        for (span[0]..span[1]) |layer| {
+            for (targets) |t| try addPair(a, &out, layer, t, null);
+            for (0..o_groups) |group| {
+                const path = try std.fmt.allocPrint(a, "attn.linears.wo_a.g{d}", .{group});
+                try addPair(a, &out, layer, .{
+                    .path = path,
+                    .input = q_heads * head_dim / o_groups,
+                    .output = o_lora,
+                }, group);
+            }
+        }
+    }
+    return out.items;
+}
+
+fn addPair(a: std.mem.Allocator, out: *std.ArrayList(Spec), layer: usize, t: Target, group: ?usize) !void {
+    const sides = [_][]const u8{ "a", "b" };
+    const shapes = [_][2]usize{ .{ t.input, lora_rank }, .{ lora_rank, t.output } };
+    const partitions = [_]Partition{ t.a_partition, t.b_partition };
+    for (sides, shapes, partitions) |side, shape, partition| {
+        try out.append(a, .{
+            .name = try std.fmt.allocPrint(a, "blocks.{d}.{s}.lora_{s}", .{ layer, t.path, side }),
+            .shape = shape,
+            .partition = partition,
+            .group = group,
+        });
+    }
+}
+
+/// A rectangular little-endian F32 slice. Values outside the source are right/bottom zero padding.
+const Slice = struct {
+    shape: [2]usize,
+    row_start: usize = 0,
+    col_start: usize = 0,
+
+    fn tp(shape: [2]usize, axis: Partition, rank: usize, per_rank: usize) !Slice {
+        if (rank >= tp_size) return error.BadLoopRank;
+        if (axis == .replicated) return .{ .shape = shape };
+        const dim: usize = if (axis == .rows) 0 else 1;
+        const padded = try std.math.mul(usize, tp_size, per_rank);
+        if (per_rank == 0 or shape[dim] > padded) return error.BadLoopPartition;
+        return switch (axis) {
+            .rows => .{ .shape = .{ per_rank, shape[1] }, .row_start = rank * per_rank },
+            .columns => .{ .shape = .{ shape[0], per_rank }, .col_start = rank * per_rank },
+            .replicated => unreachable,
+        };
+    }
+
+    fn copy(s: Slice, src: []const u8, shape: [2]usize, dest: []f32) void {
+        const rows = @min(s.shape[0], shape[0] -| s.row_start);
+        const cols = @min(s.shape[1], shape[1] -| s.col_start);
+        if (rows != s.shape[0] or cols != s.shape[1]) @memset(dest, 0);
+        if (cols == 0) return;
+        for (0..rows) |row| {
+            const start = (s.row_start + row) * shape[1] + s.col_start;
+            for (dest[row * s.shape[1] ..][0..cols], start..) |*value, at| {
+                value.* = @bitCast(std.mem.readInt(u32, src[at * 4 ..][0..4], .little));
+            }
+        }
+    }
+};
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const max_header_bytes = 1 << 20;
+const max_manifest_bytes = 16 << 10;
+
+const Indexed = struct {
+    spec: Spec,
+    offset: usize,
+    size: usize,
+
+    fn lessThan(_: void, a: Indexed, b: Indexed) bool {
+        return a.offset < b.offset;
+    }
+};
+
+const Index = struct {
+    file: std.Io.File,
+    prefix: [8]u8,
+    header: []const u8,
+    tensors: []const Indexed,
+
+    fn open(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, part: Part) !Index {
+        const file = try dir.openFile(io, part.path(), .{});
+        errdefer file.close(io);
+        const len = std.math.cast(usize, try file.length(io)) orelse return error.BadSafetensors;
+        var prefix: [8]u8 = undefined;
+        if (len < prefix.len or try file.readPositionalAll(io, &prefix, 0) != prefix.len)
+            return error.BadSafetensors;
+        const header_len = std.mem.readInt(u64, &prefix, .little);
+        if (header_len == 0 or header_len > max_header_bytes or header_len > len - prefix.len)
+            return error.BadSafetensors;
+        const header = try a.alloc(u8, @intCast(header_len));
+        if (try file.readPositionalAll(io, header, prefix.len) != header.len) return error.BadSafetensors;
+        const data_start = prefix.len + header.len;
+        const names = try st.parseHeader(a, header, len - data_start);
+        const expected = try specs(a, part);
+        const tensors = try a.alloc(Indexed, expected.len);
+        for (expected, tensors) |s, *dest| {
+            const e = names.get(s.name) orelse return error.MissingLoopTensor;
+            if (e.dtype != .f32) return error.BadLoopDType;
+            if (e.rank != s.shape.len or !std.mem.eql(usize, &s.shape, e.shape[0..e.rank]))
+                return error.BadLoopShape;
+            dest.* = .{ .spec = s, .offset = data_start + e.begin, .size = e.end - e.begin };
+        }
+        if (names.count() != expected.len) return error.UnexpectedLoopTensor;
+        std.mem.sort(Indexed, tensors, {}, Indexed.lessThan);
+        var next = data_start;
+        for (tensors) |t| {
+            if (t.offset != next) return error.BadSafetensors;
+            next += t.size;
+        }
+        if (next != len) return error.BadSafetensors;
+        return .{ .file = file, .prefix = prefix, .header = header, .tensors = tensors };
+    }
+};
+
+pub const Tensor = struct {
+    shape: [2]usize,
+    values: []const f32,
+};
+
+pub const Bundle = struct {
+    arena: std.heap.ArenaAllocator,
+    manifest: Manifest,
+    /// Full trainer names are retained; non-local wo_a groups are absent.
+    tensors: std.StringHashMapUnmanaged(Tensor),
+    sha256: [64]u8,
+    depth: u32,
+    omega: f32,
+    ref: CdRef,
+
+    /// Null is reserved for explicit/default depth 1. All failures at depth > 1 propagate to the startup caller.
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, cfg: Runtime, rank: usize) !?Bundle {
+        try cfg.check();
+        if (cfg.depth == 1) return null;
+        if (rank >= tp_size) return error.BadLoopRank;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const dir = try std.Io.Dir.cwd().openDir(io, cfg.dir, .{});
+        defer dir.close(io);
+        const json = try dir.readFileAlloc(io, "loop.json", a, .limited(max_manifest_bytes));
+        const manifest = try Manifest.parse(a, json);
+        const parts = [_]Part{ .entry, .core, .coda };
+        var indexes: [parts.len]Index = undefined;
+        var opened: usize = 0;
+        defer for (indexes[0..opened]) |index| index.file.close(io);
+        var largest: usize = 0;
+        for (parts, &indexes) |part, *index| {
+            index.* = try Index.open(a, io, dir, part);
+            opened += 1;
+            for (index.tensors) |t| largest = @max(largest, t.size);
+        }
+
+        // Verify all headers before reading data. Both ranks hash the same complete bytes, not just their TP slices.
+        const scratch = try gpa.alloc(u8, largest);
+        defer gpa.free(scratch);
+        var hash = Sha256.init(.{});
+        hash.update("dsv41-loop-tp2-v1\x00");
+        var json_len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &json_len, json.len, .little);
+        hash.update(&json_len);
+        hash.update(json);
+        var tensors: std.StringHashMapUnmanaged(Tensor) = .empty;
+        for (indexes) |index| {
+            hash.update(&index.prefix);
+            hash.update(index.header);
+            for (index.tensors) |t| {
+                const bytes = scratch[0..t.size];
+                if (try index.file.readPositionalAll(io, bytes, t.offset) != bytes.len) return error.BadSafetensors;
+                hash.update(bytes);
+                // Hash even the other rank's groups, but retain only this rank's assigned groups.
+                if (t.spec.group) |group| if (group / (o_groups / tp_size) != rank) continue;
+                const shape = t.spec.shape;
+                const axis = t.spec.partition;
+                const per_rank = if (axis == .rows) shape[0] / tp_size else shape[1] / tp_size;
+                const slice = try Slice.tp(shape, axis, rank, per_rank);
+                const values = try a.alloc(f32, slice.shape[0] * slice.shape[1]);
+                slice.copy(bytes, shape, values);
+                try tensors.put(a, t.spec.name, .{ .shape = slice.shape, .values = values });
+            }
+        }
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return .{
+            .arena = arena,
+            .manifest = manifest,
+            .tensors = tensors,
+            .sha256 = std.fmt.bytesToHex(digest, .lower),
+            .depth = cfg.depth,
+            .omega = cfg.omega,
+            .ref = cfg.ref,
+        };
+    }
+
+    pub fn close(bundle: *Bundle) void {
+        bundle.arena.deinit();
+        bundle.* = undefined;
+    }
+};
+
+/// Rank-independent plan suffix (empty for stock); omega is encoded as canonical f32 bits in hex.
+pub fn handshake(bundle: ?*const Bundle, buf: []u8) ![]const u8 {
+    const b = bundle orelse return "";
+    const omega_bits: u32 = if (b.omega == 0) 0 else @bitCast(b.omega);
+    return std.fmt.bufPrint(buf, " loop={s},{d},{x:0>8},{s}", .{ b.sha256[0..16], b.depth, omega_bits, @tagName(b.ref) });
+}
+
+pub fn requirePeer(local: []const u8, peer: []const u8) !void {
+    if (!std.mem.eql(u8, local, peer)) return error.LoopHandshakeMismatch;
+}
+
+const fixture = @import("loop_fixture.zig");
+comptime {
+    if (@import("builtin").is_test) _ = @import("loop_ref.zig");
+}
+
+test "loop: serve settings are opt-in and depth one has no file or handshake dependency" {
+    const expect = std.testing;
+    const cfg = try Runtime.parse(.{});
+    try expect.expectEqual(@as(u32, 1), cfg.depth);
+    try expect.expectEqual(@as(f32, 0), cfg.omega);
+    try expect.expectEqual(CdRef.prev, cfg.ref);
+    const stock = try Runtime.parse(.{ .LOOP_DIR = "no-such-loop-fixture", .LOOP_DEPTH = "1", .LOOP_CD_OMEGA = "0.3" });
+    try expect.expect(try Bundle.open(expect.allocator, expect.io, stock, 0) == null);
+    var buf: [80]u8 = undefined;
+    try expect.expectEqualStrings("", try handshake(null, &buf));
+    try expect.expectError(error.BadLoopDepth, Runtime.parse(.{ .LOOP_DEPTH = "0" }));
+    try expect.expectError(error.BadLoopDepth, Runtime.parse(.{ .LOOP_DEPTH = "two" }));
+    try expect.expectError(error.BadLoopOmega, Runtime.parse(.{ .LOOP_CD_OMEGA = "nan" }));
+    try expect.expectError(error.BadLoopCdRef, Runtime.parse(.{ .LOOP_CD_REF = "last" }));
+    try expect.expectError(error.MissingLoopDirectory, Runtime.parse(.{ .LOOP_DEPTH = "2" }));
+}
+
+fn expectTensorBytes(values: []const f32, bytes: []const u8) !void {
+    if (@import("builtin").cpu.arch.endian() == .little) {
+        try std.testing.expectEqualSlices(u8, bytes, std.mem.sliceAsBytes(values));
+    } else {
+        try std.testing.expectEqual(bytes.len, values.len * 4);
+        for (values, 0..) |v, i| {
+            const bits = std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little);
+            try std.testing.expectEqual(bits, @as(u32, @bitCast(v)));
+        }
+    }
+}
+
+fn checkReassembly(name: []const u8, full: st.Tensor, zero: ?Tensor, one: ?Tensor) !void {
+    const expect = std.testing;
+    const group_prefix = ".attn.linears.wo_a.g";
+    if (std.mem.indexOf(u8, name, group_prefix)) |pos| {
+        const group = name[pos + group_prefix.len] - '0';
+        const local = (if (group < 4) zero else one) orelse return error.TestUnexpectedResult;
+        try expect.expect((if (group < 4) one else zero) == null);
+        try expect.expectEqual([2]usize{ full.shape[0], full.shape[1] }, local.shape);
+        return expectTensorBytes(local.values, full.bytes);
+    }
+    const t0 = zero orelse return error.TestUnexpectedResult;
+    const t1 = one orelse return error.TestUnexpectedResult;
+    const rows = full.shape[0];
+    const cols = full.shape[1];
+    if (std.mem.endsWith(u8, name, ".wo_b.lora_a") or std.mem.endsWith(u8, name, ".w2.lora_a")) {
+        try expect.expectEqual([2]usize{ rows / 2, cols }, t0.shape);
+        try expect.expectEqual(t0.shape, t1.shape);
+        const mid = full.bytes.len / 2;
+        try expectTensorBytes(t0.values, full.bytes[0..mid]);
+        try expectTensorBytes(t1.values, full.bytes[mid..]);
+    } else if (std.mem.endsWith(u8, name, ".wq_b.lora_b") or std.mem.endsWith(u8, name, ".w1.lora_b") or
+        std.mem.endsWith(u8, name, ".w3.lora_b"))
+    {
+        try expect.expectEqual([2]usize{ rows, cols / 2 }, t0.shape);
+        try expect.expectEqual(t0.shape, t1.shape);
+        const local = cols / 2;
+        for (0..rows) |r| {
+            const row = full.bytes[r * cols * 4 ..][0 .. cols * 4];
+            try expectTensorBytes(t0.values[r * local ..][0..local], row[0 .. local * 4]);
+            try expectTensorBytes(t1.values[r * local ..][0..local], row[local * 4 ..]);
+        }
+    } else {
+        try expect.expectEqual([2]usize{ rows, cols }, t0.shape);
+        try expect.expectEqual(t0.shape, t1.shape);
+        try expectTensorBytes(t0.values, full.bytes);
+        try expectTensorBytes(t1.values, full.bytes);
+    }
+}
+
+fn checkFixture(dir: std.Io.Dir, root: []const u8, ranks: *const [2]Bundle) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const files = [_]fixture.File{ .entry, .core, .coda };
+    for (files, [_]usize{ 8, 360, 120 }) |file, count| {
+        var path_buf: [192]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ root, file.path() });
+        var original = try st.File.open(a, io, path);
+        defer original.close(io);
+        try std.testing.expectEqual(count, original.names.count());
+        for (original.names.keys()) |name| {
+            try checkReassembly(name, original.get(name).?, ranks[0].tensors.get(name), ranks[1].tensors.get(name));
+        }
+    }
+    const file = try dir.openFile(io, fixture.File.coda.path(), .{ .mode = .read_write });
+    defer file.close(io);
+    var path_buf: [192]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ root, fixture.File.coda.path() });
+    var original = try st.File.open(a, io, path);
+    defer original.close(io);
+    const name = "blocks.39.attn.linears.wo_a.g7.lora_b";
+    try std.testing.expect(ranks[0].tensors.get(name) == null);
+    const offset = original.data + original.names.get(name).?.begin;
+    const old = original.get(name).?.bytes[0];
+    try file.writePositionalAll(io, &.{old ^ 1}, offset);
+}
+
+test "loop: TP2 reassembles the R5-A inventory and both ranks bind the same full-file digest" {
+    const expect = std.testing;
+    var tmp = expect.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture.setup(tmp.dir, false);
+    var root_buf: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const cfg = try Runtime.parse(.{ .LOOP_DIR = root, .LOOP_DEPTH = "2", .LOOP_CD_OMEGA = "0.3" });
+    var ranks: [2]Bundle = undefined;
+    var opened: usize = 0;
+    defer for (ranks[0..opened]) |*rank| rank.close();
+    for (&ranks, 0..) |*rank, i| {
+        rank.* = (try Bundle.open(expect.allocator, expect.io, cfg, i)).?;
+        opened += 1;
+        try expect.expectEqual(@as(usize, 360), rank.tensors.count());
+        try expect.expectEqual(@as(f32, 2), rank.manifest.lora_scale);
+    }
+    var buf0: [80]u8 = undefined;
+    var buf1: [80]u8 = undefined;
+    const hello = try handshake(&ranks[0], &buf0);
+    try requirePeer(hello, try handshake(&ranks[1], &buf1));
+    try expect.expectEqualStrings("4187f6040f1790474866991996b53bfb09fa54e8db969e27e6eb4eddc4c4eec2", &ranks[0].sha256);
+    try expect.expectEqual(ranks[0].sha256, ranks[1].sha256);
+    try expect.expectEqualStrings(" loop=4187f6040f179047,2,3e99999a,prev", hello);
+    try expect.expectError(error.LoopHandshakeMismatch, requirePeer(hello, ""));
+    var peer = ranks[1]; // Borrow its arena/tensors; only the handshake settings change.
+    peer.depth += 1;
+    try expect.expectError(error.LoopHandshakeMismatch, requirePeer(hello, try handshake(&peer, &buf1)));
+    peer.depth = cfg.depth;
+    peer.omega = 0.25;
+    try expect.expectError(error.LoopHandshakeMismatch, requirePeer(hello, try handshake(&peer, &buf1)));
+    peer.omega = cfg.omega;
+    peer.ref = .first;
+    try expect.expectError(error.LoopHandshakeMismatch, requirePeer(hello, try handshake(&peer, &buf1)));
+    try checkFixture(tmp.dir, root, &ranks);
+    // Only a rank-1 group changed on disk. Rank 0 must still refuse the earlier handshake.
+    var changed = (try Bundle.open(expect.allocator, expect.io, cfg, 0)).?;
+    defer changed.close();
+    try expect.expectError(error.LoopHandshakeMismatch, requirePeer(hello, try handshake(&changed, &buf1)));
+}
+
+test "loop: missing, wrong-shape, wrong-dtype and overlapping tensors are refused even on the other rank" {
+    const expect = std.testing;
+    var tmp = expect.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture.setup(tmp.dir, true);
+    var root_buf: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const cfg = try Runtime.parse(.{ .LOOP_DIR = root, .LOOP_DEPTH = "2" });
+    const faults = [_]fixture.Fault{ .missing, .shape, .dtype, .overlap };
+    const errors = [_]anyerror{ error.MissingLoopTensor, error.BadLoopShape, error.BadLoopDType, error.BadSafetensors };
+    for (faults, errors) |fault, err| {
+        try fixture.write(tmp.dir, .coda, fault, true);
+        try expect.expectError(err, Bundle.open(expect.allocator, expect.io, cfg, 0));
+    }
+    try expect.expectError(error.BadLoopRank, Bundle.open(expect.allocator, expect.io, cfg, 2));
+    try tmp.dir.deleteFile(expect.io, fixture.File.coda.path());
+    try expect.expectError(error.FileNotFound, Bundle.open(expect.allocator, expect.io, cfg, 0));
+    const bad_manifest =
+        \\{"core":[24,35],"coda":[36,37,38,39],"passes":3,"hidden":5120,"hc_mult":4,
+        \\ "entry_rank":128,"lora_rank":16,"lora_scale":2.0,"control":false}
+    ;
+    try tmp.dir.writeFile(expect.io, .{ .sub_path = "loop.json", .data = bad_manifest });
+    try expect.expectError(error.BadLoopManifest, Bundle.open(expect.allocator, expect.io, cfg, 0));
+}
+
+test "loop: pad before slicing on rows and columns" {
+    const src = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var bytes: [src.len * 4]u8 = undefined;
+    for (src, 0..) |v, i| std.mem.writeInt(u32, bytes[4 * i ..][0..4], @bitCast(v), .little);
+    var out: [4]f32 = undefined;
+    const col = try Slice.tp(.{ 2, 3 }, .columns, 1, 2);
+    col.copy(&bytes, .{ 2, 3 }, &out);
+    try std.testing.expectEqualSlices(f32, &.{ 3, 0, 6, 0 }, &out);
+    const row = try Slice.tp(.{ 3, 2 }, .rows, 1, 2);
+    row.copy(&bytes, .{ 3, 2 }, &out);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 0, 0 }, &out);
+    const empty = try Slice.tp(.{ 3, 2 }, .rows, 1, 3);
+    var absent: [6]f32 = undefined;
+    empty.copy(&bytes, .{ 3, 2 }, &absent);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0, 0, 0 }, &absent);
+    try std.testing.expectError(error.BadLoopPartition, Slice.tp(.{ 2, 3 }, .columns, 1, 1));
+}

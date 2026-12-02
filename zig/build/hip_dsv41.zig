@@ -259,8 +259,20 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     }
 
     const host_test = b.step("test-dsv41-hip-host", "dsv41 HIP backend, gpu facades, kit and ABI tooling: host tests incl. a metadata cross-check against llvm-readelf (no GPU work)");
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gpuModule(b, host, .Debug, o) })).step);
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cudaGpuModule(b, host, .Debug) })).step);
+    const loop_only = b.option(bool, "dsv41-loop-only", "Run just the dsv41 loop adapter's CPU tests in test-dsv41-hip-host") orelse false;
+    const loop_module = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/dsv41/loop.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{.{ .name = "core", .module = coreModule(b, host, .Debug) }},
+    });
+    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = loop_module, .filters = &.{"loop:"} })).step);
+    const full_host_test = if (loop_only) null else host_test;
+    if (full_host_test) |step| {
+        step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gpuModule(b, host, .Debug, o) })).step);
+        step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cudaGpuModule(b, host, .Debug) })).step);
+    }
     const version = hipccVersion(b, o);
     const smoke_object = codeObject(b, o, "zig/kernels/hip/dsv41/smoke.hip", "smoke.hsaco", version);
     const echo_object = codeObject(b, o, "zig/kernels/hip/dsv41/abi_echo.hip", "abi_echo.hsaco", version);
@@ -282,42 +294,44 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .link_libc = true,
         .imports = &.{ .{ .name = "gpu", .module = gpuModule(b, host, .Debug, o) }, .{ .name = "xcheck_objects", .module = xobjects } },
     }) });
-    host_test.dependOn(&b.addRunArtifact(xcheck).step);
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tool.root_module })).step);
+    if (full_host_test) |step| {
+        step.dependOn(&b.addRunArtifact(xcheck).step);
+        step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tool.root_module })).step);
+    }
     // the serve kit's native half: every registered glue/aux kernel compiled, none spilling, the manifest re-checked
     const native_kit = buildKit(b, o, tool, "dsv41", &native_sources, .{ .required = .declared });
     const verify = b.addRunArtifact(tool);
     verify.addArg("verify");
     verify.addDirectoryArg(native_kit);
     verify.addArgs(&.{ "--arch", o.arch });
-    host_test.dependOn(&verify.step);
+    if (full_host_test) |step| step.dependOn(&verify.step);
     const lint = b.addRunArtifact(tool);
     lint.addArg("lint");
     lint.addDirectoryArg(b.path("zig/kernels/hip"));
     lint.has_side_effects = true; // a new source file is not a tracked input of this step
-    host_test.dependOn(&lint.step);
+    if (full_host_test) |step| step.dependOn(&lint.step);
     // the native kernels' ISA: no fp16 conversion folded into a mixed-precision fma unless the registry allows it
     const isa_lint = b.addRunArtifact(tool);
     isa_lint.addArgs(&.{ "isa-lint", "--registry" });
     isa_lint.addFileArg(b.path("zig/kernels/hip/dsv41/registry.json"));
     const isa_version = hipccVersion(b, o);
     for (native_sources) |src| isa_lint.addPrefixedFileArg(b.fmt("{s}=", .{src[0]}), disassembly(b, o, codeObject(b, o, b.fmt("zig/kernels/hip/dsv41/{s}", .{src[0]}), src[1], isa_version)));
-    host_test.dependOn(&isa_lint.step);
+    if (full_host_test) |step| step.dependOn(&isa_lint.step);
     // the family on HIP: its serving path analyzed from native.open, its files' host tests, the CPU root's tests
     const hip_gpu_host = gpuModule(b, host, .Debug, o);
     const hip_lanes_host = lanesModule(b, host, .Debug);
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig") })).step);
+    if (full_host_test) |step| step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig") })).step);
     // the layer gate's own tests (its fixture reads, checks and dump around the replay cut; no GPU work)
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+    if (full_host_test) |step| step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/families/dsv41/layer_main.zig"),
         .target = host,
         .optimize = .Debug,
         .link_libc = true,
         .imports = &.{ .{ .name = "gpu", .module = hip_gpu_host }, .{ .name = "dsv41", .module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/dsv41.zig") } },
     }) })).step);
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpuFamilyModule(b, host, .Debug) })).step);
+    if (full_host_test) |step| step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpuFamilyModule(b, host, .Debug) })).step);
     // the HIP engine host's own tests (native/hip.zig over the whole family graph, as the server links it)
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hipEngines(b, host, .Debug, o).engines })).step);
+    if (full_host_test) |step| step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hipEngines(b, host, .Debug, o).engines })).step);
     // rank 1's process (tf-dsv41-lanes) for HIP: built (not run), and free of NVIDIA library names
     const hip_gpu = gpuModule(b, target, optimize, o);
     const hip_lanes = lanesModule(b, target, optimize);
@@ -328,8 +342,10 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .link_libc = true,
         .imports = &.{ .{ .name = "gpu", .module = hip_gpu }, .{ .name = "dsv41", .module = familyModule(b, target, optimize, o, hip_gpu, hip_lanes, "zig/src/families/dsv41/dsv41.zig") }, .{ .name = "lanes", .module = hip_lanes }, .{ .name = "log_time", .module = b.createModule(.{ .root_source_file = b.path("zig/src/server/log_time.zig"), .target = target, .optimize = optimize, .link_libc = true }) } },
     }) });
-    host_test.dependOn(&rank1.step);
-    host_test.dependOn(noNvidia(b, rank1));
+    if (full_host_test) |step| {
+        step.dependOn(&rank1.step);
+        step.dependOn(noNvidia(b, rank1));
+    }
     // the server's way out after hipBLAS was opened and closed (no device): its status and its C stdio line arrive
     const exit_check = b.addExecutable(.{ .name = "tf-dsv41-exit-check", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_hip/exit_check.zig"),
@@ -343,7 +359,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     exit_run.setEnvironmentVariable("LD_LIBRARY_PATH", b.fmt("{s}/lib:{s}/lib/llvm/lib", .{ o.rocm, o.rocm }));
     exit_run.expectExitCode(3);
     exit_run.expectStdOutEqual("exit-check: the library was opened and closed; leaving with 3\n");
-    host_test.dependOn(&exit_run.step);
+    if (full_host_test) |step| step.dependOn(&exit_run.step);
 
     const gpu_test = b.step("dsv41-hip-gpu-test", "Build tf-dsv41-hip-smoke, tf-dsv41-hip-abi-test, tf-dsv41-hip-glue-test, the test kit and the dsv41 native kit (GPU; run under the GPU lock with tools/dsv41-hip/run_gpu_tests.sh)");
     const smoke_kernels = embedded(b, o, smoke_object, "smoke.hsaco");
