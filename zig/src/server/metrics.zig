@@ -144,6 +144,14 @@ pub const Metrics = struct {
         try histogram(w, "request_prefill_time_seconds", "Seconds a finished request's prompt pass took, under vLLM's name.", snap.prefill);
         try gauge(w, "client_disconnections_total", "counter", "Requests a client left before the reply left the server.", snap.disconnects);
         if (status.preemptions) |p| try gauge(w, "preemptions_total", "counter", "Requests that had to give a lane up to a later one.", p);
+        if (status.cache) |c| {
+            try gauge(w, "prompt_cache_hits_total", "counter", "Prompt passes that resumed a kept state.", c.hits);
+            try gauge(w, "prompt_cache_misses_total", "counter", "Prompt passes that found no kept state in memory.", c.misses);
+            try gauge(w, "prompt_cache_kept_total", "counter", "Prompt states kept.", c.kept);
+            try gauge(w, "prompt_cache_evicted_total", "counter", "Kept prompt states evicted for room.", c.evicted);
+            try gauge(w, "prompt_cache_refused_total", "counter", "Prompt states not kept: larger than the cache.", c.refused);
+            try gauge(w, "prompt_cache_failed_total", "counter", "Prompt states that failed to be kept or to resume.", c.failed);
+        }
     }
 };
 
@@ -262,6 +270,7 @@ test "render exposes live counters, cached prompt tokens, rounds, prefill and TP
     try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:request_prefill_seconds_sum 0.25") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:request_time_per_output_token_seconds_sum 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:prompt_tokens_cached_total 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "prompt_cache_hits_total") == null); // no prompt cache: no counts
     try std.testing.expect(std.mem.indexOf(u8, body, "device_memory_bytes") == null); // unknown memory: no gauge
     stub.memory_value = .{ .active = 7 << 30, .peak = 8 << 30 };
     var known: std.Io.Writer.Allocating = .init(gpa);
@@ -325,4 +334,20 @@ test "request counter append failure frees its label" {
     m.httpRequest(std.testing.io, "client", 200);
     try std.testing.expectEqual(@as(u64, 2), m.requests.items[0].count);
     try std.testing.expectEqual(allocations, failing.allocations);
+}
+
+test "render exposes the prompt cache's counts when the engine has a prompt cache" {
+    const gpa = std.testing.allocator;
+    var m: Metrics = .{ .gpa = gpa };
+    var stub: RenderStub = .{};
+    stub.status_value.cache = .{ .hits = 5, .misses = 6, .kept = 7, .evicted = 8, .refused = 9, .failed = 10 };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try m.render(std.testing.io, &out.writer, stub.engine(), 4096);
+    const body = out.written();
+    for ([_][]const u8{ "hits_total 5", "misses_total 6", "kept_total 7", "evicted_total 8", "refused_total 9", "failed_total 10" }) |line| {
+        var buf: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "tensorfold:prompt_cache_{s}\n", .{line});
+        try std.testing.expect(std.mem.indexOf(u8, body, want) != null);
+    }
 }

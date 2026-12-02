@@ -219,6 +219,8 @@ pub const Status = struct {
     streams: usize = 0,
     /// Generated tokens held by live streams, excluding their prompts.
     generation_tokens: u64 = 0,
+    /// The prompt cache's counts as of the last prompt pass; null without a prompt cache.
+    cache: ?prompt_cache.Counts = null,
 };
 
 pub const SubmitError = error{ Closed, Busy };
