@@ -99,8 +99,7 @@ test "loop: LoRA orientation, scale and group isolation on two tokens" {
     var out: [8]f32 = undefined;
     loraDelta(out[0..2], &.{ 2, 3 }, &.{ 1, 0, 2, -1 }, &.{ 1, 2, -4, 1 }, 0.5, &mid);
     try std.testing.expectEqualSlices(f32, &.{ 10, 6.5 }, out[0..2]);
-    groupedWoALoraDelta(&out, &.{ 2, 3, 5, 7, -1, 2, 4, 1 }, &.{ 1, 0, 2, -1, 2, 1, -1, 3 },
-        &.{ 1, 2, -4, 1, 3, -2, 0, 1 }, 2, 0.5, &mid);
+    groupedWoALoraDelta(&out, &.{ 2, 3, 5, 7, -1, 2, 4, 1 }, &.{ 1, 0, 2, -1, 2, 1, -1, 3 }, &.{ 1, 2, -4, 1, 3, -2, 0, 1 }, 2, 0.5, &mid);
     try std.testing.expectEqualSlices(f32, &.{ 10, 6.5, 4.5, 10, 5.5, 2, 10.5, -3.5 }, &out);
 }
 

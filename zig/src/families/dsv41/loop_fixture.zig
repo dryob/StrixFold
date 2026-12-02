@@ -60,9 +60,7 @@ const Header = struct {
         const dtype = if (fault == .dtype) "I32" else "F32";
         const size = dims[0] * dims[1] * 4;
         const begin = if (fault == .overlap) h.offset - 4 else h.offset;
-        const json = try std.fmt.allocPrint(a,
-            "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}",
-            .{ if (h.offset == 0) "" else ",", name, dtype, dims[0], dims[1], begin, begin + size });
+        const json = try std.fmt.allocPrint(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ if (h.offset == 0) "" else ",", name, dtype, dims[0], dims[1], begin, begin + size });
         defer a.free(json);
         try h.text.appendSlice(a, json);
         h.offset += size;
@@ -72,7 +70,7 @@ const Header = struct {
 // A seeded periodic payload keeps full-size fixtures cheap while avoiding row-aligned repetitions.
 fn pattern(file: File) [4093 * 4]u8 {
     var bytes: [4093 * 4]u8 = undefined;
-    var state: u32 = 0x5eed + @as(u32, @intFromEnum(file));
+    var state: u32 = 0x5eed + @as(u32, @backingInt(file));
     for (0..bytes.len / 4) |i| {
         state ^= state << 13;
         state ^= state >> 17;
