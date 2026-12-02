@@ -334,6 +334,11 @@ pub fn failed() bool {
     return lanes_mod.pairFailed();
 }
 
+/// sf-disk's counts and bytes as of rank 0's last prompt pass; false without the tier.
+pub fn diskCounts(out: *[7]u64) bool {
+    return lanes_mod.diskCounts(out);
+}
+
 /// A request or a start this engine refuses, in words; null: none of its own.
 pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {

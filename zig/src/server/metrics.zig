@@ -152,6 +152,15 @@ pub const Metrics = struct {
             try gauge(w, "prompt_cache_refused_total", "counter", "Prompt states not kept: larger than the cache.", c.refused);
             try gauge(w, "prompt_cache_failed_total", "counter", "Prompt states that failed to be kept or to resume.", c.failed);
         }
+        if (status.disk) |d| {
+            try gauge(w, "prompt_disk_hits_total", "counter", "Prompt passes that resumed a state from disk.", d.hits);
+            try gauge(w, "prompt_disk_misses_total", "counter", "Prompt passes that looked on disk and found no state.", d.misses);
+            try gauge(w, "prompt_disk_saved_total", "counter", "Prompt states written to disk.", d.saved);
+            try gauge(w, "prompt_disk_skipped_total", "counter", "Prompt states not written for lack of room (queue, free-space floor or budget).", d.skipped);
+            try gauge(w, "prompt_disk_failed_total", "counter", "Prompt state writes that failed.", d.failed);
+            try gauge(w, "prompt_disk_evicted_total", "counter", "Prompt states removed from disk for room.", d.evicted);
+            try gauge(w, "prompt_disk_bytes", "gauge", "Bytes of prompt states on disk.", d.bytes);
+        }
     }
 };
 
@@ -336,11 +345,12 @@ test "request counter append failure frees its label" {
     try std.testing.expectEqual(allocations, failing.allocations);
 }
 
-test "render exposes the prompt cache's counts when the engine has a prompt cache" {
+test "render exposes the prompt cache's and the disk tier's counts when the engine has them" {
     const gpa = std.testing.allocator;
     var m: Metrics = .{ .gpa = gpa };
     var stub: RenderStub = .{};
     stub.status_value.cache = .{ .hits = 5, .misses = 6, .kept = 7, .evicted = 8, .refused = 9, .failed = 10 };
+    stub.status_value.disk = .{ .hits = 1, .misses = 2, .saved = 3, .skipped = 4, .failed = 0, .evicted = 6, .bytes = 7 };
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try m.render(std.testing.io, &out.writer, stub.engine(), 4096);
@@ -348,6 +358,11 @@ test "render exposes the prompt cache's counts when the engine has a prompt cach
     for ([_][]const u8{ "hits_total 5", "misses_total 6", "kept_total 7", "evicted_total 8", "refused_total 9", "failed_total 10" }) |line| {
         var buf: [64]u8 = undefined;
         const want = try std.fmt.bufPrint(&buf, "tensorfold:prompt_cache_{s}\n", .{line});
+        try std.testing.expect(std.mem.indexOf(u8, body, want) != null);
+    }
+    for ([_][]const u8{ "hits_total 1", "misses_total 2", "saved_total 3", "skipped_total 4", "failed_total 0", "evicted_total 6", "bytes 7" }) |line| {
+        var buf: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "tensorfold:prompt_disk_{s}\n", .{line});
         try std.testing.expect(std.mem.indexOf(u8, body, want) != null);
     }
 }

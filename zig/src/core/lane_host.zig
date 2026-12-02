@@ -37,6 +37,7 @@ pub const LaneHost = struct {
     prefill_rate: f64 = 0,
     prefill_at: i96 = 0,
     cache_counts: ?pc.Counts = null, // the store's counts after the last prompt pass, for status (under mutex)
+    disk: ?*const fn (out: *api.DiskCounts) bool = null, // the family's disk tier counts (any thread); null: none
     live_tokens: std.ArrayList(u32) = .empty,
     /// A Metal engine's keepalive target, set by the family that owns the queue; null keeps the ticker off.
     keepalive_target: ?api.keepalive.Target = null,
@@ -323,8 +324,14 @@ pub const LaneHost = struct {
             .streams = n,
             .generation_tokens = h.live_generated,
             .cache = h.cache_counts,
+            .disk = if (h.disk) |f| diskCounts(f) else null,
             .failed = if (h.failed) |f| f() else false,
         };
+    }
+
+    fn diskCounts(f: *const fn (out: *api.DiskCounts) bool) ?api.DiskCounts {
+        var c: api.DiskCounts = .{};
+        return if (f(&c)) c else null;
     }
 
     fn memoryFn(ctx: *anyopaque, reset_peak: bool) ?Memory {
