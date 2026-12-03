@@ -1,5 +1,5 @@
 /* R5-A loop adapter kernels. A/B and gates are FP32 (loop.zig); activations are BF16 unless noted.
- * Each dot/RMS folds its terms in ascending index order, without contraction, as in loop_ref.zig.
+ * A projections and RMS use fixed FP32 trees (see loop_ref.zig); B projections fold in rank order.
  * The kit builds with -ffp-contract=off and -fno-fast-math. No wave-size-dependent reductions. */
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
@@ -10,6 +10,9 @@ static constexpr int block = TF_DS_LOOP_BLOCK;
 static constexpr int lora_rank = TF_DS_LOOP_LORA_RANK;
 static constexpr int entry_rank = TF_DS_LOOP_ENTRY_RANK;
 static constexpr float rms_eps = 1e-6f;
+// Logical partition counts are part of the FP32 reduction order, not launch parameters.
+static constexpr int row_partitions = 256;
+static constexpr int entry_partitions = 32;
 
 static __device__ inline float from_bf16(uint16_t bits) {
     return __uint_as_float(uint32_t(bits) << 16);
@@ -17,6 +20,58 @@ static __device__ inline float from_bf16(uint16_t bits) {
 
 static __device__ inline uint16_t to_bf16(float value) {
     return __builtin_bit_cast(uint16_t, __float2bfloat16(value));
+}
+
+static __device__ inline float activation(uint16_t x) { return from_bf16(x); }
+static __device__ inline float activation(float x) { return x; }
+
+// LDS is [partition][column]. Fold low + high at each level; physical
+// threads only schedule those fixed pairs. The first Width entries hold the result.
+template <int Width, int Partitions>
+static __device__ void sum_tree(float* sums) {
+    const int t = threadIdx.x, threads = blockDim.x;
+    __syncthreads();
+    #pragma unroll
+    for (int stride = Width * Partitions / 2; stride >= Width; stride /= 2) {
+        for (int i = t; i < stride; i += threads) sums[i] += sums[i + stride];
+        __syncthreads();
+    }
+}
+
+// One logical slot owns all 16 columns for LoRA, or a float4 for entry.
+// Keeping each slot's interval of A columns contiguous enables vector loads.
+template <int Rank, int Partitions, int Columns, typename X>
+static __device__ void project_a(const X* x, const float* a, int32_t k, float* sums) {
+    constexpr int vec = 4;
+    static_assert(Columns % vec == 0 && Rank % Columns == 0, "A slots must fill float4s");
+    constexpr int slots_per_partition = Rank / Columns;
+    constexpr int slots = Partitions * slots_per_partition;
+    const int t = threadIdx.x, threads = blockDim.x;
+    for (int slot = t; slot < slots; slot += threads) {
+        const int partition = slot / slots_per_partition;
+        const int col = slot % slots_per_partition * Columns;
+        float4 acc[Columns / vec] = {};
+        for (int i = partition; i < k; i += Partitions) {
+            const float v = activation(x[i]);
+            #pragma unroll
+            for (int r = 0; r < Columns / vec; ++r) {
+                float4 weight;
+                // A comes from a device allocation, including a float4-aligned group offset.
+                const auto* src = a + int64_t(i) * Rank + col + r * vec;
+                __builtin_memcpy(&weight, __builtin_assume_aligned(src, alignof(float4)), sizeof(weight));
+                acc[r].x += v * weight.x;
+                acc[r].y += v * weight.y;
+                acc[r].z += v * weight.z;
+                acc[r].w += v * weight.w;
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < Columns / vec; ++r) {
+            auto* dst = sums + slot * Columns + r * vec;
+            __builtin_memcpy(__builtin_assume_aligned(dst, alignof(float4)), &acc[r], sizeof(float4));
+        }
+    }
+    sum_tree<Rank, Partitions>(sums);
 }
 
 template <int Rank>
@@ -28,15 +83,9 @@ static __device__ float project(const float* mid, const float* b, int32_t width,
 
 static __device__ void lora_row(const uint16_t* x, const float* a, const float* b,
                                 void* y, int32_t k, int32_t n, float scale, int32_t output_f32) {
-    __shared__ float mid[lora_rank];
-    const int thread = threadIdx.x;
-    if (thread < lora_rank) {
-        float sum = 0.0f;
-        for (int i = 0; i < k; ++i) sum += from_bf16(x[i]) * a[int64_t(i) * lora_rank + thread];
-        mid[thread] = sum;
-    }
-    __syncthreads();
-    for (int j = thread; j < n; j += block) {
+    alignas(float4) __shared__ float mid[row_partitions * lora_rank];
+    project_a<lora_rank, row_partitions, lora_rank>(x, a, k, mid);
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
         const float delta = project<lora_rank>(mid, b, n, j) * scale;
         if (delta == 0.0f) continue; // preserve even -0 and NaN payloads in the base
         if (output_f32) {
@@ -74,7 +123,7 @@ static __device__ inline float rms(float sum, int32_t dim) {
 }
 
 extern "C" __global__ void __launch_bounds__(block) tf_ds_loop_entry(tf_ds_loop_entry_args p) {
-    const int t = threadIdx.x;
+    const int t = threadIdx.x, threads = blockDim.x;
     const int32_t d = p.dim;
     const int64_t row = blockIdx.x;
     const int64_t gate = (row % p.hc) * d;
@@ -86,52 +135,47 @@ extern "C" __global__ void __launch_bounds__(block) tf_ds_loop_entry(tf_ds_loop_
     const auto* b = reinterpret_cast<const float*>(p.b);
     auto* out = reinterpret_cast<uint16_t*>(p.out) + row * d;
 
-    __shared__ bool active;
     __shared__ float anchor_rms, state_rms, state_scale;
+    __shared__ float sums[2 * row_partitions];
     __shared__ float pair[2 * TF_DS_LOOP_MAX_DIM];
-    __shared__ float mid[entry_rank];
-    if (t == 0) {
-        active = false;
-        for (int j = 0; j < d; ++j) {
-            if (gs[j] != 0.0f || gm[j] != 0.0f) {
-                active = true;
-                break;
-            }
-        }
-    }
-    __syncthreads();
-    if (!active) {
-        for (int j = t; j < d; j += block) out[j] = anchor[j];
+    alignas(float4) __shared__ float mid[entry_partitions * entry_rank];
+
+    bool active = false;
+    for (int j = t; j < d && !active; j += threads) active = gs[j] != 0.0f || gm[j] != 0.0f;
+    if (!__syncthreads_or(active)) {
+        for (int j = t; j < d; j += threads) out[j] = anchor[j];
         return;
     }
-    if (t == 0 || t == 1) {
-        const auto* x = t == 0 ? anchor : state;
+    for (int part = t; part < row_partitions; part += threads) {
+        float a2 = 0.0f, s2 = 0.0f;
+        for (int j = part; j < d; j += row_partitions) {
+            const float av = from_bf16(anchor[j]), sv = from_bf16(state[j]);
+            a2 += av * av;
+            s2 += sv * sv;
+        }
+        sums[2 * part] = a2;
+        sums[2 * part + 1] = s2;
+    }
+    sum_tree<2, row_partitions>(sums);
+    if (t == 0) {
+        anchor_rms = rms(sums[0], d);
+        state_rms = rms(sums[1], d);
+    }
+    __syncthreads();
+    for (int part = t; part < row_partitions; part += threads) {
         float sum = 0.0f;
-        for (int j = 0; j < d; ++j) {
-            const float v = from_bf16(x[j]);
+        for (int j = part; j < d; j += row_partitions) {
+            const float v = from_bf16(state[j]) / state_rms;
+            pair[j] = v;
+            pair[d + j] = from_bf16(anchor[j]) / anchor_rms;
             sum += v * v;
         }
-        if (t == 0) anchor_rms = rms(sum, d);
-        else state_rms = rms(sum, d);
+        sums[part] = sum;
     }
-    __syncthreads();
-    for (int j = t; j < d; j += block) {
-        pair[j] = from_bf16(state[j]) / state_rms;
-        pair[d + j] = from_bf16(anchor[j]) / anchor_rms;
-    }
-    __syncthreads();
-    if (t == 0) {
-        float sum = 0.0f;
-        for (int j = 0; j < d; ++j) sum += pair[j] * pair[j];
-        state_scale = anchor_rms / rms(sum, d);
-    }
-    if (t < entry_rank) {
-        float sum = 0.0f;
-        for (int j = 0; j < 2 * d; ++j) sum += pair[j] * a[int64_t(j) * entry_rank + t];
-        mid[t] = sum;
-    }
-    __syncthreads();
-    for (int j = t; j < d; j += block) {
+    sum_tree<1, row_partitions>(sums);
+    if (t == 0) state_scale = anchor_rms / rms(sums[0], d);
+    project_a<entry_rank, entry_partitions, 8>(pair, a, 2 * d, mid);
+    for (int j = t; j < d; j += threads) {
         if (gs[j] == 0.0f && gm[j] == 0.0f) {
             out[j] = anchor[j];
         } else {
@@ -147,28 +191,32 @@ static __device__ inline float contrast(float base, float ref, float omega) {
 }
 
 extern "C" __global__ void __launch_bounds__(block) tf_ds_loop_cd(tf_ds_loop_cd_args p) {
-    const int t = threadIdx.x;
+    const int t = threadIdx.x, threads = blockDim.x;
     const int64_t offset = int64_t(blockIdx.x) * p.dim;
     const auto* base = reinterpret_cast<const uint16_t*>(p.final) + offset;
     const auto* ref = reinterpret_cast<const uint16_t*>(p.ref) + offset;
     auto* out = reinterpret_cast<uint16_t*>(p.out) + offset;
     if (p.omega == 0.0f) {
-        for (int j = t; j < p.dim; j += block) out[j] = base[j];
+        for (int j = t; j < p.dim; j += threads) out[j] = base[j];
         return;
     }
     __shared__ float scale;
-    if (t == 0) {
+    __shared__ float sums[2 * row_partitions];
+    for (int part = t; part < row_partitions; part += threads) {
         float base_sum = 0.0f, pushed_sum = 0.0f;
-        for (int j = 0; j < p.dim; ++j) {
+        for (int j = part; j < p.dim; j += row_partitions) {
             const float f = from_bf16(base[j]);
             const float v = contrast(f, from_bf16(ref[j]), p.omega);
             base_sum += f * f;
             pushed_sum += v * v;
         }
-        scale = rms(base_sum, p.dim) / rms(pushed_sum, p.dim);
+        sums[2 * part] = base_sum;
+        sums[2 * part + 1] = pushed_sum;
     }
+    sum_tree<2, row_partitions>(sums);
+    if (t == 0) scale = rms(sums[0], p.dim) / rms(sums[1], p.dim);
     __syncthreads();
-    for (int j = t; j < p.dim; j += block) {
+    for (int j = t; j < p.dim; j += threads) {
         out[j] = to_bf16(contrast(from_bf16(base[j]), from_bf16(ref[j]), p.omega) * scale);
     }
 }

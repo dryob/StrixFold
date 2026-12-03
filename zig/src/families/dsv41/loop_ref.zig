@@ -2,11 +2,25 @@
 const std = @import("std");
 
 const eps: f32 = 1e-6;
+// Match loop.hip: ascending residue classes, then low + high at decreasing strides.
+const row_partitions = 256;
+const entry_partitions = 32;
+
+fn sumTree(comptime partitions: usize, sums: *[partitions]f32) f32 {
+    var stride = partitions / 2;
+    while (stride != 0) : (stride /= 2) {
+        for (0..stride) |i| sums[i] += sums[i + stride];
+    }
+    return sums[0];
+}
 
 fn rms(x: []const f32) f32 {
-    var sum: f32 = 0;
-    for (x) |v| sum += v * v;
-    return @sqrt(sum / @as(f32, @floatFromInt(x.len)) + eps);
+    var sums: [row_partitions]f32 = @splat(0);
+    for (&sums, 0..) |*sum, part| {
+        var i = part;
+        while (i < x.len) : (i += row_partitions) sum.* += x[i] * x[i];
+    }
+    return @sqrt(sumTree(row_partitions, &sums) / @as(f32, @floatFromInt(x.len)) + eps);
 }
 
 fn allZero(x: []const f32) bool {
@@ -16,11 +30,19 @@ fn allZero(x: []const f32) bool {
 
 /// One [in] row through A[in, rank] and B[rank, out].
 pub fn loraDelta(out: []f32, x: []const f32, a: []const f32, b: []const f32, scale: f32, mid: []f32) void {
+    project(row_partitions, out, x, a, b, scale, mid);
+}
+
+fn project(comptime partitions: usize, out: []f32, x: []const f32, a: []const f32, b: []const f32, scale: f32, mid: []f32) void {
     const rank = mid.len;
     std.debug.assert(a.len == x.len * rank and b.len == rank * out.len);
     for (mid, 0..) |*m, k| {
-        m.* = 0;
-        for (x, 0..) |v, i| m.* += v * a[i * rank + k];
+        var sums: [partitions]f32 = @splat(0);
+        for (&sums, 0..) |*sum, part| {
+            var i = part;
+            while (i < x.len) : (i += partitions) sum.* += x[i] * a[i * rank + k];
+        }
+        m.* = sumTree(partitions, &sums);
     }
     for (out, 0..) |*y, j| {
         var sum: f32 = 0;
@@ -58,25 +80,27 @@ pub fn groupedWoALoraDelta(out: []f32, x: []const f32, a: []const f32, b: []cons
 
 /// anchor/state/out are [tokens, hc, dim]; gs/gm are [hc, dim]. Scratch: pair[2 * dim], mid[rank].
 pub fn entryApply(out: []f32, anchor: []const f32, state: []const f32, gs: []const f32, gm: []const f32, a: []const f32, b: []const f32, dim: usize, pair: []f32, mid: []f32) void {
-    if (allZero(gs) and allZero(gm)) {
-        @memcpy(out, anchor);
-        return;
-    }
     const hc = gs.len / dim;
     for (0..anchor.len / dim) |row| {
         const ar = anchor[row * dim ..][0..dim];
         const sr = state[row * dim ..][0..dim];
+        const dest = out[row * dim ..][0..dim];
+        const slot = (row % hc) * dim;
+        const row_gs = gs[slot..][0..dim];
+        const row_gm = gm[slot..][0..dim];
+        if (allZero(row_gs) and allZero(row_gm)) {
+            @memcpy(dest, ar);
+            continue;
+        }
         const ar_rms = rms(ar);
         const sr_rms = rms(sr);
         const ns = pair[0..dim];
         for (ns, sr) |*n, s| n.* = s / sr_rms;
         for (pair[dim..], ar) |*n, v| n.* = v / ar_rms;
         const state_scale = ar_rms / rms(ns);
-        const dest = out[row * dim ..][0..dim];
-        loraDelta(dest, pair, a, b, 1, mid);
-        for (dest, ar, ns, 0..) |*y, av, n, i| {
-            const gate = (row % hc) * dim + i;
-            y.* = av + std.math.tanh(gs[gate]) * (n * state_scale - av) + gm[gate] * y.*;
+        project(entry_partitions, dest, pair, a, b, 1, mid);
+        for (dest, ar, ns, row_gs, row_gm) |*y, av, n, s, m| {
+            y.* = if (s == 0 and m == 0) av else av + std.math.tanh(s) * (n * state_scale - av) + m * y.*;
         }
     }
 }
@@ -100,6 +124,21 @@ pub fn loopCd(out: []f32, final: []const f32, ref: []const f32, omega: f32, dim:
 fn expectApprox(expected: []const f32, actual: []const f32) !void {
     try std.testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |e, v| try std.testing.expectApproxEqAbs(e, v, 2e-6);
+}
+
+test "loop: LoRA FP32 oracle pairs partitions before merging the small term" {
+    const x: [257]f32 = @splat(1);
+    var a: [257]f32 = @splat(0);
+    a[0] = 0x1p24;
+    a[1] = 1;
+    a[128] = -0x1p24;
+    a[256] = 4;
+    var mid: [1]f32 = undefined;
+    var out: [1]f32 = undefined;
+    // Partition 0 includes the tail 4, then combines with 128 before adding 1.
+    // An ascending serial dot instead rounds away the 1 and returns 4.
+    loraDelta(&out, &x, &a, &.{1}, 1, &mid);
+    try std.testing.expectEqual(@as(f32, 5), out[0]);
 }
 
 test "loop: prefill contiguous FP32 LoRA deltas with distinct rows and output stride" {

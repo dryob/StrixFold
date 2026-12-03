@@ -1,9 +1,10 @@
 //! Compile with dsv41-hip-gpu-test; run only under the GPU lock with --kit DIR.
 const std = @import("std");
 const gpu = @import("gpu");
-const hip_load = @import("dsv41").hip_load;
-const fixture = @import("loop_fixture");
-const oracle = @import("loop_ref");
+const dsv41 = @import("dsv41");
+const fixture = dsv41.loop_fixture;
+const oracle = dsv41.loop_ref;
+const hip_load = dsv41.hip_load;
 const K = hip_load.LoopKernels;
 const lora_rank = gpu.kernel_abi.TF_DS_LOOP_LORA_RANK;
 const entry_rank = gpu.kernel_abi.TF_DS_LOOP_ENTRY_RANK;
@@ -77,26 +78,29 @@ fn launchLora(e: Env, comptime groups: usize, rows: u32, args: gpu.kernel_abi.tf
     }
 }
 
-fn checkLora(e: Env, comptime groups: usize, comptime T: type) !void {
-    const label = if (groups == 1) "lora_add" else "wo_a";
-    const rows = 2 * groups;
-    const k = 259;
-    const n = 263; // output spans more than one block's worth of columns
-    const ldx = k + 3;
-    const ldy = n + 2;
+fn checkLora(env: Env, comptime groups: usize, comptime T: type, label: []const u8, tokens: u32, k: usize, n: usize, padded: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var e = env;
+    e.gpa = arena.allocator();
+    const count = @as(usize, tokens) * groups;
+    const rows: u32 = @intCast(count);
+    const ldx = if (padded) k + 3 else k;
+    const ldy = if (padded) n + 2 else n;
     const scale: f32 = 1.75;
     var seed = fixture.seed;
-    const x = try e.gpa.alloc(u16, rows * ldx);
-    const x_ref = try e.gpa.alloc(f32, rows * k);
+    const x = try e.gpa.alloc(u16, count * ldx);
+    const x_ref = try e.gpa.alloc(f32, count * k);
     @memset(x, 0x7fc1); // input stride holes must not be read
     for (0..rows) |r| fillActivation(x[r * ldx ..][0..k], x_ref[r * k ..][0..k], &seed);
     const a = try e.gpa.alloc(f32, groups * k * lora_rank);
     const b = try e.gpa.alloc(f32, groups * lora_rank * n);
     fillF32(a, &seed, 0.0625);
     fillF32(b, &seed, 0.0625);
-    const base = try e.gpa.alloc(T, rows * ldy);
+    const base = try e.gpa.alloc(T, count * ldy);
     const got = try e.gpa.alloc(T, base.len);
-    const delta = try e.gpa.alloc(f32, rows * n);
+    const again = try e.gpa.alloc(T, base.len);
+    const delta = try e.gpa.alloc(f32, count * n);
     for (base) |*v| {
         const f = fixture.sample(&seed) * 2;
         v.* = if (T == u16) bf16Bits(f) else f;
@@ -123,10 +127,10 @@ fn checkLora(e: Env, comptime groups: usize, comptime T: type) !void {
         .a = da.ptr,
         .b = db.ptr,
         .y = dy.ptr,
-        .ldx = ldx,
-        .ldy = ldy,
-        .k = k,
-        .n = n,
+        .ldx = @intCast(ldx),
+        .ldy = @intCast(ldy),
+        .k = @intCast(k),
+        .n = @intCast(n),
         .groups = groups,
         .scale = scale,
         .output_f32 = @intFromBool(T == f32),
@@ -147,22 +151,45 @@ fn checkLora(e: Env, comptime groups: usize, comptime T: type) !void {
         }
         try expectBits("lora output stride padding", base[r * ldy + n ..][0 .. ldy - n], got[r * ldy + n ..][0 .. ldy - n]);
     }
-
-    base[0] = if (T == u16) 0x8000 else -0.0;
-    base[1] = if (T == u16) 0x7f91 else @bitCast(@as(u32, 0x7f812345));
     try dy.upload(0, std.mem.sliceAsBytes(base));
-    args.scale = -0.0;
     try launchLora(e, groups, rows, args);
-    try e.download(dy, got);
-    try expectBits("lora zero scale", base, got);
+    try e.download(dy, again);
+    try expectBits("lora same input on repeat", got, again);
+    if (padded) {
+        base[0] = if (T == u16) 0x8000 else -0.0;
+        base[1] = if (T == u16) 0x7f91 else @bitCast(@as(u32, 0x7f812345));
+        try dy.upload(0, std.mem.sliceAsBytes(base));
+        args.scale = -0.0;
+        try launchLora(e, groups, rows, args);
+        try e.download(dy, got);
+        try expectBits("lora zero scale", base, got);
 
-    @memset(b, 0);
-    try db.upload(0, std.mem.sliceAsBytes(b));
-    args.scale = scale;
-    try launchLora(e, groups, rows, args);
-    try e.download(dy, got);
-    try expectBits("lora zero B", base, got);
-    std.debug.print("PASS {s} ({s}): FP32 oracle, stride padding, zero scale and zero B\n", .{ label, if (T == u16) "bf16" else "f32" });
+        @memset(b, 0);
+        try db.upload(0, std.mem.sliceAsBytes(b));
+        try dy.upload(0, std.mem.sliceAsBytes(base));
+        args.scale = scale;
+        try launchLora(e, groups, rows, args);
+        try e.download(dy, got);
+        try expectBits("lora zero B", base, got);
+    }
+    const checks = if (padded) "oracle, repeat, stride padding, zero scale and zero B" else "oracle and repeat";
+    std.debug.print("PASS {s} ({s}, R={d}, k={d}, n={d}, groups={d}): {s}\n", .{ label, @typeName(T), tokens, k, n, groups, checks });
+}
+
+fn checkLoraShapes(e: Env) !void {
+    // Keep the non-multiple tail and strides, then exercise model-sized matrices.
+    try checkLora(e, 1, u16, "lora_add", 2, 259, 263, true);
+    try checkLora(e, 1, f32, "lora_add", 2, 259, 263, true);
+    try checkLora(e, 4, u16, "wo_a", 2, 259, 263, true);
+    try checkLora(e, 4, f32, "wo_a", 2, 259, 263, true);
+    for ([_]u32{ 1, 4, 16 }) |tokens| {
+        try checkLora(e, 1, u16, "wq_a", tokens, 5120, 1280, false);
+        try checkLora(e, 1, u16, "wkv", tokens, 5120, 512, false);
+        try checkLora(e, 1, u16, "wq_b (TP2)", tokens, 1280, 16384, false);
+        try checkLora(e, 1, f32, "wo_b (TP2)", tokens, 4096, 5120, false);
+        try checkLora(e, 1, f32, "wo_b (full k)", tokens, 8192, 5120, false);
+        try checkLora(e, 4, u16, "wo_a (TP2)", tokens, 4096, 1024, false);
+    }
 }
 
 fn checkEntryAndCd(e: Env) !void {
@@ -177,6 +204,7 @@ fn checkEntryAndCd(e: Env) !void {
     const state_ref = try e.gpa.alloc(f32, count);
     const expected = try e.gpa.alloc(f32, count);
     const got = try e.gpa.alloc(u16, count);
+    const again = try e.gpa.alloc(u16, count);
     fillActivation(anchor, anchor_ref, &seed);
     fillActivation(state, state_ref, &seed);
     const gs = try e.gpa.alloc(f32, hc * dim);
@@ -185,6 +213,10 @@ fn checkEntryAndCd(e: Env) !void {
     const b = try e.gpa.alloc(f32, entry_rank * dim);
     fillF32(gs, &seed, 0.125);
     fillF32(gm, &seed, 0.0625);
+    gs[0] = -0.0; // inactive column amid active ones
+    gm[0] = 0.0;
+    anchor[0] = 0x8000;
+    anchor_ref[0] = fromBf16(anchor[0]);
     @memset(gs[dim..][0..dim], -0.0); // inactive stream amid active ones
     @memset(gm[dim..][0..dim], 0.0);
     fillF32(a, &seed, 0.03125);
@@ -221,6 +253,14 @@ fn checkEntryAndCd(e: Env) !void {
     try e.kernels.entry.launch(e.stream, launchConfig(rows), entry_args);
     try e.download(out, got);
     for (expected, got, 0..) |v, bits, i| try expectUlp("loop_entry", i, v, fromBf16(bits));
+    try expectBits("entry zero column", anchor[0..1], got[0..1]);
+    for (0..rows) |r| {
+        if (r % hc == 1) try expectBits("entry inactive stream", anchor[r * dim ..][0..dim], got[r * dim ..][0..dim]);
+    }
+    try out.upload(0, std.mem.sliceAsBytes(state));
+    try e.kernels.entry.launch(e.stream, launchConfig(rows), entry_args);
+    try e.download(out, again);
+    try expectBits("entry same input on repeat", got, again);
 
     const omega: f32 = 0.3;
     var cd_args: K.Cd.Params = .{ .a = .{ .final = d_anchor.ptr, .ref = d_state.ptr, .out = d_state.ptr, .dim = dim, .omega = omega } };
@@ -228,6 +268,10 @@ fn checkEntryAndCd(e: Env) !void {
     try e.kernels.cd.launch(e.stream, launchConfig(rows), cd_args); // output aliases reference
     try e.download(d_state, got);
     for (expected, got, 0..) |v, bits, i| try expectUlp("loop_cd", i, v, fromBf16(bits));
+    try d_state.upload(0, std.mem.sliceAsBytes(state)); // restore aliased input before replay
+    try e.kernels.cd.launch(e.stream, launchConfig(rows), cd_args);
+    try e.download(d_state, again);
+    try expectBits("LoopCD same input on repeat", got, again);
 
     @memset(gs, -0.0);
     @memset(gm, 0.0);
@@ -239,13 +283,13 @@ fn checkEntryAndCd(e: Env) !void {
     try e.kernels.entry.launch(e.stream, launchConfig(rows), entry_args);
     try e.download(out, got);
     try expectBits("entry zero gates", anchor, got);
-    std.debug.print("PASS loop_entry: FP32 oracle and zero gates\n", .{});
+    std.debug.print("PASS loop_entry: FP32 oracle, repeat and zero gates\n", .{});
 
     cd_args.a.omega = -0.0;
     try e.kernels.cd.launch(e.stream, launchConfig(rows), cd_args);
     try e.download(d_state, got);
     try expectBits("LoopCD zero strength", anchor, got);
-    std.debug.print("PASS loop_cd: FP32 oracle and zero strength\n", .{});
+    std.debug.print("PASS loop_cd: FP32 oracle, repeat and zero strength\n", .{});
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -266,10 +310,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stream = try gpu.Stream.init(&driver, true);
     defer stream.deinit();
     const env: Env = .{ .gpa = gpa, .driver = &driver, .stream = stream, .kernels = kernels };
-    try checkLora(env, 1, u16);
-    try checkLora(env, 1, f32);
-    try checkLora(env, 4, u16);
-    try checkLora(env, 4, f32);
+    try checkLoraShapes(env);
     try checkEntryAndCd(env);
     return 0;
 }

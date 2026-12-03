@@ -63,6 +63,10 @@ pub const dense = @import("dense.zig");
 /// HIP builds only: the helpers from the AMD kit (a CUDA build never references it).
 pub const hip_load = @import("hip_load.zig");
 
+// Standalone loop parity runner shares their module ownership with loop.zig.
+pub const loop_fixture = @import("loop_fixture.zig");
+pub const loop_ref = @import("loop_ref.zig");
+
 test {
     // every declaration of every file, so functions no test calls are still compiled
     const refAll = @import("std").testing.refAllDecls;

@@ -403,9 +403,6 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .link_libc = true,
         .imports = &.{ .{ .name = "gpu", .module = rs_gpu }, .{ .name = "dsv41", .module = rs_family } },
     }) });
-    for ([_][]const u8{ "loop_ref", "loop_fixture" }) |name| {
-        loop_check.root_module.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("zig/src/families/dsv41/{s}.zig", .{name})) });
-    }
     gpu_test.dependOn(&b.addInstallArtifact(loop_check, .{ .dest_dir = .{ .override = install_test } }).step);
     gpu_test.dependOn(noNvidia(b, loop_check));
     // the vision tower against the host reference, step by step (tools/dsv41-hip/vision-reference's dumps)
