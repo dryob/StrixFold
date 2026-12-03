@@ -22,6 +22,13 @@ def lsm(x):
     return x - m - np.log(np.exp(x - m).sum(axis=1, keepdims=True))
 
 
+def position_metrics(la: np.ndarray, lb: np.ndarray, targets: np.ndarray) -> tuple[np.ndarray, ...]:
+    idx = np.arange(len(targets)), targets
+    kl = (np.exp(la) * (la - lb)).sum(axis=1)
+    top1 = la.argmax(axis=1) == lb.argmax(axis=1)
+    return -la[idx], -lb[idx], kl, top1
+
+
 @dataclass(frozen=True)
 class Chunk:
     path: Path
@@ -94,10 +101,7 @@ def score_pair(off: list[Chunk], on: list[Chunk]) -> np.ndarray:
         for start in range(0, rows, 32):
             span = slice(start, min(start + 32, rows))
             la, lb = lsm(logits_a[span]), lsm(logits_b[span])
-            idx = np.arange(len(la)), targets[span]
-            kl = (np.exp(la) * (la - lb)).sum(axis=1)
-            top1 = la.argmax(axis=1) == lb.argmax(axis=1)
-            parts.append(np.column_stack((-la[idx], -lb[idx], kl, top1)))
+            parts.append(np.column_stack(position_metrics(la, lb, targets[span])))
     if not parts:
         raise ValueError(f"{off[0].path}: no next-token positions")
     scores = np.concatenate(parts)
@@ -160,14 +164,12 @@ for fo, fn in zip(off_files, on_files):
     n2, v2, s2, ids2, b = load(fn)
     assert (n, v, s) == (n2, v2, s2) and (ids == ids2).all(), (fo, fn)
     la, lb = lsm(a[:-1]), lsm(b[:-1])
-    tgt = ids[1:n]
-    kl = (np.exp(la) * (la - lb)).sum(axis=1)
-    ag = la.argmax(axis=1) == lb.argmax(axis=1)
-    d = -lb[np.arange(n - 1), tgt] + la[np.arange(n - 1), tgt]
+    nll_off, nll_on, kl, ag = position_metrics(la, lb, ids[1:n])
+    d = nll_on - nll_off
     same = bool((a == b).all())
     KL.append(kl); AG.append(ag); D.append(d)
     per.append({"file": os.path.basename(fo), "start": s, "positions": n - 1, "bit_identical": same, "kl_mean": float(kl.mean()), "kl_max": float(kl.max()),
-                "top1": float(ag.mean()), "dnll_mean": float(d.mean()), "nll_off": float((-la[np.arange(n - 1), tgt]).mean())})
+                "top1": float(ag.mean()), "dnll_mean": float(d.mean()), "nll_off": float(nll_off.mean())})
 KL, AG, D = np.concatenate(KL), np.concatenate(AG), np.concatenate(D)
 N = len(D)
 ci = 1.96 * D.std(ddof=1) / np.sqrt(N)
