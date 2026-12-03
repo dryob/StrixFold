@@ -1,7 +1,5 @@
 #!/bin/bash
-# test_serve_round_sha.sh: serve_lib.sh's ROUND_LOGITS_SHA key (TF_DS_ROUND_LOGITS_SHA to rank 0 only; nothing when unset
-# or empty; never on rank 1's argv). Host only: serve.conf with its paths pointed at a scratch deploy, resolved by
-# serve_load + serve_env (+ serve_lanes_cmd on rank 1). Exit 0 when every case passes.
+# Check rank-0-only ROUND_LOGITS_SHA and dual-rank WINDOW_LOGITS via the host-only serve_load + serve_env fixture.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -53,5 +51,24 @@ check "ROUND_LOGITS_SHA=1 reaches rank 0" 0 "ENV TF_DS_ROUND_LOGITS_SHA=1" "" 0 
 check "ROUND_LOGITS_SHA=1 beside TRACE_ROUNDS=1 (rank 0)" 0 "ENV TF_DS_TRACE_ROUNDS=1" "" 0 ROUND_LOGITS_SHA=1 TRACE_ROUNDS=1
 check "ROUND_LOGITS_SHA=1 not in rank 1 environment" 0 "ENV TF_DS_AUX=hip" "ENV TF_DS_ROUND_LOGITS_SHA.*" 1 ROUND_LOGITS_SHA=1
 check "ROUND_LOGITS_SHA=1 not on rank 1 argv" 0 "CMD --side" "CMD .*(round-logits|round_logits|ROUND_LOGITS).*" 1 ROUND_LOGITS_SHA=1
+for rank in 0 1; do
+  check "WINDOW_LOGITS off by default (rank $rank)" 0 "ENV TF_DS_AUX=hip" "ENV TF_DS_WINDOW_LOGITS=.*" "$rank"
+  check "empty WINDOW_LOGITS exports nothing (rank $rank)" 0 "ENV TF_DS_AUX=hip" "ENV TF_DS_WINDOW_LOGITS=.*" "$rank" WINDOW_LOGITS=
+  check "WINDOW_LOGITS preserves the same path (rank $rank)" 0 "ENV TF_DS_WINDOW_LOGITS=/var/tmp/window logits" "" "$rank" "WINDOW_LOGITS='/var/tmp/window logits'"
+done
+# The existing peer handshake compares TF_DS_CONF. A path-only edit must change it, identically on both ranks.
+conf_identity() {
+  local out
+  out=$(resolve "$@") || return
+  grep -xE 'ENV TF_DS_CONF=[0-9a-f]{64}' <<<"$out"
+}
+if off=$(conf_identity 0 WINDOW_LOGITS=) &&
+   on0=$(conf_identity 0 "WINDOW_LOGITS='/var/tmp/window logits'") &&
+   on1=$(conf_identity 1 "WINDOW_LOGITS='/var/tmp/window logits'") &&
+   [ "$on0" = "$on1" ] && [ "$off" != "$on0" ]; then
+  pass=$((pass + 1)); echo 'PASS WINDOW_LOGITS participates in the shared config hash'
+else
+  fail=$((fail + 1)); echo 'FAIL WINDOW_LOGITS participates in the shared config hash'
+fi
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
