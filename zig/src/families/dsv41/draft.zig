@@ -26,6 +26,7 @@ const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
+const draft_prefill = @import("draft_prefill.zig");
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -386,7 +387,7 @@ pub const Drafter = struct {
     pub fn absorb(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *Pool, slot: usize, taps: u64, n: usize, start: usize) !void {
         if (n == 0 or slot >= pool.slots) return error.BadAbsorb;
         const keep = @min(n, pool.ring);
-        if (keep > 128) return notPorted(@src()); // main_proj's prompt GEMM (the served lane's replay keeps 128 rows)
+        if (keep > draft_prefill.max_rows) return notPorted(@src());
         const first = start + n - keep;
         var pos: [max_absorb * 9]i64 = undefined;
         var rows: [max_absorb * 9]i64 = undefined;

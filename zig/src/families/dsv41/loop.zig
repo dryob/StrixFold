@@ -88,6 +88,18 @@ pub const Runtime = struct {
         return enabled;
     }
 
+    /// The loop-specific serving restrictions, before opening any ranks or allocating state.
+    pub fn checkServing(cfg: Runtime, options: anytype, hip: bool, replay: ?[]const u8, split_min: usize) !bool {
+        const bounded_replay = try cfg.boundedReplay(replay, split_min);
+        if (cfg.depth > 1) {
+            if (!hip or options.world != 2) return error.LoopNeedsHipTp2;
+            if (options.graphs) return error.LoopNeedsEager;
+            if (options.modalities != .text) return error.LoopNeedsText;
+            if (options.disk) return error.LoopNoDiskCache;
+        }
+        return bounded_replay;
+    }
+
     /// Depth one retains the stock plan bytes, even if LOOP_ZERO was supplied.
     pub fn zeroHandshake(cfg: Runtime, buf: []u8) ![]const u8 {
         try cfg.checkDecode();
@@ -127,6 +139,20 @@ test "loop: prefill startup rejects replay and split, leaves stock defaults unch
         try t.expectError(error.LoopNeedsNoPrefillSplit, cfg.boundedReplay(null, 256));
         try t.expectError(error.LoopNeedsNoPrefillSplit, cfg.boundedReplay("0", 256));
         try t.expectError(error.BadBoundedReplaySetting, cfg.boundedReplay("yes", 0));
+    }
+}
+
+test "loop: serving admits eager TP2 HIP with drafts, but rejects graphs and split" {
+    const t = std.testing;
+    const Options = struct { world: u32 = 2, graphs: bool = false, drafts: bool = true, modalities: enum { text, text_image } = .text, disk: bool = false };
+    for (2..trained_passes + 1) |depth| {
+        const cfg: Runtime = .{ .depth = @intCast(depth), .zero = true };
+        var options: Options = .{};
+        try t.expectError(error.LoopNeedsNoPrefillSplit, cfg.checkServing(options, true, "0", 256));
+        options.graphs = true;
+        try t.expectError(error.LoopNeedsEager, cfg.checkServing(options, true, "0", 0));
+        options.graphs = false;
+        try t.expect(!try cfg.checkServing(options, true, "0", 0));
     }
 }
 
@@ -459,6 +485,7 @@ comptime {
     if (@import("builtin").is_test) {
         _ = @import("loop_ref.zig");
         _ = @import("loop_schedule.zig");
+        _ = @import("draft_prefill.zig");
         _ = @import("exl3_fold.zig");
     }
 }

@@ -23,6 +23,7 @@ const dense = @import("dense.zig");
 const edit_mod = @import("edit.zig");
 const loop = @import("loop.zig");
 const loop_schedule = @import("loop_schedule.zig");
+const draft_prefill = @import("draft_prefill.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const ops_mod = @import("ops.zig");
 const exact = @import("exact.zig");
@@ -276,14 +277,8 @@ pub const Model = struct {
         const loop_cfg = try loop.Runtime.fromEnv();
         try loop_cfg.checkDecode();
         const split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
-        const bounded_replay = try loop_cfg.boundedReplay(if (std.c.getenv("TF_DS_PREFILL_BOUNDED_REPLAY")) |v| std.mem.span(v) else null, split_min);
-        if (loop_cfg.depth > 1) {
-            if (gpu.backend != .hip or o.world != 2) return error.LoopNeedsHipTp2;
-            if (o.graphs) return error.LoopNeedsEager;
-            if (o.drafts) return error.LoopNeedsNoDrafts;
-            if (o.modalities != .text) return error.LoopNeedsText;
-            if (o.disk) return error.LoopNoDiskCache;
-        }
+        const replay_setting = if (std.c.getenv("TF_DS_PREFILL_BOUNDED_REPLAY")) |v| std.mem.span(v) else null;
+        const bounded_replay = try loop_cfg.checkServing(o, gpu.backend == .hip, replay_setting, split_min);
         // Stock and zero-adapter startup never look at the adapter directory.
         var loop_bundle = try loop.Bundle.open(gpa, io, loop_cfg, o.rank);
         defer if (loop_bundle) |*bundle| bundle.close();
@@ -1132,7 +1127,7 @@ pub const Model = struct {
             // the pending MoE gather into them, as a round takes it: the prompt's arithmetic is then the same whether or
             // not the drafter is loaded (a tap before the mixes posted on its own, which the fused mixes do not match bit
             // for bit, U52)
-            if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+            if (taps) if (prefix.prefillTap(c.dspark_taps.slice(), li)) |j| try prompt.tap(e, ch, j);
             if (pt) |t| try t.mark(m.stream, .mix_attn);
             try prompt.attention(e, ch, &m.view, &shared, li, m.ring_view[li], floor, kv_done != null and kv_done.? == li);
             if (pt) |t| try t.mark(m.stream, .attn);
@@ -1146,15 +1141,19 @@ pub const Model = struct {
             if (pt) |t| try t.mark(m.stream, .gather_m);
             prompt.endLayer(ch);
         }
-        const visit = if (m.loop_cfg.depth > 1) try m.fillLoopTail(&visits, &shared) else loop_schedule.Pass{};
+        const visit = if (m.loop_cfg.depth > 1) try m.fillLoopTail(&visits, &shared, taps) else loop_schedule.Pass{};
         try m.dumpWindow(ch, seq);
         try prompt.headAt(e, ch, visit.site(.prompt_head, c.layers));
         if (pt) |t| try t.mark(m.stream, .head);
         if (m.dr) |*dr| {
-            // its taps (the tap layers side by side) into the slot's drafter rings
-            const dw = c.hidden;
-            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
-            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
+            // Stage the live suffix, with tap layers side by side as in decode.
+            const rows = draft_prefill.Rows.init(ch.start, ch.n, c.window);
+            const row_bytes = c.hidden * 2;
+            for (0..c.dspark_taps.slice().len) |j| {
+                const src = prompt.tapRows(e, ch, j) + rows.source_row * row_bytes;
+                try e.ops.copyRows(e.s, src, row_bytes, dr.at + j * row_bytes, dr.taps_w * 2, row_bytes, rows.n);
+            }
+            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, rows.n, rows.start);
         }
         // no synchronize: the next chunk's host steps (its first Engram layer's hashing, table reads and decode, ~0.14 s
         // at 2,048 rows) run while this chunk's kernels do; readers of the results (the prompt's logits) synchronize.
@@ -1166,7 +1165,7 @@ pub const Model = struct {
         return true;
     }
 
-    fn fillLoopTail(m: *Model, visits: *loop_schedule.Prefill, shared: *prompt.Shared) !loop_schedule.Pass {
+    fn fillLoopTail(m: *Model, visits: *loop_schedule.Prefill, shared: *prompt.Shared, taps: bool) !loop_schedule.Pass {
         if (gpu.backend != .hip) return error.LoopNeedsHipTp2;
         const e = &m.eng;
         const ch = &m.ch;
@@ -1216,6 +1215,7 @@ pub const Model = struct {
                         try prompt.attnMixesMaterialized(e, ch, li);
                     } else try prompt.attnMixes(e, ch, li);
                 }
+                if (taps) if (span.prefillTap(e.c.dspark_taps.slice(), li)) |j| try prompt.tap(e, ch, j);
                 const pt = m.ptimer;
                 if (pt) |t| try t.mark(m.stream, .mix_attn);
                 try prompt.attentionWithLoop(e, ch, &m.view, shared, li, ring, 0, false, hook);

@@ -27,7 +27,17 @@ pub const Span = struct {
     lo: usize,
     hi: usize,
     pass: Pass = .{},
+
+    pub fn prefillTap(span: Span, taps: []const u16, layer: usize) ?usize {
+        // The prefix (including stock) and the coda visit each layer once. The core repeats.
+        if (span.lo == core_start) return null;
+        return tapIndex(taps, layer);
+    }
 };
+
+pub fn tapIndex(taps: []const u16, layer: usize) ?usize {
+    return std.mem.indexOfScalar(u16, taps, @intCast(layer));
+}
 
 pub const SharedRoute = struct {
     id: u32,
@@ -228,6 +238,38 @@ test "loop: depth two repeats only core on ring one, then returns to base rings"
 
 test "loop: depth three keeps all three core rings and sites distinct" {
     try checkTrace(3, &.{ .{ 0, 1, 0, 0 }, .{ 1, 14, 0, 0 }, .{ 14, 24, 0, 0 }, .{ 24, 36, 0, 0 }, .{ 24, 36, 1, 1 }, .{ 24, 36, 2, 2 }, .{ 36, 40, 2, 0 } });
+}
+
+test "loop: prefill and decode take each DSpark tap once, in coda order" {
+    const t = std.testing;
+    const taps = [_]u16{ 37, 38, 39 };
+    for (2..4) |depth| {
+        var pf = Prefill.init(layers, depth, true);
+        var tail: Tail = .{ .depth = depth, .adapted = true };
+        var prefill_count: usize = 0;
+        var decode_count: usize = 0;
+        while (pf.next()) |span| for (span.lo..span.hi) |li| {
+            if (span.prefillTap(&taps, li)) |tap| {
+                try t.expectEqual(@as(usize, 36), span.lo);
+                try t.expect(prefill_count < taps.len);
+                try t.expectEqual(@as(usize, taps[prefill_count]), li);
+                try t.expectEqual(prefill_count, tap);
+                prefill_count += 1;
+            }
+        };
+        // Decode's prefix uses Engram stretches, then Tail; no tap is in the prefix.
+        for (0..core_start) |li| try t.expectEqual(null, tapIndex(&taps, li));
+        while (tail.next()) |span| for (span.lo..span.hi) |li| {
+            if (tapIndex(&taps, li) != null) {
+                try t.expectEqual(@as(usize, 36), span.lo);
+                try t.expect(decode_count < taps.len);
+                try t.expectEqual(@as(usize, taps[decode_count]), li);
+                decode_count += 1;
+            }
+        };
+        try t.expectEqual(taps.len, decode_count);
+        try t.expectEqual(decode_count, prefill_count);
+    }
 }
 
 test "loop: R5-A decode LoRA mask by layer and pass at depths one through three" {
