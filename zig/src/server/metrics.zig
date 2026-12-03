@@ -145,7 +145,7 @@ pub const Metrics = struct {
         try gauge(w, "client_disconnections_total", "counter", "Requests a client left before the reply left the server.", snap.disconnects);
         if (status.preemptions) |p| try gauge(w, "preemptions_total", "counter", "Requests that had to give a lane up to a later one.", p);
         if (status.cache) |c| {
-            try gauge(w, "prompt_cache_hits_total", "counter", "Prompt passes that resumed a kept state.", c.hits);
+            try gauge(w, "prompt_cache_hits_total", "counter", "Prompt passes that resumed a kept state (as of the last prompt pass).", c.hits);
             try gauge(w, "prompt_cache_misses_total", "counter", "Prompt passes that found no kept state in memory.", c.misses);
             try gauge(w, "prompt_cache_kept_total", "counter", "Prompt states kept.", c.kept);
             try gauge(w, "prompt_cache_evicted_total", "counter", "Kept prompt states evicted for room.", c.evicted);
@@ -155,11 +155,11 @@ pub const Metrics = struct {
         if (status.disk) |d| {
             try gauge(w, "prompt_disk_hits_total", "counter", "Prompt passes that resumed a state from disk.", d.hits);
             try gauge(w, "prompt_disk_misses_total", "counter", "Prompt passes that looked on disk and found no state.", d.misses);
-            try gauge(w, "prompt_disk_saved_total", "counter", "Prompt states written to disk.", d.saved);
+            try gauge(w, "prompt_disk_saved_total", "counter", "Prompt states written to disk (counted at the end of a prompt pass).", d.saved);
             try gauge(w, "prompt_disk_skipped_total", "counter", "Prompt states not written for lack of room (queue, free-space floor or budget).", d.skipped);
-            try gauge(w, "prompt_disk_failed_total", "counter", "Prompt state writes that failed.", d.failed);
+            try gauge(w, "prompt_disk_failed_total", "counter", "Prompt state writes that failed (counted at the end of a prompt pass).", d.failed);
             try gauge(w, "prompt_disk_evicted_total", "counter", "Prompt states removed from disk for room.", d.evicted);
-            try gauge(w, "prompt_disk_bytes", "gauge", "Bytes of prompt states on disk.", d.bytes);
+            try gauge(w, "prompt_disk_bytes", "gauge", "Bytes of prompt state files on disk, pending writes included.", d.bytes);
         }
     }
 };
