@@ -156,7 +156,7 @@ pub const Metrics = struct {
             try gauge(w, "prompt_disk_hits_total", "counter", "Prompt passes that resumed a state from disk.", d.hits);
             try gauge(w, "prompt_disk_misses_total", "counter", "Prompt passes that looked on disk and found no state.", d.misses);
             try gauge(w, "prompt_disk_saved_total", "counter", "Prompt states written to disk (counted at the end of a prompt pass).", d.saved);
-            try gauge(w, "prompt_disk_skipped_total", "counter", "Prompt states not written for lack of room (queue, free-space floor or budget).", d.skipped);
+            try gauge(w, "prompt_disk_skipped_total", "counter", "Disk write plans (a prompt state, or a streamed run of its blocks) refused for lack of room (queue, free-space floor or budget).", d.skipped);
             try gauge(w, "prompt_disk_failed_total", "counter", "Prompt state writes that failed (counted at the end of a prompt pass).", d.failed);
             try gauge(w, "prompt_disk_evicted_total", "counter", "Prompt states removed from disk for room.", d.evicted);
             try gauge(w, "prompt_disk_bytes", "gauge", "Bytes of prompt state files on disk, pending writes included.", d.bytes);
