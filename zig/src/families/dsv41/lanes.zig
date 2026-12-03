@@ -1052,7 +1052,8 @@ pub const Lanes = struct {
         // the pictures (spans, digests): rank 1 keys its disk states as rank 0 does (its sequence holds -1 there)
         try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{});
         try m.fillBegin(slot, base);
-        const replay = len -| m.cfg.window;
+        const keep_end = len -| m.cfg.window;
+        const replay = if (m.bounded_replay) keep_end else 0;
         var start: usize = 0;
         if (kept) |sn| {
             if (try self.begin(.snap_restore)) {
@@ -1103,7 +1104,7 @@ pub const Lanes = struct {
         }
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
-        const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
+        const last_end = @min(keep_end, len - 1) / model.chunk_rows * model.chunk_rows;
         // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream)
         if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
         m.fill_seq = seq.items;
@@ -1163,7 +1164,7 @@ pub const Lanes = struct {
             f.start += n;
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
-            if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+            if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= (len -| m.cfg.window) and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
             if (f.start < len and m.now() - t0 >= budget_ns) {
                 m.joinAhead(); // as rank 1 does at fill_pause: the next chunk reads its Engram rows (pre_read false)
                 try m.stream.synchronize(); // the slice's chunks done, so the round's measured time is the round's own

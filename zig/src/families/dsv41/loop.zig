@@ -72,6 +72,22 @@ pub const Runtime = struct {
         if (cfg.zero and cfg.omega != 0) return error.BadLoopOmega;
     }
 
+    /// Unset preserves stock bounded replay, but loop prefill must visit every row.
+    /// An explicit attempt to enable either incompatible path is a startup error.
+    pub fn boundedReplay(cfg: Runtime, setting: ?[]const u8, split_min: usize) !bool {
+        const enabled = if (setting) |value| blk: {
+            if (std.mem.eql(u8, value, "0")) break :blk false;
+            if (std.mem.eql(u8, value, "1")) break :blk true;
+            return error.BadBoundedReplaySetting;
+        } else cfg.depth == 1;
+        if (!enabled and split_min != 0) {
+            if (cfg.depth > 1) return error.LoopNeedsNoPrefillSplit;
+            return error.PrefillSplitNeedsBoundedReplay;
+        }
+        if (cfg.depth > 1 and enabled) return error.LoopNeedsNoBoundedReplay;
+        return enabled;
+    }
+
     /// Depth one retains the stock plan bytes, even if LOOP_ZERO was supplied.
     pub fn zeroHandshake(cfg: Runtime, buf: []u8) ![]const u8 {
         try cfg.checkDecode();
@@ -94,6 +110,25 @@ pub const Runtime = struct {
         }
     }
 };
+
+test "loop: prefill startup rejects replay and split, leaves stock defaults unchanged" {
+    const t = std.testing;
+    const stock: Runtime = .{};
+    try t.expect(try stock.boundedReplay(null, 256));
+    try t.expect(try stock.boundedReplay("1", 256));
+    try t.expect(!try stock.boundedReplay("0", 0));
+    try t.expectError(error.PrefillSplitNeedsBoundedReplay, stock.boundedReplay("0", 256));
+    for (2..trained_passes + 1) |depth| {
+        const cfg: Runtime = .{ .depth = @intCast(depth), .zero = true };
+        try t.expect(!try cfg.boundedReplay(null, 0));
+        try t.expect(!try cfg.boundedReplay("0", 0));
+        try t.expectError(error.LoopNeedsNoBoundedReplay, cfg.boundedReplay("1", 0));
+        try t.expectError(error.LoopNeedsNoBoundedReplay, cfg.boundedReplay("1", 256));
+        try t.expectError(error.LoopNeedsNoPrefillSplit, cfg.boundedReplay(null, 256));
+        try t.expectError(error.LoopNeedsNoPrefillSplit, cfg.boundedReplay("0", 256));
+        try t.expectError(error.BadBoundedReplaySetting, cfg.boundedReplay("yes", 0));
+    }
+}
 
 pub const Manifest = struct {
     core: [2]usize,
@@ -379,11 +414,6 @@ pub const Bundle = struct {
         };
     }
 
-    /// Refuse real adapters until prefill owns the loop state and hooks.
-    pub fn requirePrefill(_: *const Bundle) error{LoopAdapterPrefillUnsupported}!void {
-        return error.LoopAdapterPrefillUnsupported;
-    }
-
     pub fn entry(bundle: *const Bundle, pass: usize, part: EntryPart) !Tensor {
         var buf: [64]u8 = undefined;
         const key = try std.fmt.bufPrint(&buf, "entry.p{d}.{s}", .{ pass, @tagName(part) });
@@ -605,7 +635,6 @@ test "loop: TP2 reassembles the R5-A inventory and both ranks bind the same full
     try expect.expectEqual(ranks[0].sha256, ranks[1].sha256);
     try expect.expectEqualStrings(" loop=4187f6040f179047,2,3e99999a,prev", hello);
     try cfg.checkDecode();
-    for (&ranks) |*rank| try expect.expectError(error.LoopAdapterPrefillUnsupported, rank.requirePrefill());
     try expect.expectError(error.LoopAdapterRequiresHandshake, cfg.zeroHandshake(&buf1));
     try expect.expectError(error.LoopHandshakeMismatch, requirePeer(hello, ""));
     var peer = ranks[1]; // Borrow its arena/tensors; only the handshake settings change.

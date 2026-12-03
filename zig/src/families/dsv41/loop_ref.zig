@@ -29,6 +29,14 @@ pub fn loraDelta(out: []f32, x: []const f32, a: []const f32, b: []const f32, sca
     }
 }
 
+/// Contiguous token-major f32 oracle for the ungrouped launch (one block per row).
+pub fn loraDeltaRows(out: []f32, x: []const f32, a: []const f32, b: []const f32, scale: f32, mid: []f32) void {
+    const k = a.len / mid.len;
+    const n = b.len / mid.len;
+    std.debug.assert(x.len % k == 0 and out.len == x.len / k * n);
+    for (0..x.len / k) |row| loraDelta(out[row * n ..][0..n], x[row * k ..][0..k], a, b, scale, mid);
+}
+
 /// x/out are [tokens, groups, dim]; A/B each start with the group axis.
 pub fn groupedWoALoraDelta(out: []f32, x: []const f32, a: []const f32, b: []const f32, groups: usize, scale: f32, mid: []f32) void {
     const rank = mid.len;
@@ -92,6 +100,13 @@ pub fn loopCd(out: []f32, final: []const f32, ref: []const f32, omega: f32, dim:
 fn expectApprox(expected: []const f32, actual: []const f32) !void {
     try std.testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |e, v| try std.testing.expectApproxEqAbs(e, v, 2e-6);
+}
+
+test "loop: prefill contiguous FP32 LoRA deltas with distinct rows and output stride" {
+    var mid: [2]f32 = undefined;
+    var out: [9]f32 = undefined;
+    loraDeltaRows(&out, &.{ 2, 3, -1, 2, 0, 0 }, &.{ 1, 0, 2, -1 }, &.{ 1, 2, -1, -4, 1, 3 }, 0.5, &mid);
+    try std.testing.expectEqualSlices(f32, &.{ 10, 6.5, -8.5, 5.5, 2, -4.5, 0, 0, 0 }, &out);
 }
 
 test "loop: LoRA orientation, scale and group isolation on two tokens" {

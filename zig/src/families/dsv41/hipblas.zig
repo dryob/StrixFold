@@ -92,6 +92,16 @@ pub const Blas = struct {
         try check(b.api.hipblasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @ptrFromInt(x), r_16bf, @intCast(ldx), &beta, @ptrFromInt(out), r_32f, @intCast(ldo), compute_32f, gemm_default), "hipblasGemmEx");
     }
 
+    /// Add the completed shared expert partial to the routed FP32 sum. Only loop mode
+    /// looks up this entry so stock startup retains its original library requirements.
+    pub fn addF32(b: *const Blas, src: u64, dst: u64, count: usize) Error!void {
+        const Axpy = *const fn (Handle, c_int, *const f32, CP, c_int, P, c_int) callconv(.c) S;
+        var lib = b.lib; // DynLib.lookup takes a mutable receiver; it does not own a second handle.
+        const axpy = lib.lookup(Axpy, "hipblasSaxpy") orelse return error.MissingSymbol;
+        const one: f32 = 1;
+        try check(axpy(b.handle, @intCast(count), &one, @ptrFromInt(src), 1, @ptrFromInt(dst), 1), "hipblasSaxpy");
+    }
+
     /// torch.matmul of x [rows, k] fp32 and v [1, k] fp32 transposed (the DSpark confidence head): out [rows] fp32
     /// (cublas.zig's call: C^T = v^T x^T untransposed, m = 1, n = rows, lda = 1, ldb = k, ldc = 1).
     pub fn xv(b: *const Blas, x: u64, v: u64, out: u64, rows: usize, k: usize) Error!void {

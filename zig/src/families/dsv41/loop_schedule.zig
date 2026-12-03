@@ -70,6 +70,58 @@ pub const Tail = struct {
     }
 };
 
+/// Stock walks the full model once; loop prefill then uses the same Tail as verify.
+pub const Prefill = struct {
+    prefix_end: ?usize,
+    tail: ?Tail,
+
+    pub fn init(layer_count: usize, depth: usize, adapted: bool) Prefill {
+        if (depth == 1) return .{ .prefix_end = layer_count, .tail = null };
+        std.debug.assert(layer_count == layers);
+        return .{ .prefix_end = core_start, .tail = .{ .depth = depth, .adapted = adapted } };
+    }
+
+    pub fn next(pf: *Prefill) ?Span {
+        if (pf.prefix_end) |hi| {
+            pf.prefix_end = null;
+            return .{ .lo = 0, .hi = hi };
+        }
+        if (pf.tail) |*tail| return tail.next();
+        return null;
+    }
+};
+
+test "loop: prefill every layer, pass, ring, LoRA and gather site at depths 1 through 3" {
+    const t = std.testing;
+    for (1..4) |depth| for ([_]bool{ false, true }) |adapted| {
+        var pf = Prefill.init(layers, depth, adapted);
+        var count: usize = 0;
+        var last: Pass = .{};
+        while (pf.next()) |span| {
+            for (span.lo..span.hi) |li| {
+                // Literal model boundaries and ID stride keep this independent of Tail's indexing.
+                const repeat_end = 24 + depth * 12;
+                const core = depth > 1 and count >= 24 and count < repeat_end;
+                const coda = depth > 1 and count >= repeat_end;
+                const pass = if (core) (count - 24) / 12 else if (coda) depth - 1 else 0;
+                const layer = if (core) 24 + (count - 24) % 12 else if (coda) 36 + count - repeat_end else count;
+                try t.expectEqual(layer, li);
+                try t.expectEqual(pass, span.pass.id);
+                try t.expectEqual(if (core) pass else 0, span.pass.ring);
+                try t.expectEqual(if (core and pass > 0) layer - 24 else layer, span.pass.ringLayer(li));
+                try t.expectEqual(adapted and pass > 0, span.pass.lora);
+                for ([_]coll.Phase{ .prompt_attn, .prompt_moe }) |phase| {
+                    try t.expectEqual(coll.Site.at(phase, layer + 256 * pass), span.pass.site(phase, li));
+                }
+                count += 1;
+            }
+            last = span.pass;
+        }
+        try t.expectEqual(40 + 12 * (depth - 1), count);
+        try t.expectEqual(coll.Site.at(.prompt_head, 40 + 256 * (depth - 1)), last.site(.prompt_head, layers));
+    };
+}
+
 const Row = struct {
     layer: usize,
     pass: usize,

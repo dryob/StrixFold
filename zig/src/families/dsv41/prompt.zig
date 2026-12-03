@@ -33,6 +33,8 @@ const exact = @import("exact.zig");
 const tri_index = @import("tri_index.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
+const loop_gpu = @import("loop_gpu.zig");
+const hip_load = @import("hip_load.zig");
 const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
 
@@ -384,7 +386,7 @@ pub const Chunk = struct {
         ch.sh_h = 0;
         ch.sh_y = 0;
         for (e.w.layers) |lay| {
-            const sh = lay.shared orelse continue;
+            const sh = lay.shared orelse lay.shared_loop orelse continue;
             ch.pick_r = try a.take(cap * (sl - 1) * 4);
             ch.wts_r = try a.take(cap * (sl - 1) * 4);
             ch.sh_g = try a.take(cap * sh.w1.n * 4);
@@ -392,7 +394,7 @@ pub const Chunk = struct {
             ch.sh_h = try a.take(cap * sh.w1.n * 2);
             break;
         }
-        for (e.w.layers) |lay| if (lay.shared) |sh| if (sh.edit != null) {
+        for (e.w.layers) |lay| if (lay.shared_loop != null or (lay.shared != null and lay.shared.?.edit != null)) {
             ch.sh_y = try a.take(cap * d * 4);
             break;
         };
@@ -484,10 +486,10 @@ pub const Chunk = struct {
             ls[10] = lay.idx_wq_b;
             ls[11] = lay.idx_wk;
             ls[12] = lay.engram_wkv;
-            if (lay.shared) |sh| {
+            if (lay.shared orelse lay.shared_loop) |sh| {
                 ls[13] = sh.w1;
                 ls[14] = sh.w3;
-                ls[15] = sh.w2; // an edited block's EXL3 down (a dense one is skipped below)
+                ls[15] = sh.w2; // a standalone EXL3 down (a dense one is skipped below)
             }
             for (ls) |ol| {
                 const l = ol orelse continue;
@@ -564,7 +566,7 @@ fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max
     ls[11] = lay.idx_wk;
     ls[12] = lay.engram_wkv;
     if (lay.shared orelse lay.shared_loop) |sh| {
-        // Also register decode-only copies, without changing prefill's expert path.
+        // Also register standalone copies of the table shared expert for adapted passes.
         const g = [_]weights.Linear{ sh.w1, sh.w3 };
         max_gk.* = @max(max_gk.*, sh.w1.k + sh.w3.k);
         max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&g, 128));
@@ -797,6 +799,24 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     }
 }
 
+/// A loop boundary posts without a following mix, using the same explicit FMAs.
+pub fn postLoopBoundary(e: *const Engine, ch: *Chunk) !void {
+    std.debug.assert(ch.pending);
+    try tri_hc.postOnly(e.t, ch.h, .{ .gathered = ch.gm, .world = e.world, .h_out = ch.h_alt }, ch.post, ch.comb, ch.n, e.c.hidden);
+    swapStreams(ch, ch.h_alt);
+    ch.pending = false;
+}
+
+/// Mix the materialized residual after repeat entry or contrast.
+pub fn attnMixesMaterialized(e: *const Engine, ch: *Chunk, li: usize) !void {
+    std.debug.assert(!ch.pending);
+    // The Triton kit records only the posted _hc_mix_pf variants; use the stock plain mix without aux.hc.
+    if (e.t.aux == null or e.t.aux.?.hc_mix == null) return attnMixes(e, ch, li);
+    const l = e.w.layers[li];
+    const c = e.c;
+    _ = try tri_hc.hcPrePf(e.t, ch.h, l.hc_attn[0], l.hc_attn[1], l.hc_attn[2], ch.pre, l.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, null, ch.n, c.hidden);
+}
+
 /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
     if (l.dense != 0) {
@@ -821,10 +841,20 @@ pub fn mm(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, ldx: us
 /// by the gather path (off: ring mode, as the served lane reads, the slot's previous request's keys below the floor).
 pub var replay_floor = false;
 
+pub const LoopHooks = struct {
+    kernels: *const hip_load.LoopKernels,
+    adapter: *const loop_gpu.Decode,
+    layer: usize, // relative to the first core layer
+};
+
 /// attention_k: the partial pa [n, D] fp32 of this rank's heads; the chunk's keys go into the layer's window ring
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
 /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
 pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
+    try attentionWithLoop(e, ch, cs, sh, li, ring, floor, kv_done, null);
+}
+
+pub fn attentionWithLoop(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, hooks: ?LoopHooks) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -848,8 +878,16 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
+    if (gpu.backend == .hip) if (hooks) |h| {
+        const lora = &h.adapter.attention[h.layer];
+        try lora.wq_a.add(h.kernels.lora_add, e.s, n, ch.x, ch.qa, h.adapter.scale, false);
+        try lora.wkv.add(h.kernels.lora_add, e.s, n, ch.x, ch.y, h.adapter.scale, false);
+    };
     try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
     try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
+    if (gpu.backend == .hip) if (hooks) |h| {
+        try h.adapter.attention[h.layer].wq_b.add(h.kernels.lora_add, e.s, n, ch.qr, ch.q, h.adapter.scale, false);
+    };
     try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
     const lo = @max(floor, start -| (c.window - 1));
@@ -952,10 +990,16 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
+    if (gpu.backend == .hip) if (hooks) |h| {
+        try h.adapter.attention[h.layer].wo_a.add(h.kernels.wo_a, e.s, n, ch.o, ch.u, h.adapter.scale);
+    };
     if (two2d(e)) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), c.hidden, ch.attnOut(e), c.hidden, c.hidden, ch.n, false);
+    if (gpu.backend == .hip) if (hooks) |h| {
+        try h.adapter.attention[h.layer].wo_b.add(h.kernels.lora_add, e.s, n, ch.u, ch.attnOut(e), h.adapter.scale, true);
+    };
 }
 
 /// kv_source_update of a kv-source layer on the chunk (no earlier pending row: a chunk starting on a group boundary):
@@ -1133,6 +1177,10 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// issues it, or aux.gate_logits from the fp16 weight as stored), the routing (the shared expert in every row's last
 /// slot) and the routed experts: the partial pm [n, D].
 pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+    try moeWithLoop(e, ch, li, null);
+}
+
+pub fn moeWithLoop(e: *const Engine, ch: *Chunk, li: usize, hooks: ?LoopHooks) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1164,7 +1212,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     var wts = ch.wts;
     var xsd = ch.xsd;
     var xs = ch.xs;
-    if (lay.shared != null) {
+    if (lay.shared != null or hooks != null) {
         // the routed slots alone through the table; the shared expert (the last slot, weight 1) after them below
         try compactSlots(e, ch.pick, ch.wts, ch.pick_r, ch.wts_r, sl, n);
         pick = ch.pick_r;
@@ -1172,6 +1220,16 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         xsd.slots = sl - 1;
         xs.slots = sl - 1;
     }
+    if (gpu.backend == .hip) if (hooks) |h| {
+        const sh = lay.shared orelse lay.shared_loop orelse return error.MissingLoopSharedWeights;
+        try sharedLoop(e, ch, sh, h);
+        if (n < exl3_experts.exact_rows) {
+            return exl3_experts.decodeAdding(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit, ch.sh_y);
+        }
+        try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+        if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
+        return e.blas.addF32(ch.sh_y, ch.moeOut(e), n * d);
+    };
     // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch
     if (n < exl3_experts.exact_rows) {
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
@@ -1245,6 +1303,25 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     }
     if (window) return dense.gemv(dk, e.s, sh.w2, b.h, iw, out, d, n, true);
     try dense.gemm(e.blas, sh.w2, b.h, iw, out, d, n, true);
+}
+
+/// Adapt standalone shared gate/up before SwiGLU and down before adding the routed sum.
+fn sharedLoop(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, hooks: LoopHooks) !void {
+    const lora = &hooks.adapter.shared[hooks.layer];
+    const scale_factor = hooks.adapter.scale;
+    const add = hooks.kernels.lora_add;
+    const d = e.c.hidden;
+    const iw = sh.w1.n;
+    const n = ch.n;
+    const dk = e.dk orelse return error.NoDenseKernels;
+    const b: SharedBufs = .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y };
+    try sharedGateUp(e, ch, sh, ch.x, n, b);
+    try lora.w1.add(add, e.s, n, ch.x, b.g, scale_factor, true);
+    try lora.w3.add(add, e.s, n, ch.x, b.u, scale_factor, true);
+    try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
+    try mm(e, ch, sh.w2, b.h, iw, b.y, .fp32, d);
+    if (sh.edit) |ed| try dense.edit(dk, e.s, ed, b.y, d, b.y, d, d, n, false);
+    try lora.w2.add(add, e.s, n, b.h, b.y, scale_factor, true);
 }
 
 /// The VL routing (Gate.forward's bias = where(image_mask, bias_vl, bias)) as the served build runs it (recording v0's
@@ -1722,6 +1799,10 @@ pub fn windowLogits(e: *const Engine, ch: *Chunk, r0: usize, rows: usize, out_l:
 /// its pre, the head's columns (one row through the head's own group, fp32) and their gather: head_g holds the
 /// prompt's logits, the ranks' columns in rank order.
 pub fn head(e: *const Engine, ch: *Chunk) !void {
+    try headAt(e, ch, .at(.prompt_head, e.w.layers.len));
+}
+
+pub fn headAt(e: *const Engine, ch: *Chunk, site: coll.Site) !void {
     const c = e.c;
     const n = ch.n;
     if (ch.pending) {
@@ -1734,7 +1815,7 @@ pub fn head(e: *const Engine, ch: *Chunk) !void {
     const hl = e.w.head;
     try mmRows(e, ch, 1, hl, ch.head_x, c.hidden, ch.headOut(e), .fp32, hl.n);
     if (two2d(e)) |t| return t.quarters(e, ch.head_l, ch.head_g, 1, t.hw, 4); // 2D: the vocabulary quarters, TP2's layout
-    try e.comm.allGather(.at(.prompt_head, e.w.layers.len), ch.headOut(e), ch.head_g, hl.n, .f32, e.s);
+    try e.comm.allGather(site, ch.headOut(e), ch.head_g, hl.n, .f32, e.s);
 }
 
 /// A layer's end: the MoE's gather is pending (the next layer's attention mixes post it) and the FFN's pre_out is the

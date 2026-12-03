@@ -247,6 +247,11 @@ serve_env() {
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's forked stream overlaps the graph's main branch only with HIP's segment scheduling (a debug variable)
   [ "$L2_PREFETCH" = 1 ] && SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1)
+  [ -n "${PREFILL_BOUNDED_REPLAY:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_BOUNDED_REPLAY="$PREFILL_BOUNDED_REPLAY")
+  # A requested split is incompatible with loop prefill even when the context policy below would clear it.
+  case ${LOOP_DEPTH:-1} in
+    2|3) [ -z "${PREFILL_SPLIT:-}" ] || [ "$PREFILL_SPLIT" = 0 ] || die "LOOP_DEPTH=$LOOP_DEPTH requires PREFILL_SPLIT=0" ;;
+  esac
   # the split doubles Chunk's cap-independent buffers (+474 MB at 16K, +0.62-0.68 GiB per rank at 63,488): serve.conf keeps it on (PREFILL_SPLIT_LARGE=1); LARGE=0 clears it above 16384
   if [ -n "${PREFILL_SPLIT:-}" ] && [ "$PREFILL_SPLIT" != 0 ] && [ "$CONTEXT" -gt 16384 ] && [ "${PREFILL_SPLIT_LARGE:-0}" != 1 ]; then
     echo "serve_lib: PREFILL_SPLIT off at CONTEXT $CONTEXT (> 16384, arena cost unmeasured; PREFILL_SPLIT_LARGE=1 keeps it)" >&2

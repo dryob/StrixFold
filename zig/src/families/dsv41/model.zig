@@ -146,6 +146,8 @@ pub const Options = struct {
     disk: bool = false, // sf-disk on (disk.zig): the handshake's plan says " disk=1", so both ranks must agree
 };
 
+const PrefillLoop = struct { anchor_h: u64, anchor_pre: u64, cd_ref: ?u64 };
+
 pub const Model = struct {
     gpa: std.mem.Allocator,
     host: std.heap.ArenaAllocator, // allocations that live as long as the model
@@ -205,7 +207,10 @@ pub const Model = struct {
     rings: []u64, // each layer's window rings, max_streams slots
     ring_view: []u64, // a filling stream's slot of them
     loop_cfg: loop.Runtime,
+    bounded_replay: bool = true, // TF_DS_PREFILL_BOUNDED_REPLAY; stock default, never on in loop mode
     loop_rings: []u64, // extra rings in (pass, core layer) order, each holding all slots
+    prefill_loop: ?PrefillLoop,
+
     rd: round.Round,
     graphs: ?round.Graphs = null,
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
@@ -270,6 +275,8 @@ pub const Model = struct {
         if (o.image_rows < image_rows_min or o.image_rows > image_rows_max) return error.BadImageTokens;
         const loop_cfg = try loop.Runtime.fromEnv();
         try loop_cfg.checkDecode();
+        const split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
+        const bounded_replay = try loop_cfg.boundedReplay(if (std.c.getenv("TF_DS_PREFILL_BOUNDED_REPLAY")) |v| std.mem.span(v) else null, split_min);
         if (loop_cfg.depth > 1) {
             if (gpu.backend != .hip or o.world != 2) return error.LoopNeedsHipTp2;
             if (o.graphs) return error.LoopNeedsEager;
@@ -280,10 +287,6 @@ pub const Model = struct {
         // Stock and zero-adapter startup never look at the adapter directory.
         var loop_bundle = try loop.Bundle.open(gpa, io, loop_cfg, o.rank);
         defer if (loop_bundle) |*bundle| bundle.close();
-        if (loop_bundle) |*bundle| bundle.requirePrefill() catch |err| {
-            std.log.err("dsv41: real loop adapter requires loop-aware prefill; serving is not supported yet", .{});
-            return err;
-        };
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;
@@ -293,7 +296,9 @@ pub const Model = struct {
         m.dk = null;
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
         m.loop_cfg = loop_cfg;
+        m.bounded_replay = bounded_replay;
         m.loop_rings = &.{};
+        m.prefill_loop = null;
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         m.spans = .empty;
         m.img_buf = null;
@@ -341,7 +346,7 @@ pub const Model = struct {
         m.rdma_rings = null;
         m.ch2 = null;
         // every rank alike (the plan text carries it)
-        m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
+        m.split_min = split_min;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
@@ -577,6 +582,13 @@ pub const Model = struct {
                 try gpu.fill8Async(d, m.stream.handle, r.*, 0, bytes);
             }
             m.rd.loop_buf = try round.LoopBuffers.init(&m.eng, &m.arena, kernels, loop_cfg, if (loop_bundle) |*bundle| bundle else null, sp);
+            const streams = m.ch.cap * c.hc;
+            const h_bytes = streams * c.hidden * 2;
+            m.prefill_loop = .{
+                .anchor_h = try m.arena.take(h_bytes),
+                .anchor_pre = try m.arena.take(streams * 4),
+                .cd_ref = if (loop_cfg.omega != 0) try m.arena.take(h_bytes) else null,
+            };
         };
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
@@ -731,6 +743,7 @@ pub const Model = struct {
             .strict = strict,
             .disk = o.disk,
             .edit = m.edit_id,
+            .bounded_replay = m.bounded_replay,
             .loop_suffix = if (loop_bundle != null) try loop.handshake(loop_bundle, &lb) else try m.loop_cfg.zeroHandshake(&lb),
             .hc_inline = tri_hc.inline_mix,
             .image_rows = o.image_rows,
@@ -763,6 +776,7 @@ pub const Model = struct {
         disk: bool, // sf-disk: " disk=1" at the end, only when on (the text is the stock one when off)
         edit: []const u8 = "", // TF_DS_EDIT's file by its hash: " edit=<16 hex>" at the end, only when set
         loop_suffix: []const u8 = "", // nonempty only for loop serving
+        bounded_replay: bool = true, // non-stock plan suffix only when off
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
     };
@@ -773,12 +787,12 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
-            img, p.loop_suffix,
+            img, p.loop_suffix, if (p.bounded_replay) "" else " prefill_bounded_replay=0",
         });
     }
 
@@ -1003,21 +1017,8 @@ pub const Model = struct {
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head. pre_read: rank
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
-        const head = try m.fillChunkBase(seq, start, n, replay, pre_read);
-        // Only zero mode can copy pass 0's KV. Do so at head-producing chunk boundaries on both
-        // ranks, including a continuation from a kept prompt. Encoder-only chunks never touch it.
-        if (head and m.loop_rings.len != 0) {
-            const rb = m.eng.ringBytes();
-            for (m.loop_rings, 0..) |dst, i| {
-                const src = m.ring_view[loop_schedule.core_start + i % loop_schedule.core_layers];
-                try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, dst + m.fill_slot * rb, src, rb);
-            }
-        }
-        return head;
-    }
-
-    fn fillChunkBase(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        if (!m.bounded_replay and replay != 0) return error.UnexpectedReplayCut;
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1084,8 +1085,11 @@ pub const Model = struct {
                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
             }
         }
-        for (0..c.layers) |li| {
-            if (li == c.layers / 2) {
+        // At depth one this is the original full layer loop, including its replay cut.
+        var visits = loop_schedule.Prefill.init(c.layers, m.loop_cfg.depth, !m.loop_cfg.zero);
+        const prefix = visits.next().?;
+        for (prefix.lo..prefix.hi) |li| {
+            if (m.bounded_replay and li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
                     // run while this one's last layers do; the profile alone waits
@@ -1142,8 +1146,9 @@ pub const Model = struct {
             if (pt) |t| try t.mark(m.stream, .gather_m);
             prompt.endLayer(ch);
         }
+        const visit = if (m.loop_cfg.depth > 1) try m.fillLoopTail(&visits, &shared) else loop_schedule.Pass{};
         try m.dumpWindow(ch, seq);
-        try prompt.head(e, ch);
+        try prompt.headAt(e, ch, visit.site(.prompt_head, c.layers));
         if (pt) |t| try t.mark(m.stream, .head);
         if (m.dr) |*dr| {
             // its taps (the tap layers side by side) into the slot's drafter rings
@@ -1159,6 +1164,83 @@ pub const Model = struct {
             try t.finish();
         }
         return true;
+    }
+
+    fn fillLoopTail(m: *Model, visits: *loop_schedule.Prefill, shared: *prompt.Shared) !loop_schedule.Pass {
+        if (gpu.backend != .hip) return error.LoopNeedsHipTp2;
+        const e = &m.eng;
+        const ch = &m.ch;
+        const device = &m.rd.loop_buf.?;
+        const scratch = &m.prefill_loop.?;
+        const dim = e.c.hidden;
+        const hc = e.c.hc;
+        const streams = ch.n * hc;
+        const h_bytes = streams * dim * 2;
+        const pre_bytes = streams * 4;
+        const rb = e.ringBytes();
+        // Fused layer-24 mix materializes the anchor and leaves layer 23's FFN pre intact.
+        try prompt.attnMixes(e, ch, loop_schedule.core_start);
+        try gpu.copyD2DAsync(e.d, e.s.handle, scratch.anchor_h, ch.h, h_bytes);
+        try gpu.copyD2DAsync(e.d, e.s.handle, scratch.anchor_pre, ch.pre, pre_bytes);
+        const launch: gpu.Config = .{ .grid = .{ .x = @intCast(streams) }, .block = .{ .x = hip_load.LoopKernels.block } };
+        var last_pass: loop_schedule.Pass = .{};
+        const prefix_shared = shared.*;
+        while (visits.next()) |span| {
+            const visit = span.pass;
+            const is_core = span.lo == loop_schedule.core_start;
+            if (is_core and visit.id != 0) {
+                shared.* = prefix_shared;
+                const slot = device.entrySlot(visit.id);
+                try device.kernels.entry.launch(e.s, launch, .{ .a = .{
+                    .anchor = scratch.anchor_h, .state = ch.h, .gs = slot.gs, .gm = slot.gm,
+                    .a = slot.a, .b = slot.b, .out = ch.h_alt, .dim = @intCast(dim), .hc = @intCast(hc),
+                } });
+                std.mem.swap(u64, &ch.h, &ch.h_alt);
+                try gpu.copyD2DAsync(e.d, e.s.handle, ch.pre, scratch.anchor_pre, pre_bytes);
+            }
+            if (!is_core) if (scratch.cd_ref) |ref| {
+                // The head reads only the last row, but the other rows also populate coda KV.
+                try device.kernels.cd.launch(e.s, launch, .{ .a = .{
+                    .final = ch.h, .ref = ref, .out = ch.h_alt, .dim = @intCast(dim), .omega = m.loop_cfg.omega,
+                } });
+                std.mem.swap(u64, &ch.h, &ch.h_alt);
+            };
+            for (span.lo..span.hi) |li| {
+                const ring = if (visit.ring == 0) m.ring_view[li] else
+                    m.loop_rings[(visit.ring - 1) * loop_schedule.core_layers + visit.ringLayer(li)] + m.fill_slot * rb;
+                const hook: ?prompt.LoopHooks = if (visit.lora) .{
+                    .kernels = &device.kernels, .adapter = &device.adapter.?, .layer = li - loop_schedule.core_start,
+                } else null;
+                if (!(is_core and visit.id == 0 and li == span.lo)) {
+                    if (li == span.lo and !ch.pending) {
+                        try prompt.attnMixesMaterialized(e, ch, li);
+                    } else try prompt.attnMixes(e, ch, li);
+                }
+                const pt = m.ptimer;
+                if (pt) |t| try t.mark(m.stream, .mix_attn);
+                try prompt.attentionWithLoop(e, ch, &m.view, shared, li, ring, 0, false, hook);
+                if (pt) |t| try t.mark(m.stream, .attn);
+                try prompt.gather(e, ch, ch.attnOut(e), ch.ga, visit.site(.prompt_attn, li));
+                if (pt) |t| try t.mark(m.stream, .gather_a);
+                try prompt.ffnMixes(e, ch, li);
+                if (pt) |t| try t.mark(m.stream, .mix_ffn);
+                try prompt.moeWithLoop(e, ch, li, hook);
+                if (pt) |t| try t.mark(m.stream, .moe);
+                try prompt.gather(e, ch, ch.moeOut(e), ch.gm, visit.site(.prompt_moe, li));
+                if (pt) |t| try t.mark(m.stream, .gather_m);
+                prompt.endLayer(ch);
+            }
+            if (is_core) {
+                // Keep the last post fused into layer 36 unless contrast needs it separately.
+                if (visit.id + 1 < m.loop_cfg.depth or scratch.cd_ref != null) try prompt.postLoopBoundary(e, ch);
+                if (scratch.cd_ref) |ref| {
+                    const ref_pass = if (m.loop_cfg.ref == .first) 0 else m.loop_cfg.depth - 2;
+                    if (visit.id == ref_pass) try gpu.copyD2DAsync(e.d, e.s.handle, ref, ch.h, h_bytes);
+                }
+            }
+            last_pass = visit;
+        }
+        return last_pass;
     }
 
     /// fillSplit, once both halves' Engram rows of layer li are uploaded: the next Engram layer's rows, or the next

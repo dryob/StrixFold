@@ -1155,6 +1155,13 @@ pub const LoopBuffers = if (gpu.backend == .hip) struct {
     kernels: hip_load.LoopKernels,
     adapter: ?loop_gpu.Decode,
 
+    pub fn entrySlot(b: *const LoopBuffers, pass: usize) loop_gpu.Entry {
+        // The kernel bit-copies the anchor when both gates are zero; A/B are unused.
+        return if (b.adapter) |*adapter| adapter.entry[pass - 1] else .{
+            .a = 0, .b = 0, .gs = b.zero_gate, .gm = b.zero_gate,
+        };
+    }
+
     pub fn init(e: *const Engine, a: *prompt.Arena, kernels: hip_load.LoopKernels, cfg: loop.Runtime, bundle: ?*const loop.Bundle, split: plan.Split) !LoopBuffers {
         const width = @as(usize, e.c.hc) * e.c.hidden;
         const h_bytes = e.round_rows * width * 2;
@@ -1189,12 +1196,7 @@ fn loopTail(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, r
         if (is_core and span.pass.id != 0) {
             // Zero mode uses the kernel's bit-copy branch: both gates read the same zero buffer,
             // so the unused projections are never dereferenced. Write into the spare stream.
-            const slot: loop_gpu.Entry = if (b.adapter) |*adapter| adapter.entry[span.pass.id - 1] else .{
-                .a = 0,
-                .b = 0,
-                .gs = b.zero_gate,
-                .gm = b.zero_gate,
-            };
+            const slot = b.entrySlot(span.pass.id);
             try b.kernels.entry.launch(e.s, launch, .{ .a = .{
                 .anchor = b.anchor_h, .state = cy.h, .gs = slot.gs, .gm = slot.gm,
                 .a = slot.a, .b = slot.b, .out = cy.spare, .dim = @intCast(c.hidden), .hc = @intCast(c.hc),
