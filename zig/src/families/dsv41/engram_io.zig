@@ -251,8 +251,7 @@ pub const Pool = struct {
         return p.run(t, ids, out_w, out_s, false, &.{});
     }
 
-    /// Large prompt batches: read unique rows in table order, then restore duplicates in request order.
-    /// No table values or decoded arithmetic change; decode rounds retain the direct gather path.
+    /// Prompt batches read unique rows in table order and restore duplicates to their requested positions.
     pub fn gatherOrdered(p: *Pool, t: Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
         if (ids.len < 128) return p.gather(t, ids, out_w, out_s);
         if (out_w.len != ids.len * t.row_w or out_s.len != ids.len * t.row_s) return error.BadSize;
