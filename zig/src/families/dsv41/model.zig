@@ -865,7 +865,7 @@ pub const Model = struct {
 
     /// CPU join intervals may overlap queued GPU work; the profiler intersects them with GPU idle intervals.
     fn joinEngram(m: *Model, th: std.Thread) void {
-        const trace = if (m.eh) |eh| eh.trace_io else false;
+        const trace = if (m.eh) |*eh| eh.trace_io else false;
         const t0 = if (trace) coll.Timer.nowNs() else 0;
         th.join();
         if (trace) std.log.info("prefill_io join rank={d} start={d} rows={d} begin_ns={d} end_ns={d}", .{
