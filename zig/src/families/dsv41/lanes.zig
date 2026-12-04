@@ -305,7 +305,7 @@ fn markEnds(marks: []const u32, at: usize) bool {
 }
 
 /// Room left past a kept state's extent while placements fit so, for its conversation's next turn to resume in place.
-pub const growth_rows = 16 * model.chunk_rows;
+pub const growth_rows = 32768;
 
 /// The first fit of `size` clear of `live` and of kept extents ([base, at, end] each) plus growth_rows, else of their
 /// extents, else of their rows.
@@ -1025,8 +1025,7 @@ pub const Lanes = struct {
             const detail: []const u8 = (if (kept) |sn| (if (moved)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d}, moved from {d}; {d} other stream(s) live", .{ size, sn.id, sn.at, sn.base, nt })
             else
-                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt }))
-            else if (disk_k > 0)
+                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt })) else if (disk_k > 0)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes disk state at {d}; {d} other stream(s) live", .{ size, disk_k * model.chunk_rows, nt })
             else
                 std.fmt.bufPrint(&rb, ", {d} rows; from 0: {s}; {d} other stream(s) live", .{ size, why, nt })) catch "";
@@ -1853,11 +1852,11 @@ pub const Lanes = struct {
         var rb: [16]u8 = undefined;
         const got = try self.peer.?.recv(&rb);
         if (got.len != 1 or got[0] > 2) return error.BadFrame;
-        const theirs: pd.Load = @enumFromInt(got[0]);
+        const theirs: pd.Load = @fromBackingInt(@intCast(got[0]));
         const out = pd.Outcome.of(mine, theirs);
         if (try self.begin(.disk_outcome)) {
             try self.wire.key(self.gpa, key);
-            try self.wire.int(self.gpa, u8, @intFromEnum(out));
+            try self.wire.int(self.gpa, u8, @backingInt(out));
             try self.flush();
         }
         d.finish(key, out);
@@ -2677,14 +2676,14 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const st: pd.Load = if (held.disk) |d| d.load(s, base, key, k, &bytes) else .bad;
                 if (held.disk) |d| d.line("event=load result={s} tokens={d} bytes={d} ms={d} key={s}", .{ @tagName(st), k * model.chunk_rows, bytes, (m.now() - t0) / std.time.ns_per_ms, &pd.short(key) });
                 try held.healthy(m);
-                try peer.send(&.{@intFromEnum(st)}); // rank 0 waits for it, whatever happened here
+                try peer.send(&.{@backingInt(st)}); // rank 0 waits for it, whatever happened here
             },
             .disk_outcome => {
                 const key = try r.key();
                 const v = try r.int(u8);
                 try r.end();
                 if (v > 2) return error.BadFrame;
-                if (held.disk) |d| d.finish(key, @enumFromInt(v));
+                if (held.disk) |d| d.finish(key, @fromBackingInt(@intCast(v)));
             },
             .fill_pause => {
                 try r.end();
@@ -3322,7 +3321,7 @@ const Rank1 = struct {
     fn take(f: *Rank1) !Kind {
         const gpa = std.testing.allocator;
         var r: Reader = .{ .b = try f.peer.recvSpin(f.buf, 0) };
-        const kind: Kind = @enumFromInt(try r.int(u8));
+        const kind: Kind = @fromBackingInt(@intCast(try r.int(u8)));
         try std.testing.expectEqual(f.step, try r.int(u64));
         f.step += 1;
         const was_aside = f.passes.aside;
@@ -3540,14 +3539,15 @@ fn chunkPictures(m: *const Model, start: usize, n: usize) ![2]usize {
     return got;
 }
 
-/// The rig with an image pass of 8,704 tokens on slot 1: pauses 2,048-6,144 inside a picture, 8,192 before one.
+/// An image pass spanning four chunks and a tail: the first three pauses fall inside pictures, the last before one.
 const ImageRig = struct {
     const c = model.chunk_rows;
-    const len = 4 * c + 512;
-    const spans = [_]Span{ .{ .at = 1000, .len = 1500, .row = 0 }, .{ .at = 3500, .len = 1000, .row = 1500 }, .{ .at = 5000, .len = 1500, .row = 2500 }, .{ .at = 8300, .len = 300, .row = 4000 } };
-    const rows = 4300; // (three fill_images frames of 16-byte rows)
+    const scale = c / 2048;
+    const len = 4 * c + 512 * scale;
+    const spans = [_]Span{ .{ .at = 1000 * scale, .len = 1500 * scale, .row = 0 }, .{ .at = 3500 * scale, .len = 1000 * scale, .row = 1500 * scale }, .{ .at = 5000 * scale, .len = 1500 * scale, .row = 2500 * scale }, .{ .at = 8300 * scale, .len = 300 * scale, .row = 4000 * scale } };
+    const rows = 4300 * scale;
     /// What the cut-in's line says at each pause: picture tokens ahead, and inside a picture.
-    const ahead = [4][2]usize{ .{ 3252, 1 }, .{ 2204, 1 }, .{ 656, 1 }, .{ 300, 0 } };
+    const ahead = [4][2]usize{ .{ 3252 * scale, 1 }, .{ 2204 * scale, 1 }, .{ 656 * scale, 1 }, .{ 300 * scale, 0 } };
 
     sv: [2]std.c.fd_t,
     m0: Model,
@@ -3574,7 +3574,7 @@ const ImageRig = struct {
         t.m0.fan = .{};
         t.m0.fan.links[0] = .{ .fd = t.sv[0] };
         t.ln = .{ .gpa = gpa, .m = &t.m0, .peer = t.m0.fan.links[0] };
-        t.buf = try gpa.alloc(u8, 1 << 16);
+        t.buf = try gpa.alloc(u8, (8 * c + 1) * 4 + (1 << 16));
         t.r1 = .{ .m = &t.m1, .disk = null, .peer = .{ .fd = t.sv[1] }, .buf = t.buf };
         t.long.images = &t.imgs;
         t.long.prompt_len = len;
@@ -3616,7 +3616,7 @@ const ImageRig = struct {
         @memset(bytes, 3);
         try t.ln.sendImages(&spans, bytes);
         try t.m0.setSpans(&spans); // (setImages without its device copy)
-        for (0..3) |_| try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
+        for (0..(bytes.len + image_piece - 1) / image_piece) |_| try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
         try std.testing.expectEqualSlices(Span, &spans, t.m1.spans.items);
         t.ln.fill = .{ .s = &t.long, .slot = 1, .base = 8 * c, .len = len, .replay = len - 128, .last_end = 4 * c, .start = 0, .keyed = false, .spans = try gpa.dupe(Span, &spans) };
     }
@@ -3717,7 +3717,10 @@ test "after a cut-in inside a picture both ranks embed each chunk's picture rows
     const whole = try ImageRig.run(.{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, false);
     // read whole: each chunk's overlap with the pictures, on both ranks alike
     const want = [5][2]usize{ .{ 1048, 0 }, .{ 452 + 596, 1048 + 1500 }, .{ 404 + 1144, 2096 + 2500 }, .{ 356, 3644 }, .{ 300, 4000 } };
-    for (whole.rows, want) |g, w| try std.testing.expectEqual([2][2]usize{ w, w }, g);
+    for (whole.rows, want) |g, w| {
+        const scaled = [2]usize{ w[0] * ImageRig.scale, w[1] * ImageRig.scale };
+        try std.testing.expectEqual([2][2]usize{ scaled, scaled }, g);
+    }
     try sameAsWhole(.{ 0, 0, 0, 0 }); // (sliced, no cut-in)
     try sameAsWhole(.{ 1, 0, 0, 0 });
 }
