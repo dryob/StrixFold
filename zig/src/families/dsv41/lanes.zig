@@ -92,16 +92,17 @@ pub var logits_sha = false;
 /// The most prompt plus max_tokens tokens a request may hold in a pool of `pool` positions: a stream's extent is the
 /// request's tokens, a round's rows and two more, rounded up to whole prompt chunks, and must fit the pool.
 pub fn usableContext(pool: usize, round_rows: usize) usize {
-    return (pool / model.chunk_rows * model.chunk_rows) -| (round_rows + 2);
+    return (pool / model.extent_rows * model.extent_rows) -| (round_rows + 2);
 }
 
 test "the usable context is the largest request whose extent fits the pool" {
+    try std.testing.expectEqual(@as(usize, 1046510), usableContext(1048527, 16));
     try std.testing.expectEqual(@as(usize, 8174), usableContext(8192, 16));
     try std.testing.expectEqual(@as(usize, 8174), usableContext(10000, 16));
     for ([_]usize{ 8192, 10000, 16384, 65487 }) |pool| {
         const u = usableContext(pool, 16);
-        try std.testing.expect(std.mem.alignForward(usize, u + 16 + 2, model.chunk_rows) <= pool);
-        try std.testing.expect(std.mem.alignForward(usize, u + 1 + 16 + 2, model.chunk_rows) > pool);
+        try std.testing.expect(std.mem.alignForward(usize, u + 16 + 2, model.extent_rows) <= pool);
+        try std.testing.expect(std.mem.alignForward(usize, u + 1 + 16 + 2, model.extent_rows) > pool);
     }
 }
 
@@ -305,7 +306,7 @@ fn markEnds(marks: []const u32, at: usize) bool {
 }
 
 /// Room left past a kept state's extent while placements fit so, for its conversation's next turn to resume in place.
-pub const growth_rows = 32768;
+pub const growth_rows = 16 * model.extent_rows;
 
 /// The first fit of `size` clear of `live` and of kept extents ([base, at, end] each) plus growth_rows, else of their
 /// extents, else of their rows.
@@ -373,7 +374,7 @@ pub fn place(used: []const [2]usize, size: usize, cap: usize) ?usize {
             if (base < u[1] and u[0] < base + size) clash = @max(clash orelse 0, u[1]);
         }
         const past = clash orelse return base;
-        base = std.mem.alignForward(usize, past, model.chunk_rows);
+        base = std.mem.alignForward(usize, past, model.extent_rows);
     }
     return null;
 }
@@ -947,7 +948,7 @@ pub const Lanes = struct {
         // one stream's context (its extent goes anywhere in the pool by placement)
         if (len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return error.PromptTooLong;
         if (!imageRowsFit(m.imageRowsCap(), spanRows(s.images))) return error.TooManyImageRows;
-        const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
+        const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.extent_rows);
         if (self.streams.fetchRemove(s)) |old| {
             self.used[old.value.slot] = false;
             if (old.value.grammar) |c| c.deinit();
