@@ -327,6 +327,12 @@ pub const Chunk = struct {
     }
 
     pub fn init(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !Chunk {
+        return initShared(e, a, cap, tokens, null);
+    }
+
+    /// Reuse temporaries only for chunks of the same engine/context, executed serially on e.s; gathers stay private.
+    pub fn initShared(e: *const Engine, a: *Arena, cap: usize, tokens: usize, shared: ?*const Chunk) !Chunk {
+        if (shared) |other| if (other.cap < cap) return error.SharedChunkTooSmall;
         const c = e.c;
         const d = c.hidden;
         const hc = c.hc;
@@ -359,12 +365,12 @@ pub const Chunk = struct {
         ch.qa = try a.take(cap * l0.wq_a.n * 2);
         ch.y = try a.take(cap * hd * 2);
         ch.qr = try a.take(cap * l0.wq_a.n * 2);
-        ch.q = try a.take(cap * hl * hd * 2);
+        ch.q = if (shared) |other| other.q else try a.take(cap * hl * hd * 2);
         ch.wsrc = try a.take((c.window - 1 + cap) * hd * 2);
         ch.wlo = try a.take(8);
-        ch.o = try a.take(cap * hl * hd * 2);
-        ch.u = try a.take(cap * groups * o_lora * 2);
-        ch.pa = try a.take(cap * d * 4);
+        ch.o = if (shared) |other| other.o else try a.take(cap * hl * hd * 2);
+        ch.u = if (shared) |other| other.u else try a.take(cap * groups * o_lora * 2);
+        ch.pa = if (gpu.backend == .hip and two2d(e) == null) 0 else try a.take(cap * d * 4);
         ch.ga = try a.take(e.world * cap * d * 4);
         ch.neg = try a.take(cap * 8);
         ch.ring_idx = try a.take((c.window + ring_extra) * 8);
@@ -399,7 +405,7 @@ pub const Chunk = struct {
         };
         ch.pick_vl = try a.take(cap * sl * 4);
         ch.wts_vl = try a.take(cap * sl * 4);
-        ch.pm = try a.take(cap * d * 4);
+        ch.pm = if (gpu.backend == .hip and two2d(e) == null) 0 else try a.take(cap * d * 4);
         ch.gm = try a.take(e.world * cap * d * 4);
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
         var min_ratio: usize = 0;
@@ -409,6 +415,7 @@ pub const Chunk = struct {
         if (min_ratio != 0) {
             const ih = c.index_heads * c.index_head_dim;
             ch.max_comp = tokens / min_ratio;
+            if (shared) |other| if (other.max_comp != ch.max_comp) return error.SharedChunkContext;
             ch.kvc = try a.take(cap * c.head_dim * 4);
             ch.scc = try a.take(cap * c.head_dim * 4);
             ch.lat = try a.take(cap * c.head_dim * 2);
@@ -425,9 +432,9 @@ pub const Chunk = struct {
             ch.vis_blk = try a.take(cap * 8);
             // the indexer's row blocks keep rows * n_comp under 2^24 (model.py rb), so their keys under key_elems
             const ke: usize = @min(cap * ch.max_comp, key_elems); // (typed: @min with a comptime bound narrows)
-            ch.keys = try a.take(ke * 8);
-            ch.score = try a.take(ke * 4);
-            ch.tmax = try a.take((ke / tri_index.tile + cap) * 8);
+            ch.keys = if (shared) |other| other.keys else try a.take(ke * 8);
+            ch.score = if (shared) |other| other.score else try a.take(ke * 4);
+            ch.tmax = if (shared) |other| other.tmax else try a.take((ke / tri_index.tile + cap) * 8);
             ch.cidx = try a.take(cap * c.index_topk * 8);
             ch.ktop = try a.take(cap * c.index_topk * 8);
             ch.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
@@ -457,7 +464,7 @@ pub const Chunk = struct {
             ch.eb = try a.take(cap * ew.k * 2);
             ch.ek = try a.take(cap * ew.n * 4);
             ch.ekg = try a.take(e.world * cap * en * 4);
-            ch.kv = try a.take(cap * en * 2);
+            ch.kv = if (shared) |other| other.kv else try a.take(cap * en * 2);
             break;
         }
         const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width, ex.count);
@@ -465,10 +472,10 @@ pub const Chunk = struct {
         xs.rows = cap;
         xs.slots = sl;
         inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d", "order", "jobs", "meta" }, 0..) |f, j| {
-            @field(xs, f) = try a.take(sz[j]);
+            @field(xs, f) = if (shared) |other| @field(other.xs, f) else try a.take(sz[j]);
         }
         ch.xs = xs;
-        ch.xsd = try decodeScratch(e, a, ex, sl);
+        ch.xsd = if (shared) |other| other.xsd else try decodeScratch(e, a, ex, sl);
         ch.gl = try a.take(16 * (d / 256) * c.experts * 4);
         // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
         var max_xk: usize = 0;
@@ -497,8 +504,8 @@ pub const Chunk = struct {
                 max_kn = @max(max_kn, @as(usize, l.k) * l.n);
             }
         }
-        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
-        ch.blas_ws = try a.take(blas.Blas.workspace_bytes);
+        ch.ws = if (shared) |other| other.ws else .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
+        ch.blas_ws = if (shared) |other| other.blas_ws else try a.take(blas.Blas.workspace_bytes);
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
         var max_gk: usize = 0;
