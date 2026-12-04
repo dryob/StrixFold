@@ -308,6 +308,29 @@ fn markEnds(marks: []const u32, at: usize) bool {
 /// Room left past a kept state's extent while placements fit so, for its conversation's next turn to resume in place.
 pub const growth_rows = 16 * model.extent_rows;
 
+/// Keep the original HIP service quantum while other streams are live, and finish a cache block before enlarging.
+fn prefillChunkRows(start: usize, end: usize, other_streams: bool) usize {
+    const cap = if (gpu.backend == .hip and other_streams) 2048 else model.chunk_rows;
+    const boundary = model.chunk_rows - start % model.chunk_rows;
+    return @min(end - start, cap, boundary);
+}
+
+test "prefill chunks retain decode service and cache boundaries as streams arrive and retire" {
+    if (gpu.backend == .hip) {
+        try std.testing.expectEqual(@as(usize, 4096), prefillChunkRows(0, 16384, false));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(0, 16384, true));
+        // The decoder retires halfway through a cache block: finish it, then return to larger batches.
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(2048, 16384, false));
+        try std.testing.expectEqual(@as(usize, 4096), prefillChunkRows(4096, 16384, false));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(4096, 16384, true));
+    } else {
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(0, 16384, false));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(0, 16384, true));
+    }
+    try std.testing.expectEqual(@as(usize, 1), prefillChunkRows(8192, 8193, true));
+    try std.testing.expectEqual(@as(usize, 0), prefillChunkRows(8192, 8192, false));
+}
+
 /// The first fit of `size` clear of `live` and of kept extents ([base, at, end] each) plus growth_rows, else of their
 /// extents, else of their rows.
 pub fn placeSoft(gpa: std.mem.Allocator, live: []const [2]usize, kept: []const [3]usize, size: usize, cap: usize) !?usize {
@@ -1211,7 +1234,7 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = @min(model.chunk_rows, f.len - f.start);
+        const n = prefillChunkRows(f.start, f.len, self.streams.count() > 1);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
