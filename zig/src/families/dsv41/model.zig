@@ -50,7 +50,7 @@ const Rings2d = if (gpu.features.world4 and gpu.features.verbs_rdma) ring2d.Ring
 const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
-pub const chunk_rows = 2048;
+pub const chunk_rows = 4096;
 
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
@@ -688,7 +688,7 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "" };
+        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @backingInt(o.modalities), .plan = "" };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
             id.kit_sha256 = m.kit.manifest_sha256;
@@ -1530,6 +1530,9 @@ pub const Model = struct {
 };
 
 test "a split keeps the first half encoder-only and both halves within their chunks" {
+    try std.testing.expectEqual(@as(?usize, 2048), Model.splitAt(4096, 4096, 2048, 2048));
+    try std.testing.expectEqual(@as(?usize, 2048), Model.splitAt(4096, 3968, 2048, 2048));
+    try std.testing.expectEqual(@as(?usize, null), Model.splitAt(4096, 2047, 2048, 2048));
     try std.testing.expectEqual(@as(?usize, 1024), Model.splitAt(2048, 2048, 1024, 1024));
     try std.testing.expectEqual(@as(?usize, 1024), Model.splitAt(2048, 1920, 1024, 1024)); // the prompt's last chunk
     try std.testing.expectEqual(@as(?usize, 1004), Model.splitAt(2010, 1882, 1024, 1024));
@@ -1550,15 +1553,15 @@ test "a launch identity is one plan token of at most 16 characters" {
 test "the handshake names what orders a prompt chunk's gathers: split, zip, chunk rows, phase timer, frames" {
     var b: [128]u8 = undefined;
     const frames = std.fmt.comptimePrint("{d}", .{frame_protocol});
-    try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++ frames, try Model.gatherOrder(&b, 256, true, false));
-    try std.testing.expectEqualStrings("prefill_split=0 prefill_zip=true chunk_caps=2048/0 phase_timer=true frames=" ++ frames, try Model.gatherOrder(&b, 0, true, true));
+    try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=2048/2048 phase_timer=false frames=" ++ frames, try Model.gatherOrder(&b, 256, true, false));
+    try std.testing.expectEqualStrings("prefill_split=0 prefill_zip=true chunk_caps=4096/0 phase_timer=true frames=" ++ frames, try Model.gatherOrder(&b, 0, true, true));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
     var gb: [128]u8 = undefined;
     const gather = try Model.gatherOrder(&gb, 256, true, false);
     // the stock format, byte for byte (frames= is the protocol number: the disk frames do not change it)
-    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=4096 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=2048/2048 phase_timer=false frames=" ++
         std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
         " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=true";
     var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false };
@@ -1599,7 +1602,7 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     const di = @import("disk_identity.zig");
     var gb: [128]u8 = undefined;
     const gather = try Model.gatherOrder(&gb, 256, true, false);
-    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=4096 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=2048/2048 phase_timer=false frames=" ++
         std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
         " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=false disk=1";
     var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = false, .disk = true };
