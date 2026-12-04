@@ -123,6 +123,28 @@ pub fn gemmTile(n: usize, m: usize) usize {
     return if (m >= 512 and (m + 255) / 256 * 2 == (m + 127) / 128) 1 else 0;
 }
 
+/// Unpacked weights are needed only when some row tile can take matmul's unpack fallback.
+pub fn unpackElements(k: *const Kernels, l: weights.Linear) usize {
+    if (k.gemm[l.k2][0] != null and k.gemm[l.k2][1] != null) return 0;
+    return @as(usize, l.k) * l.n;
+}
+
+test "unpack workspace remains available when either fused row tile is missing" {
+    var k: Kernels = undefined;
+    k.gemm = @splat(@splat(null));
+    var l: weights.Linear = undefined;
+    l.k2 = 10;
+    l.k = 5120;
+    l.n = 1280;
+    try std.testing.expectEqual(@as(usize, 6553600), unpackElements(&k, l));
+    k.gemm[10][0] = @as(gpu.Function, undefined);
+    try std.testing.expectEqual(@as(usize, 6553600), unpackElements(&k, l));
+    k.gemm[10][1] = @as(gpu.Function, undefined);
+    try std.testing.expectEqual(@as(usize, 0), unpackElements(&k, l));
+    k.gemm[10][0] = null;
+    try std.testing.expectEqual(@as(usize, 6553600), unpackElements(&k, l));
+}
+
 /// exl3.gemm: out [m, N] (row stride os, bf16 or fp32) = H128(xh @ W_q) / sqrt(128) * svh from the rotated rows xh
 /// [m, K] (rot_in's) and the layer's words in the strips layout, a program a (row tile, 128-column strip).
 pub fn gemm(k: *const Kernels, stream: gpu.Stream, l: weights.Linear, xh: u64, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !void {

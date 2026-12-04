@@ -462,7 +462,7 @@ pub const Chunk = struct {
             const ew = lay.engram_wkv orelse continue;
             const en = if (two2d(e)) |t| t.engramWidth() else ew.n; // the summed projection's width (2D: both pairs')
             ch.eb = try a.take(cap * ew.k * 2);
-            ch.ek = try a.take(cap * ew.n * 4);
+            ch.ek = try a.take(cap * ew.n * (if (gpu.backend == .hip and two2d(e) == null) @as(usize, 2) else 4));
             ch.ekg = try a.take(e.world * cap * en * 4);
             ch.kv = if (shared) |other| other.kv else try a.take(cap * en * 2);
             break;
@@ -501,7 +501,7 @@ pub const Chunk = struct {
                 const l = ol orelse continue;
                 if (l.dense != 0) continue; // (hipBLAS reads it as it is)
                 max_xk = @max(max_xk, l.k);
-                max_kn = @max(max_kn, @as(usize, l.k) * l.n);
+                max_kn = @max(max_kn, exl3_prefill.unpackElements(e.pf, l));
             }
         }
         ch.ws = if (shared) |other| other.ws else .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
