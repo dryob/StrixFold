@@ -1558,8 +1558,10 @@ test "a launch identity is one plan token of at most 16 characters" {
 test "the handshake names what orders a prompt chunk's gathers: split, zip, chunk rows, phase timer, frames" {
     var b: [128]u8 = undefined;
     const frames = std.fmt.comptimePrint("{d}", .{frame_protocol});
-    try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=2048/2048 phase_timer=false frames=" ++ frames, try Model.gatherOrder(&b, 256, true, false));
-    try std.testing.expectEqualStrings("prefill_split=0 prefill_zip=true chunk_caps=4096/0 phase_timer=true frames=" ++ frames, try Model.gatherOrder(&b, 0, true, true));
+    try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=" ++
+        (if (gpu.backend == .hip) "2048/2048" else "1024/1024") ++ " phase_timer=false frames=" ++ frames, try Model.gatherOrder(&b, 256, true, false));
+    try std.testing.expectEqualStrings("prefill_split=0 prefill_zip=true chunk_caps=" ++
+        (if (gpu.backend == .hip) "4096/0" else "2048/0") ++ " phase_timer=true frames=" ++ frames, try Model.gatherOrder(&b, 0, true, true));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {

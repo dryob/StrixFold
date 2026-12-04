@@ -310,7 +310,7 @@ pub const growth_rows = 16 * model.extent_rows;
 
 /// Keep the original HIP service quantum while other streams are live, and finish a cache block before enlarging.
 fn prefillChunkRows(start: usize, end: usize, other_streams: bool) usize {
-    const cap = if (gpu.backend == .hip and other_streams) 2048 else model.chunk_rows;
+    const cap: usize = if (gpu.backend == .hip and other_streams) 2048 else model.chunk_rows;
     const boundary = model.chunk_rows - start % model.chunk_rows;
     return @min(end - start, cap, boundary);
 }
