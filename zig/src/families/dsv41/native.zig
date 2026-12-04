@@ -49,8 +49,8 @@ pub const formats: []const []const u8 = &.{"exl3-mul1"};
 /// The Python lane's default window; the server's --context moves it up to the model's 1,048,576.
 pub const default_context: i64 = 262144;
 pub const max_segments: u32 = 1;
-/// The served build's prompt chunk (TF_DS_PREFILL_CHUNK).
-pub const prompt_rows: u32 = 2048;
+/// The maximum prompt batch reported by the native host.
+pub const prompt_rows: u32 = model.chunk_rows;
 /// The served lane's reasoning effort numbers (text.zig): the server passes each name and the template hears its number.
 pub const efforts = @import("text.zig").efforts;
 /// The served sampler's top_k (sampling.zig: top_k + MARGIN candidates, at most 64), which a sampled request must set:
