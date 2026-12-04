@@ -406,7 +406,11 @@ pub const Chunk = struct {
         ch.pick_vl = try a.take(cap * sl * 4);
         ch.wts_vl = try a.take(cap * sl * 4);
         ch.pm = if (gpu.backend == .hip and two2d(e) == null) 0 else try a.take(cap * d * 4);
-        ch.gm = try a.take(e.world * cap * d * 4);
+        // On HIP TP2, attention's gather is consumed by the MoE pre-step before MoE writes its gather;
+        // that gather is consumed by the next attention pre-step before attention writes again. Both
+        // are ordered on Engine.s, including gatherEnd's copy/collect waits. Keep each ZIP half's
+        // allocation private, but reuse it between these two non-overlapping phases of the same half.
+        ch.gm = if (gpu.backend == .hip and e.world == 2 and two2d(e) == null) ch.ga else try a.take(e.world * cap * d * 4);
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
         var min_ratio: usize = 0;
         for (e.w.layers) |lay| {
