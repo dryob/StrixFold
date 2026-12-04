@@ -858,9 +858,19 @@ pub const Model = struct {
     /// A stream's prompt is about to fill pool slot `slot`, its compressed rows in its extent from position `base`.
     /// Wait for the next chunk's Engram read-ahead, if one runs (before the prompt it reads changes or goes).
     pub fn joinAhead(m: *Model) void {
-        if (m.ahead) |th| th.join();
+        if (m.ahead) |th| m.joinEngram(th);
         m.ahead = null;
         m.ahead_planned = false;
+    }
+
+    /// CPU join intervals may overlap queued GPU work; the profiler intersects them with GPU idle intervals.
+    fn joinEngram(m: *Model, th: std.Thread) void {
+        const trace = if (m.eh) |eh| eh.trace_io else false;
+        const t0 = if (trace) coll.Timer.nowNs() else 0;
+        th.join();
+        if (trace) std.log.info("prefill_io join rank={d} start={d} rows={d} begin_ns={d} end_ns={d}", .{
+            m.rank, m.eh.?.ahead_start, m.eh.?.ahead_n, t0, coll.Timer.nowNs(),
+        });
     }
 
     /// Whether the chunk at `start` of n rows has its Engram rows planned by the chunk before (a split chunk then reads
@@ -1049,10 +1059,10 @@ pub const Model = struct {
         var ahead: ?std.Thread = m.ahead;
         m.ahead = null;
         m.ahead_planned = false;
-        defer if (ahead) |th| th.join();
+        defer if (ahead) |th| m.joinEngram(th);
         if (m.eh) |*eh| {
             if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
-                ahead.?.join();
+                m.joinEngram(ahead.?);
                 ahead = null;
             }
             if (ahead == null) {
@@ -1080,7 +1090,7 @@ pub const Model = struct {
             if (e.w.layers[li].engram_wkv != null) {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                 if (ahead) |th| {
-                    th.join();
+                    m.joinEngram(th);
                     ahead = null;
                 }
                 if (eh.ahead_err) |err| return err;
@@ -1186,10 +1196,10 @@ pub const Model = struct {
         m.ahead_planned = false;
         var ahead: ?std.Thread = m.ahead;
         m.ahead = null;
-        defer if (ahead) |th| th.join();
+        defer if (ahead) |th| m.joinEngram(th);
         if (m.eh) |*eh| {
             if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
-                ahead.?.join();
+                m.joinEngram(ahead.?);
                 ahead = null;
             }
             if (ahead == null) {
@@ -1218,7 +1228,7 @@ pub const Model = struct {
             fn rows(mm: *Model, eh: *prompt.EngramHost, ahead_: *?std.Thread, ch: *prompt.Chunk, li: usize, sq: []const i32, t: *u64, p: *?coll.Coll.Pending) !void {
                 const en = &mm.eng;
                 if (ahead_.*) |th| {
-                    th.join();
+                    mm.joinEngram(th);
                     ahead_.* = null;
                 }
                 if (eh.ahead_err) |err| return err;
@@ -1241,7 +1251,7 @@ pub const Model = struct {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                 if (early_rows != li) {
                     if (ahead) |th| {
-                        th.join();
+                        m.joinEngram(th);
                         ahead = null;
                     }
                     if (eh.ahead_err) |err| return err;

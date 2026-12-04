@@ -1307,6 +1307,7 @@ pub const EngramHost = struct {
     ahead_start: usize = 0,
     ahead_n: usize = 0,
     ahead_err: ?anyerror = null,
+    trace_io: bool = false, // optional CPU intervals; does not synchronize the GPU or change ZIP
     // a profile's prompt Engram split (ns summed, the stream synchronized at each cut): the rows ready on the host,
     // their upload, the projection, the quarters' exchange, the sum and gate
     p_rows: u64 = 0,
@@ -1348,6 +1349,7 @@ pub const EngramHost = struct {
             .w = try gpa.alloc(u8, cap * k * t.row_w),
             .s = try gpa.alloc(u8, cap * k * t.row_s),
             .rows = try gpa.alloc(u16, cap * k * t.row_w),
+            .trace_io = if (std.c.getenv("TF_DS_PREFILL_IO_STATS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
         };
     }
 };
@@ -1372,6 +1374,7 @@ pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, s
 }
 
 fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) !void {
+    const t0 = if (eh.trace_io) coll.Timer.nowNs() else 0;
     const li = c.engram_layers.slice()[j];
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
     const cols = eh.hasher.cols();
@@ -1381,10 +1384,15 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
         for (0..k) |q| eh.ahead_flat[j][r * k + q] = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
     }
     const m = n * k;
+    const t1 = if (eh.trace_io) coll.Timer.nowNs() else 0;
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
     if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
+    const t2 = if (eh.trace_io) coll.Timer.nowNs() else 0;
     engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
     eh.ahead_ready[j] = true;
+    if (eh.trace_io) std.log.info("prefill_io read lo={d} start={d} rows={d} layer={d} begin_ns={d} read_begin_ns={d} read_end_ns={d} end_ns={d}", .{
+        eh.lo, start, n, li, t0, t1, t2, coll.Timer.nowNs(),
+    });
 }
 
 /// Layer li's Engram on the chunk (engram_apply, no image span), as _forward_k runs it before the attention mixes: a
