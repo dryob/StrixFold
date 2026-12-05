@@ -6,6 +6,12 @@ pub const manifest =
     \\ "entry_rank":128,"lora_rank":16,"lora_scale":2.0,"control":false,"source":{"step":300}}
 ;
 
+pub const v41_manifest =
+    \\{"core":[24,36],"coda":[36,37],"passes":3,"hidden":5120,"hc_mult":4,
+    \\ "entry_rank":128,"lora_rank":16,"lora_scale":2.0,"control":false,
+    \\ "coda_lora_layers":2,"delta_rms_match":false}
+;
+
 pub const File = enum {
     entry,
     core,
@@ -87,7 +93,7 @@ fn pattern(file: File) [4093 * 4]u8 {
     return bytes;
 }
 
-pub fn write(dir: std.Io.Dir, which: File, fault: Fault, header_only: bool) !void {
+pub fn write(dir: std.Io.Dir, which: File, fault: Fault, header_only: bool, coda_end: usize) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var h: Header = .{ .fault = fault };
@@ -99,7 +105,7 @@ pub fn write(dir: std.Io.Dir, which: File, fault: Fault, header_only: bool) !voi
             try h.add(a, try std.fmt.bufPrint(&name, "entry.p{d}.{s}", .{ pass, e[0] }), e[1]);
         };
     } else {
-        const span: [2]usize = if (which == .core) .{ 24, 36 } else .{ 36, 40 };
+        const span: [2]usize = if (which == .core) .{ 24, 36 } else .{ 36, coda_end };
         for (span[0]..span[1]) |layer| for (pairs) |p| {
             var name: [96]u8 = undefined;
             try h.add(a, try std.fmt.bufPrint(&name, "blocks.{d}.{s}.lora_a", .{ layer, p[0] }), p[1]);
@@ -131,5 +137,5 @@ pub fn setup(dir: std.Io.Dir, header_only: bool) !void {
     try dir.writeFile(io, .{ .sub_path = "loop.json", .data = manifest });
     try dir.createDirPath(io, "core");
     try dir.createDirPath(io, "coda");
-    for ([_]File{ .entry, .core, .coda }) |file| try write(dir, file, .none, header_only);
+    for ([_]File{ .entry, .core, .coda }) |file| try write(dir, file, .none, header_only, 40);
 }

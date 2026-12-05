@@ -11,7 +11,12 @@ pub const Pass = struct {
     id: usize = 0,
     ring: usize = 0, // 0 = model's base rings; 1.. = core-only tables
 
-    lora: bool = false,
+    lora_end: ?usize = null,
+
+    pub fn loraIndex(pass: Pass, layer: usize) ?usize {
+        const end = pass.lora_end orelse return null;
+        return if (layer >= core_start and layer < end) layer - core_start else null;
+    }
 
     pub fn site(pass: Pass, phase: coll.Phase, layer: usize) coll.Site {
         // Keep the original wire values for pass 0. High byte is the pass on repeats.
@@ -45,7 +50,7 @@ pub const SharedRoute = struct {
     lora_index: ?usize,
 
     pub fn forDecode(pass: Pass, layer: usize, count: u32, slots: usize, stock_alone: bool) SharedRoute {
-        const lora = if (pass.lora and layer >= core_start and layer < layers) layer - core_start else null;
+        const lora = pass.loraIndex(layer);
         // Keep the router's original shared ID; drop its last slot only from the standalone launch's inputs.
         return .{
             .id = count - @intFromBool(!stock_alone),
@@ -64,7 +69,7 @@ pub fn prefix(all: anytype, lo: usize, limit: usize) Span {
 
 pub const Tail = struct {
     depth: usize,
-    adapted: bool = false,
+    lora_end: ?usize = null,
     next_pass: usize = 0,
 
     /// Core passes, then one coda carrying the last pass's result but using base rings.
@@ -72,11 +77,11 @@ pub const Tail = struct {
         const p = t.next_pass;
         if (p > t.depth) return null;
         t.next_pass += 1;
-        // plugin.py:run_looped_layers enables core LoRA on repeats and coda LoRA
-        // at depth > 1. R5-A control bundles (which also adapt pass 0) are not supported.
-        const adapted = t.adapted and t.depth > 1;
-        if (p == t.depth) return .{ .lo = core_end, .hi = layers, .pass = .{ .id = p - 1, .lora = adapted } };
-        return .{ .lo = core_start, .hi = core_end, .pass = .{ .id = p, .ring = p, .lora = adapted and p > 0 } };
+        // Frozen coda layers share its pass ID, base rings and single LoopCD boundary.
+        if (p == t.depth) return .{ .lo = core_end, .hi = layers, .pass = .{ .id = p - 1, .lora_end = if (t.depth > 1) t.lora_end else null } };
+        // Only repeated core passes use LoRA; control bundles are not supported.
+        const repeat_lora = p > 0 and t.depth > 1 and t.lora_end != null;
+        return .{ .lo = core_start, .hi = core_end, .pass = .{ .id = p, .ring = p, .lora_end = if (repeat_lora) core_end else null } };
     }
 };
 
@@ -85,10 +90,10 @@ pub const Prefill = struct {
     prefix_end: ?usize,
     tail: ?Tail,
 
-    pub fn init(layer_count: usize, depth: usize, adapted: bool) Prefill {
+    pub fn init(layer_count: usize, depth: usize, lora_end: ?usize) Prefill {
         if (depth == 1) return .{ .prefix_end = layer_count, .tail = null };
         std.debug.assert(layer_count == layers);
-        return .{ .prefix_end = core_start, .tail = .{ .depth = depth, .adapted = adapted } };
+        return .{ .prefix_end = core_start, .tail = .{ .depth = depth, .lora_end = lora_end } };
     }
 
     pub fn next(pf: *Prefill) ?Span {
@@ -104,7 +109,7 @@ pub const Prefill = struct {
 test "loop: prefill every layer, pass, ring, LoRA and gather site at depths 1 through 3" {
     const t = std.testing;
     for (1..4) |depth| for ([_]bool{ false, true }) |adapted| {
-        var pf = Prefill.init(layers, depth, adapted);
+        var pf = Prefill.init(layers, depth, if (adapted) layers else null);
         var count: usize = 0;
         var last: Pass = .{};
         while (pf.next()) |span| {
@@ -119,7 +124,7 @@ test "loop: prefill every layer, pass, ring, LoRA and gather site at depths 1 th
                 try t.expectEqual(pass, span.pass.id);
                 try t.expectEqual(if (core) pass else 0, span.pass.ring);
                 try t.expectEqual(if (core and pass > 0) layer - 24 else layer, span.pass.ringLayer(li));
-                try t.expectEqual(adapted and pass > 0, span.pass.lora);
+                try t.expectEqual(adapted and pass > 0, span.pass.loraIndex(li) != null);
                 for ([_]coll.Phase{ .prompt_attn, .prompt_moe }) |phase| {
                     try t.expectEqual(coll.Site.at(phase, layer + 256 * pass), span.pass.site(phase, li));
                 }
@@ -151,7 +156,7 @@ const Trace = struct {
             .pass = span.pass.id,
             .ring = span.pass.ring,
             .ring_layer = if (has_ring) span.pass.ringLayer(layer) else null,
-            .lora = span.pass.lora and has_ring,
+            .lora = has_ring and span.pass.loraIndex(layer) != null,
             .site = span.pass.site(phase, layer),
         };
         t.len += 1;
@@ -244,8 +249,8 @@ test "loop: prefill and decode take each DSpark tap once, in coda order" {
     const t = std.testing;
     const taps = [_]u16{ 37, 38, 39 };
     for (2..4) |depth| {
-        var pf = Prefill.init(layers, depth, true);
-        var tail: Tail = .{ .depth = depth, .adapted = true };
+        var pf = Prefill.init(layers, depth, 38);
+        var tail: Tail = .{ .depth = depth, .lora_end = 38 };
         var prefill_count: usize = 0;
         var decode_count: usize = 0;
         while (pf.next()) |span| for (span.lo..span.hi) |li| {
@@ -280,11 +285,12 @@ test "loop: R5-A decode LoRA mask by layer and pass at depths one through three"
         .{ 0, 0x0fff, 0xffff },
     };
     for (expected, 1..) |want, depth| {
-        var tail: Tail = .{ .depth = depth, .adapted = true };
+        var tail: Tail = .{ .depth = depth, .lora_end = layers };
         var got: [3]u16 = @splat(0);
         while (tail.next()) |span| {
-            if (!span.pass.lora) continue;
-            for (span.lo..span.hi) |layer| got[span.pass.id] |= @as(u16, 1) << @intCast(layer - core_start);
+            for (span.lo..span.hi) |layer| if (span.pass.loraIndex(layer)) |i| {
+                got[span.pass.id] |= @as(u16, 1) << @intCast(i);
+            };
         }
         try std.testing.expectEqual(want, got);
     }
@@ -296,7 +302,7 @@ test "loop: only adapted shared visits compact a normally fused table" {
     for (masks, 1..) |mask, depth| for ([_]bool{ false, true }) |adapted| {
         const stock: SharedRoute = .{ .id = 384, .slots = 7, .lora_index = null };
         for (0..core_start) |l| try t.expectEqualDeep(stock, SharedRoute.forDecode(.{}, l, 385, 7, false));
-        var tail: Tail = .{ .depth = depth, .adapted = adapted };
+        var tail: Tail = .{ .depth = depth, .lora_end = if (adapted) layers else null };
         while (tail.next()) |span| for (span.lo..span.hi) |l| {
             const active = adapted and (mask[span.pass.id] >> @intCast(l - core_start)) & 1 == 1;
             const want = if (active) SharedRoute{ .id = 384, .slots = 6, .lora_index = l - core_start } else stock;
@@ -304,4 +310,33 @@ test "loop: only adapted shared visits compact a normally fused table" {
             try t.expectEqualDeep(SharedRoute{ .id = 384, .slots = 6, .lora_index = want.lora_index }, SharedRoute.forDecode(span.pass, l, 384, 7, true));
         };
     };
+}
+
+test "loop: v4.1 keeps a single four-layer coda but hooks only layers 36 and 37" {
+    const t = std.testing;
+    for (2..4) |depth| {
+        var pf = Prefill.init(layers, depth, 38);
+        _ = pf.next().?;
+        var tail: Tail = .{ .depth = depth, .lora_end = 38 };
+        for (0..depth + 1) |i| {
+            const decode = tail.next().?;
+            const prefill = pf.next().?;
+            try t.expectEqualDeep(decode, prefill);
+            const coda = i == depth;
+            const pass = if (coda) depth - 1 else i;
+            try t.expectEqual(if (coda) @as(usize, 36) else 24, decode.lo);
+            try t.expectEqual(if (coda) @as(usize, 40) else 36, decode.hi);
+            try t.expectEqual(if (coda) 0 else pass, decode.pass.ring);
+            for (decode.lo..decode.hi) |li| {
+                const want: ?usize = if (i > 0 and li <= 37) li - 24 else null;
+                try t.expectEqual(want, prefill.pass.loraIndex(li));
+                const route = SharedRoute.forDecode(decode.pass, li, 385, 7, false);
+                try t.expectEqual(want, route.lora_index);
+                try t.expectEqual(if (want == null) @as(usize, 7) else 6, route.slots);
+                try t.expectEqual(coll.Site.at(.round_attn, li + 256 * pass), decode.pass.site(.round_attn, li));
+                try t.expectEqual(if (decode.pass.ring == 0) li else li - 24, decode.pass.ringLayer(li));
+            }
+        }
+        try t.expect(tail.next() == null and pf.next() == null);
+    }
 }

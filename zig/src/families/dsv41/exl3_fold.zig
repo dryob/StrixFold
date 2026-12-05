@@ -31,16 +31,17 @@ test "loop: only adapted decode visits change the EXL3 epilogue parameters" {
     const expected = [3][3]u16{ .{ 0, 0, 0 }, .{ 0, 0xffff, 0 }, .{ 0, 0x0fff, 0xffff } };
     for (expected, 1..) |masks, depth| {
         for ([_]bool{ false, true }) |has_adapter| {
-            var tail: schedule.Tail = .{ .depth = depth, .adapted = has_adapter };
+            var tail: schedule.Tail = .{ .depth = depth, .lora_end = if (has_adapter) schedule.layers else null };
             while (tail.next()) |span| {
                 for (span.lo..span.hi) |layer| {
                     const bit = @as(u16, 1) << @intCast(layer - schedule.core_start);
                     const unfold = has_adapter and masks[span.pass.id] & bit != 0;
-                    try t.expectEqualDeep(if (unfold) null else @as(?RopeOut, q), q.forDecode(span.pass.lora));
+                    const adapted = span.pass.loraIndex(layer) != null;
+                    try t.expectEqualDeep(if (unfold) null else @as(?RopeOut, q), q.forDecode(adapted));
                     for (0..4) |g| {
                         const wo: RotOut = .{ .suh = 0x4000, .xh = 0x5000, .ldr = 4096, .off = @intCast(g * 1024) };
-                        try t.expectEqualDeep(if (unfold) null else @as(?RotOut, wo), wo.forDecode(false, span.pass.lora));
-                        try t.expectEqual(@as(?RotOut, null), wo.forDecode(true, span.pass.lora));
+                        try t.expectEqualDeep(if (unfold) null else @as(?RotOut, wo), wo.forDecode(false, adapted));
+                        try t.expectEqual(@as(?RotOut, null), wo.forDecode(true, adapted));
                     }
                 }
             }

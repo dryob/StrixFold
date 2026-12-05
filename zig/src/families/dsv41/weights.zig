@@ -175,7 +175,7 @@ const Loader = struct {
     src: Source,
     w: *Weights,
     edits: ?*const edit_mod.File = null, // the blocks' edits (load's `edits`)
-    loop_shared: bool = false,
+    loop_lora_end: ?usize = null,
     host: std.ArrayList(u8) = .empty,
     aux: std.ArrayList(u8) = .empty,
     // A layer's expert entries read whole: experts() visits them out of file order, which defeats kernel readahead.
@@ -553,7 +553,7 @@ const Loader = struct {
         if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
         const shared_alone = dense_w2 or w2_edit != null;
         lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone);
-        const loop_layer = L.loop_shared and i >= schedule.core_start and i < schedule.layers;
+        const loop_layer = i >= schedule.core_start and i < (L.loop_lora_end orelse schedule.core_start);
         if (shared_alone or loop_layer) {
             var pb: [256]u8 = undefined;
             const shared: SharedFfn = .{
@@ -596,15 +596,15 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
 pub const LoadOptions = struct {
     dspark: bool,
     edits: ?*const edit_mod.File,
-    loop_shared: bool = false,
+    loop_lora_end: ?usize = null,
 };
 
 pub fn loadWithOptions(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, opts: LoadOptions) !Weights {
-    if (opts.loop_shared and (gpu.backend != .hip or s.world != 2 or s.pair != null or c.layers != schedule.layers))
+    if (opts.loop_lora_end != null and (gpu.backend != .hip or s.world != 2 or s.pair != null or c.layers != schedule.layers))
         return error.BadLoopLayout;
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = opts.edits, .loop_shared = opts.loop_shared };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = opts.edits, .loop_lora_end = opts.loop_lora_end };
     defer L.deinit();
     w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);

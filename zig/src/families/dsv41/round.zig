@@ -628,12 +628,13 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // Stock, zero mode and core pass 0 retain the base projections byte for byte.
     // Active wq_a/wkv weights and BF16 input rows are replicated, not gathered.
-    const adapter: ?*const loop_gpu.Decode = if (gpu.backend == .hip and pass.lora) blk: {
+    const lora_index = pass.loraIndex(li);
+    const adapter: ?*const loop_gpu.Decode = if (gpu.backend == .hip and lora_index != null) blk: {
         const b = if (rd.loop_buf) |*buf| buf else return error.MissingLoopBuffers;
         break :blk if (b.adapter) |*open| open else return error.MissingLoopAdapter;
     } else null;
     if (gpu.backend == .hip) if (adapter) |a| {
-        const lora = &a.attention[li - schedule.core_start];
+        const lora = &a.attention[lora_index.?];
         const kernel = rd.loop_buf.?.kernels.lora_add;
         try lora.wq_a.add(kernel, e.s, R, rd.x, rd.qa, a.scale, false);
         try lora.wkv.add(kernel, e.s, R, rd.x, rd.ykv, a.scale, false);
@@ -665,7 +666,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         // hooked_wq_b_proj adds to q before RoPE, from wq_b's post-q-RMSNorm
         // latent (rd.qr), not the pre-norm rd.qa or the EXL3-rotated rd.xhq.
         if (gpu.backend == .hip) if (adapter) |a| {
-            const lora = &a.attention[li - schedule.core_start];
+            const lora = &a.attention[lora_index.?];
             try lora.wq_b.add(rd.loop_buf.?.kernels.lora_add, e.s, R, rd.qr, rd.q, a.scale, false);
             try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
         };
@@ -826,7 +827,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     // as row-major BF16. Only XH (rd.xhwo) has the additional EXL3 rotation
     // and FP16 conversion. Each group is a contiguous span of local heads.
     if (gpu.backend == .hip) if (adapter) |a| {
-        const lora = &a.attention[li - schedule.core_start];
+        const lora = &a.attention[lora_index.?];
         try lora.wo_a.add(rd.loop_buf.?.kernels.wo_a, e.s, R, rd.o, rd.u, a.scale);
     };
     try rd.mark(e, .a_woa);
@@ -846,7 +847,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     // This rank owns the matching rows of A; B is replicated. Add to
     // the FP32 partial before the existing gather.
     if (gpu.backend == .hip) if (adapter) |a| {
-        const lora = &a.attention[li - schedule.core_start];
+        const lora = &a.attention[lora_index.?];
         try lora.wo_b.add(rd.loop_buf.?.kernels.lora_add, e.s, R, rd.u, rd.attnOut(e), a.scale, true);
     };
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
@@ -1155,6 +1156,10 @@ pub const LoopBuffers = if (gpu.backend == .hip) struct {
     kernels: hip_load.LoopKernels,
     adapter: ?loop_gpu.Decode,
 
+    pub fn loraEnd(b: *const LoopBuffers) ?usize {
+        return if (b.adapter) |adapter| adapter.lora_end else null;
+    }
+
     pub fn entrySlot(b: *const LoopBuffers, pass: usize) loop_gpu.Entry {
         // The kernel bit-copies the anchor when both gates are zero; A/B are unused.
         return if (b.adapter) |*adapter| adapter.entry[pass - 1] else .{
@@ -1162,7 +1167,7 @@ pub const LoopBuffers = if (gpu.backend == .hip) struct {
         };
     }
 
-    pub fn init(e: *const Engine, a: *prompt.Arena, kernels: hip_load.LoopKernels, cfg: loop.Runtime, bundle: ?*const loop.Bundle, split: plan.Split) !LoopBuffers {
+    pub fn init(e: *const Engine, a: *prompt.Arena, host: std.mem.Allocator, kernels: hip_load.LoopKernels, cfg: loop.Runtime, bundle: ?*const loop.Bundle, split: plan.Split) !LoopBuffers {
         const width = @as(usize, e.c.hc) * e.c.hidden;
         const h_bytes = e.round_rows * width * 2;
         if (!cfg.zero and bundle == null) return error.MissingLoopAdapter;
@@ -1175,7 +1180,7 @@ pub const LoopBuffers = if (gpu.backend == .hip) struct {
             .cd_ref = if (cfg.omega != 0) try a.take(h_bytes) else null,
             .kernels = kernels,
             // Zero mode has no bundle and takes the same allocations and fills as before.
-            .adapter = if (bundle) |weights_bundle| try loop_gpu.Decode.upload(e, a, weights_bundle, split) else null,
+            .adapter = if (bundle) |weights_bundle| try loop_gpu.Decode.upload(e, a, host, weights_bundle, split) else null,
         };
     }
 } else void;
@@ -1190,7 +1195,7 @@ fn loopTail(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, r
     const launch: gpu.Config = .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = hip_load.LoopKernels.block } };
     try gpu.copyD2DAsync(e.d, e.s.handle, b.anchor_h, cy.h, h_bytes);
     try gpu.copyD2DAsync(e.d, e.s.handle, b.anchor_pre, cy.pre, pre_bytes);
-    var tail: schedule.Tail = .{ .depth = lp.cfg.depth, .adapted = b.adapter != null };
+    var tail: schedule.Tail = .{ .depth = lp.cfg.depth, .lora_end = b.loraEnd() };
     while (tail.next()) |span| {
         const is_core = span.lo == schedule.core_start;
         if (is_core and span.pass.id != 0) {

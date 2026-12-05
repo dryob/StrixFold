@@ -1,6 +1,7 @@
-//! Host-side admission for the R5-A@300 sushi export on DSV41 TP2.
+//! Host-side admission for sushi loop exports on DSV41 TP2.
 const std = @import("std");
 const st = @import("core").safetensors;
+const schedule = @import("loop_schedule.zig");
 
 const tp_size = 2;
 const hidden = 5120;
@@ -11,8 +12,7 @@ const q_heads = 64;
 const o_groups = 8;
 const o_lora = 1024;
 const shared_inter = 2304;
-const core_range = [2]usize{ 24, 36 };
-const coda_layers = [4]usize{ 36, 37, 38, 39 };
+const core_range = [2]usize{ schedule.core_start, schedule.core_end };
 pub const trained_passes = 3;
 const entry_rank = 128;
 const lora_rank = 16;
@@ -157,26 +157,39 @@ test "loop: serving admits eager TP2 HIP with drafts, but rejects graphs and spl
 }
 
 pub const Manifest = struct {
-    core: [2]usize,
-    coda: [4]usize,
-    passes: usize,
-    hidden: usize,
-    hc_mult: usize,
-    entry_rank: usize,
-    lora_rank: usize,
+    /// Exclusive end of the contiguous LoRA inventory starting at core_start.
+    lora_end: usize,
     lora_scale: f32,
-    control: bool = false,
+
+    const Json = struct {
+        core: [2]usize,
+        coda: []const usize,
+        passes: usize,
+        hidden: usize,
+        hc_mult: usize,
+        entry_rank: usize,
+        lora_rank: usize,
+        lora_scale: f32,
+        control: bool = false,
+        coda_lora_layers: usize = schedule.layers - schedule.core_end,
+        delta_rms_match: bool = false,
+    };
 
     fn parse(a: std.mem.Allocator, bytes: []const u8) !Manifest {
-        const parsed = try std.json.parseFromSlice(Manifest, a, bytes, .{ .ignore_unknown_fields = true });
+        const parsed = try std.json.parseFromSlice(Json, a, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const m = parsed.value;
-        if (!std.mem.eql(usize, &m.core, &core_range) or !std.mem.eql(usize, &m.coda, &coda_layers) or
+        if (!std.mem.eql(usize, &m.core, &core_range) or
             m.passes != trained_passes or m.hidden != hidden or m.hc_mult != hc_mult or
             m.entry_rank != entry_rank or m.lora_rank != lora_rank or
             !std.math.isFinite(m.lora_scale) or m.lora_scale <= 0 or m.control)
             return error.BadLoopManifest;
-        return m;
+        if (m.coda.len == 0 or m.coda.len > schedule.layers - schedule.core_end) return error.BadLoopManifest;
+        for (m.coda, schedule.core_end..) |layer, want| if (layer != want) return error.BadLoopManifest;
+        if (m.coda_lora_layers != m.coda.len) return error.BadLoopCodaLoraLayers;
+        // delta_rms_match requires different LoRA numerics; the kernels do not implement it.
+        if (m.delta_rms_match) return error.LoopDeltaRmsMatchNotImplemented;
+        return .{ .lora_end = schedule.core_end + m.coda.len, .lora_scale = m.lora_scale };
     }
 };
 
@@ -228,7 +241,7 @@ const Spec = struct {
     group: ?usize = null,
 };
 
-fn specs(a: std.mem.Allocator, part: Part) ![]const Spec {
+fn specs(a: std.mem.Allocator, part: Part, manifest: Manifest) ![]const Spec {
     var out: std.ArrayList(Spec) = .empty;
     if (part == .entry) {
         for (1..trained_passes) |pass| for (entry_parts) |field| {
@@ -238,8 +251,7 @@ fn specs(a: std.mem.Allocator, part: Part) ![]const Spec {
             });
         };
     } else {
-        const end = coda_layers[coda_layers.len - 1] + 1;
-        const span = if (part == .core) core_range else [2]usize{ core_range[1], end };
+        const span = if (part == .core) core_range else [2]usize{ schedule.core_end, manifest.lora_end };
         for (span[0]..span[1]) |layer| {
             for (targets) |t| try addPair(a, &out, layer, t, null);
             for (0..o_groups) |group| {
@@ -322,7 +334,7 @@ const Index = struct {
     header: []const u8,
     tensors: []const Indexed,
 
-    fn open(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, part: Part) !Index {
+    fn open(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, part: Part, manifest: Manifest) !Index {
         const file = try dir.openFile(io, part.path(), .{});
         errdefer file.close(io);
         const len = std.math.cast(usize, try file.length(io)) orelse return error.BadSafetensors;
@@ -336,7 +348,7 @@ const Index = struct {
         if (try file.readPositionalAll(io, header, prefix.len) != header.len) return error.BadSafetensors;
         const data_start = prefix.len + header.len;
         const names = try st.parseHeader(a, header, len - data_start);
-        const expected = try specs(a, part);
+        const expected = try specs(a, part, manifest);
         const tensors = try a.alloc(Indexed, expected.len);
         for (expected, tensors) |s, *dest| {
             const e = names.get(s.name) orelse return error.MissingLoopTensor;
@@ -394,7 +406,7 @@ pub const Bundle = struct {
         defer for (indexes[0..opened]) |index| index.file.close(io);
         var largest: usize = 0;
         for (parts, &indexes) |part, *index| {
-            index.* = try Index.open(a, io, dir, part);
+            index.* = try Index.open(a, io, dir, part, manifest);
             opened += 1;
             for (index.tensors) |t| largest = @max(largest, t.size);
         }
@@ -407,6 +419,7 @@ pub const Bundle = struct {
         var json_len: [8]u8 = undefined;
         std.mem.writeInt(u64, &json_len, json.len, .little);
         hash.update(&json_len);
+        // Bind the exact ordered coda layer list as part of the raw manifest bytes.
         hash.update(json);
         var tensors: std.StringHashMapUnmanaged(Tensor) = .empty;
         for (indexes) |index| {
@@ -691,7 +704,7 @@ test "loop: missing, wrong-shape, wrong-dtype and overlapping tensors are refuse
     const faults = [_]fixture.Fault{ .missing, .shape, .dtype, .overlap };
     const errors = [_]anyerror{ error.MissingLoopTensor, error.BadLoopShape, error.BadLoopDType, error.BadSafetensors };
     for (faults, errors) |fault, err| {
-        try fixture.write(tmp.dir, .coda, fault, true);
+        try fixture.write(tmp.dir, .coda, fault, true, 40);
         try expect.expectError(err, Bundle.open(expect.allocator, expect.io, cfg, 0));
     }
     try expect.expectError(error.BadLoopRank, Bundle.open(expect.allocator, expect.io, cfg, 2));
@@ -703,6 +716,87 @@ test "loop: missing, wrong-shape, wrong-dtype and overlapping tensors are refuse
     ;
     try tmp.dir.writeFile(expect.io, .{ .sub_path = "loop.json", .data = bad_manifest });
     try expect.expectError(error.BadLoopManifest, Bundle.open(expect.allocator, expect.io, cfg, 0));
+}
+
+test "loop: v4.1 coda prefix requires only the declared tensors" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture.setup(tmp.dir, true);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "loop.json", .data = fixture.v41_manifest });
+    var root_buf: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const cfg: Runtime = .{ .dir = root, .depth = 2 };
+    // The R5-A file is still present. Admission must reach inventory validation.
+    try t.expectError(error.UnexpectedLoopTensor, Bundle.open(t.allocator, t.io, cfg, 0));
+    try fixture.write(tmp.dir, .coda, .none, true, 37);
+    try t.expectError(error.MissingLoopTensor, Bundle.open(t.allocator, t.io, cfg, 0));
+}
+
+test "loop: invalid coda prefixes, inconsistent counts and delta RMS match are refused" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const cfg: Runtime = .{ .dir = root, .depth = 2 };
+    const cases = [_]struct { coda: []const u8, extra: []const u8 = "", want: anyerror }{
+        .{ .coda = "36,37", .extra = ",\"coda_lora_layers\":3", .want = error.BadLoopCodaLoraLayers },
+        .{ .coda = "36,37", .want = error.BadLoopCodaLoraLayers },
+        .{ .coda = "36,38", .extra = ",\"coda_lora_layers\":2", .want = error.BadLoopManifest },
+        .{ .coda = "35,36", .extra = ",\"coda_lora_layers\":2", .want = error.BadLoopManifest },
+        .{ .coda = "36,37,38,39,40", .extra = ",\"coda_lora_layers\":5", .want = error.BadLoopManifest },
+        .{ .coda = "", .extra = ",\"coda_lora_layers\":0", .want = error.BadLoopManifest },
+        .{ .coda = "36,37", .extra = ",\"coda_lora_layers\":2,\"delta_rms_match\":true", .want = error.LoopDeltaRmsMatchNotImplemented },
+    };
+    for (cases) |case| {
+        var buf: [512]u8 = undefined;
+        const json = try std.fmt.bufPrint(&buf,
+            \\{{"core":[24,36],"coda":[{s}],"passes":3,"hidden":5120,"hc_mult":4,
+            \\ "entry_rank":128,"lora_rank":16,"lora_scale":2.0{s}}}
+        , .{ case.coda, case.extra });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "loop.json", .data = json });
+        try t.expectError(case.want, Bundle.open(t.allocator, t.io, cfg, 0));
+    }
+}
+
+test "loop: v4.1 reassembles 60 coda tensors across TP2 and rejects the R5-A peer" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture.setup(tmp.dir, true);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "loop.json", .data = fixture.v41_manifest });
+    try fixture.write(tmp.dir, .coda, .none, false, 38);
+    var root_buf: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const cfg: Runtime = .{ .dir = root, .depth = 2, .omega = 0.3 };
+    var r0 = (try Bundle.open(t.allocator, t.io, cfg, 0)).?;
+    defer r0.close();
+    var r1 = (try Bundle.open(t.allocator, t.io, cfg, 1)).?;
+    defer r1.close();
+    for ([_]*const Bundle{ &r0, &r1 }) |rank| {
+        try t.expectEqual(@as(usize, 38), rank.manifest.lora_end);
+        try t.expectEqual(@as(usize, 316), rank.tensors.count());
+        for (38..40) |li| try t.expectError(error.MissingLoopTensor, rank.decodeLora(li, .wkv, .a));
+    }
+    var path_buf: [192]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ root, fixture.File.coda.path() });
+    var original = try st.File.open(t.allocator, t.io, path);
+    defer original.close(t.io);
+    try t.expectEqual(@as(usize, 60), original.names.count());
+    for (original.names.keys()) |name| {
+        try checkReassembly(name, original.get(name).?, r0.tensors.get(name), r1.tensors.get(name));
+    }
+
+    var buf0: [80]u8 = undefined;
+    var buf1: [80]u8 = undefined;
+    const hello = try handshake(&r0, &buf0);
+    try t.expectEqual(r0.sha256, r1.sha256);
+    try requirePeer(hello, try handshake(&r1, &buf1));
+    const want = try std.fmt.bufPrint(&buf1, " loop={s},2,3e99999a,prev", .{r0.sha256[0..16]});
+    try t.expectEqualStrings(want, hello);
+    // Same runtime settings, but the identity of the four-layer fixture above.
+    try t.expectError(error.LoopHandshakeMismatch, requirePeer(hello, " loop=4187f6040f179047,2,3e99999a,prev"));
 }
 
 test "loop: pad before slicing on rows and columns" {

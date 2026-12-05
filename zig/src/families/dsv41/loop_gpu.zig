@@ -103,13 +103,22 @@ pub const Shared = struct { w1: Lora, w3: Lora, w2: Lora };
 
 pub const Decode = struct {
     entry: [loop.trained_passes - 1]Entry, // pass p uses slot p - 1
-    attention: [schedule.layers - schedule.core_start]Attention,
-    shared: [schedule.layers - schedule.core_start]Shared,
+    attention: []const Attention,
+    shared: []const Shared,
+    lora_end: usize,
     scale: f32,
 
-    pub fn upload(e: *const prompt.Engine, arena: *prompt.Arena, bundle: *const loop.Bundle, split: plan.Split) !Decode {
-        var result: Decode = undefined;
-        result.scale = bundle.manifest.lora_scale;
+    pub fn upload(e: *const prompt.Engine, arena: *prompt.Arena, host: std.mem.Allocator, bundle: *const loop.Bundle, split: plan.Split) !Decode {
+        const end = bundle.manifest.lora_end;
+        const attention = try host.alloc(Attention, end - schedule.core_start);
+        const shared_layers = try host.alloc(Shared, attention.len);
+        var result: Decode = .{
+            .entry = undefined,
+            .attention = attention,
+            .shared = shared_layers,
+            .lora_end = end,
+            .scale = bundle.manifest.lora_scale,
+        };
         const q_start, const q_end = split.wqB(e.c.*);
         const wo_groups = split.woAGroups(e.c.*);
         for (&result.entry, 1..) |*slot, p| slot.* = .{
@@ -118,7 +127,7 @@ pub const Decode = struct {
             .gm = try uploadTensor(e, arena, try bundle.entry(p, .gm)),
             .gs = try uploadTensor(e, arena, try bundle.entry(p, .gs)),
         };
-        for (&result.attention, &result.shared, schedule.core_start..) |*attn, *shared, li| {
+        for (attention, shared_layers, schedule.core_start..) |*attn, *shared, li| {
             const lay = &e.w.layers[li];
             const uw = @as(usize, lay.groups) * lay.wo_a[0].n;
             if (lay.wo_b.k != uw or lay.wo_b.n != e.c.hidden or lay.wkv.n != e.c.head_dim) return error.BadLoopLayout;

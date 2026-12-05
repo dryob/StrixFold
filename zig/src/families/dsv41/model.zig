@@ -407,7 +407,7 @@ pub const Model = struct {
         m.w = try weights.loadWithOptions(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, .{
             .dspark = o.drafts,
             .edits = if (edits) |*x| x else null,
-            .loop_shared = loop_bundle != null,
+            .loop_lora_end = if (loop_bundle) |bundle| bundle.manifest.lora_end else null,
         });
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
@@ -576,7 +576,7 @@ pub const Model = struct {
                 r.* = try m.arena.take(bytes);
                 try gpu.fill8Async(d, m.stream.handle, r.*, 0, bytes);
             }
-            m.rd.loop_buf = try round.LoopBuffers.init(&m.eng, &m.arena, kernels, loop_cfg, if (loop_bundle) |*bundle| bundle else null, sp);
+            m.rd.loop_buf = try round.LoopBuffers.init(&m.eng, &m.arena, a, kernels, loop_cfg, if (loop_bundle) |*bundle| bundle else null, sp);
             const streams = m.ch.cap * c.hc;
             const h_bytes = streams * c.hidden * 2;
             m.prefill_loop = .{
@@ -1081,7 +1081,8 @@ pub const Model = struct {
             }
         }
         // At depth one this is the original full layer loop, including its replay cut.
-        var visits = loop_schedule.Prefill.init(c.layers, m.loop_cfg.depth, !m.loop_cfg.zero);
+        const lora_end = if (gpu.backend == .hip and m.loop_cfg.depth > 1) m.rd.loop_buf.?.loraEnd() else null;
+        var visits = loop_schedule.Prefill.init(c.layers, m.loop_cfg.depth, lora_end);
         const prefix = visits.next().?;
         for (prefix.lo..prefix.hi) |li| {
             if (m.bounded_replay and li == c.layers / 2) {
@@ -1207,8 +1208,8 @@ pub const Model = struct {
             for (span.lo..span.hi) |li| {
                 const ring = if (visit.ring == 0) m.ring_view[li] else
                     m.loop_rings[(visit.ring - 1) * loop_schedule.core_layers + visit.ringLayer(li)] + m.fill_slot * rb;
-                const hook: ?prompt.LoopHooks = if (visit.lora) .{
-                    .kernels = &device.kernels, .adapter = &device.adapter.?, .layer = li - loop_schedule.core_start,
+                const hook: ?prompt.LoopHooks = if (visit.loraIndex(li)) |index| .{
+                    .kernels = &device.kernels, .adapter = &device.adapter.?, .layer = index,
                 } else null;
                 if (!(is_core and visit.id == 0 and li == span.lo)) {
                     if (li == span.lo and !ch.pending) {
