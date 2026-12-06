@@ -274,14 +274,14 @@ pub const Model = struct {
         if (o.prefetch and gpu.backend != .hip and !gpu.features.l2_prefetch) return error.NoL2Prefetch;
         if (o.modalities == .text_image and !gpu.features.vision) return error.VisionUnsupported;
         if (o.image_rows < image_rows_min or o.image_rows > image_rows_max) return error.BadImageTokens;
-        const loop_cfg = try loop.Runtime.fromEnv();
+        var loop_cfg = try loop.Runtime.fromEnv();
         try loop_cfg.checkDecode();
         const split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
         const replay_setting = if (std.c.getenv("TF_DS_PREFILL_BOUNDED_REPLAY")) |v| std.mem.span(v) else null;
-        const bounded_replay = try loop_cfg.checkServing(o, gpu.backend == .hip, replay_setting, split_min);
-        // Stock and zero-adapter startup never look at the adapter directory.
         var loop_bundle = try loop.Bundle.open(gpa, io, loop_cfg, o.rank);
         defer if (loop_bundle) |*bundle| bundle.close();
+        if (loop_bundle) |bundle| loop_cfg.control = bundle.control;
+        const bounded_replay = try loop_cfg.checkServing(o, gpu.backend == .hip, replay_setting, split_min);
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;
@@ -355,9 +355,10 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
+        if (loop_cfg.active() and (c.layers != loop_schedule.layers or c.hidden != 5120 or c.hc != 4))
+            return error.BadLoopLayout;
         if (loop_cfg.depth > 1) {
-            if (c.layers != loop_schedule.layers or c.hidden != 5120 or c.hc != 4 or
-                !c.index_sources.has(loop_schedule.core_start) or c.candidate_source >= loop_schedule.core_start)
+            if (!c.index_sources.has(loop_schedule.core_start) or c.candidate_source >= loop_schedule.core_start)
                 return error.BadLoopLayout;
             for (c.engram_layers.slice()) |l| if (l >= loop_schedule.core_start) return error.BadLoopLayout;
             // Per-pass cache state is only the SWA ring. No core layer may write shared compressed rows or taps.
@@ -382,7 +383,7 @@ pub const Model = struct {
         }
         errdefer if (gpu.backend == .hip) m.kit.deinit();
         // Bind only for loop mode; stock startup still works with pre-loop kits.
-        const loop_kernels = if (gpu.backend == .hip and loop_cfg.depth > 1)
+        const loop_kernels = if (gpu.backend == .hip and loop_cfg.active())
             try hip_load.loop(m.kit) orelse return error.MissingLoopKernels
         else null;
 
@@ -570,20 +571,24 @@ pub const Model = struct {
         // Dense-only standalone packs do not otherwise need an FP32 down temporary.
         if (loop_bundle != null and m.rd.sh_y == 0) m.rd.sh_y = try m.arena.take(m.eng.round_rows * c.hidden * @sizeOf(f32));
         if (gpu.backend == .hip) if (loop_kernels) |kernels| {
-            const bytes = m.streams * m.eng.ringBytes();
-            m.loop_rings = try a.alloc(u64, (loop_cfg.depth - 1) * loop_schedule.core_layers);
-            for (m.loop_rings) |*r| {
-                r.* = try m.arena.take(bytes);
-                try gpu.fill8Async(d, m.stream.handle, r.*, 0, bytes);
+            if (loop_cfg.depth > 1) {
+                const bytes = m.streams * m.eng.ringBytes();
+                m.loop_rings = try a.alloc(u64, (loop_cfg.depth - 1) * loop_schedule.core_layers);
+                for (m.loop_rings) |*r| {
+                    r.* = try m.arena.take(bytes);
+                    try gpu.fill8Async(d, m.stream.handle, r.*, 0, bytes);
+                }
             }
             m.rd.loop_buf = try round.LoopBuffers.init(&m.eng, &m.arena, a, kernels, loop_cfg, if (loop_bundle) |*bundle| bundle else null, sp);
-            const streams = m.ch.cap * c.hc;
-            const h_bytes = streams * c.hidden * 2;
-            m.prefill_loop = .{
-                .anchor_h = try m.arena.take(h_bytes),
-                .anchor_pre = try m.arena.take(streams * 4),
-                .cd_ref = if (loop_cfg.omega != 0) try m.arena.take(h_bytes) else null,
-            };
+            if (loop_cfg.depth > 1) {
+                const streams = m.ch.cap * c.hc;
+                const h_bytes = streams * c.hidden * 2;
+                m.prefill_loop = .{
+                    .anchor_h = try m.arena.take(h_bytes),
+                    .anchor_pre = try m.arena.take(streams * 4),
+                    .cd_ref = if (loop_cfg.omega != 0) try m.arena.take(h_bytes) else null,
+                };
+            }
         };
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
@@ -1080,8 +1085,8 @@ pub const Model = struct {
                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
             }
         }
-        // At depth one this is the original full layer loop, including its replay cut.
-        const lora_end = if (gpu.backend == .hip and m.loop_cfg.depth > 1) m.rd.loop_buf.?.loraEnd() else null;
+        // At depth one this is the original full layer traversal. Only control supplies hooks.
+        const lora_end = if (gpu.backend == .hip and m.loop_cfg.active()) m.rd.loop_buf.?.loraEnd() else null;
         var visits = loop_schedule.Prefill.init(c.layers, m.loop_cfg.depth, lora_end);
         const prefix = visits.next().?;
         for (prefix.lo..prefix.hi) |li| {
@@ -1130,13 +1135,14 @@ pub const Model = struct {
             // for bit, U52)
             if (taps) if (prefix.prefillTap(c.dspark_taps.slice(), li)) |j| try prompt.tap(e, ch, j);
             if (pt) |t| try t.mark(m.stream, .mix_attn);
-            try prompt.attention(e, ch, &m.view, &shared, li, m.ring_view[li], floor, kv_done != null and kv_done.? == li);
+            const hook = m.prefillLoopHook(prefix.pass, li);
+            try prompt.attentionWithLoop(e, ch, &m.view, &shared, li, m.ring_view[li], floor, kv_done != null and kv_done.? == li, hook);
             if (pt) |t| try t.mark(m.stream, .attn);
             try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
             if (pt) |t| try t.mark(m.stream, .gather_a);
             try prompt.ffnMixes(e, ch, li);
             if (pt) |t| try t.mark(m.stream, .mix_ffn);
-            try prompt.moe(e, ch, li);
+            try prompt.moeWithLoop(e, ch, li, hook);
             if (pt) |t| try t.mark(m.stream, .moe);
             try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
             if (pt) |t| try t.mark(m.stream, .gather_m);
@@ -1164,6 +1170,13 @@ pub const Model = struct {
             try t.finish();
         }
         return true;
+    }
+
+    fn prefillLoopHook(m: *const Model, visit: loop_schedule.Pass, layer: usize) ?prompt.LoopHooks {
+        if (gpu.backend != .hip) return null;
+        const index = visit.loraIndex(layer) orelse return null;
+        const device = &m.rd.loop_buf.?;
+        return .{ .kernels = &device.kernels, .adapter = &device.adapter.?, .layer = index };
     }
 
     fn fillLoopTail(m: *Model, visits: *loop_schedule.Prefill, shared: *prompt.Shared, taps: bool) !loop_schedule.Pass {
@@ -1208,9 +1221,7 @@ pub const Model = struct {
             for (span.lo..span.hi) |li| {
                 const ring = if (visit.ring == 0) m.ring_view[li] else
                     m.loop_rings[(visit.ring - 1) * loop_schedule.core_layers + visit.ringLayer(li)] + m.fill_slot * rb;
-                const hook: ?prompt.LoopHooks = if (visit.loraIndex(li)) |index| .{
-                    .kernels = &device.kernels, .adapter = &device.adapter.?, .layer = index,
-                } else null;
+                const hook = m.prefillLoopHook(visit, li);
                 if (!(is_core and visit.id == 0 and li == span.lo)) {
                     if (li == span.lo and !ch.pending) {
                         try prompt.attnMixesMaterialized(e, ch, li);
@@ -1476,7 +1487,9 @@ pub const Model = struct {
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        if (m.loop_cfg.depth == 1) {
+        if (m.loop_cfg.control) {
+            try round.forwardControl(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, rows, m.context_cap);
+        } else if (m.loop_cfg.depth == 1) {
             try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         } else {
             try round.forwardLoop(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, rows, m.context_cap, m.loop_cfg, m.loop_rings);

@@ -1078,11 +1078,18 @@ pub const Graphs = struct {
 /// hashed from `seq`, the whole sequence's ids through the rows'). With `graphs` each stretch runs as its graph and a
 /// probe sees only the round's end (its logits and taps).
 pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, context_cap: usize, probe: ?Probe, graphs: ?*Graphs) !void {
-    return forwardImpl(e, rd, ch, cs, rings, eh, seq, rows, context_cap, probe, graphs, null);
+    return forwardImpl(e, rd, ch, cs, rings, eh, seq, rows, context_cap, probe, graphs, null, .{});
+}
+
+pub fn forwardControl(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, rows: Rows, context_cap: usize) !void {
+    if (gpu.backend != .hip) return error.LoopNeedsHip;
+    const device = if (rd.loop_buf) |*buf| buf else return error.MissingLoopBuffers;
+    const end = device.loraEnd() orelse return error.MissingLoopAdapter;
+    return forwardImpl(e, rd, ch, cs, rings, eh, &.{}, rows, context_cap, null, null, null, .singlePass(end));
 }
 
 pub fn forwardLoop(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, rows: Rows, context_cap: usize, cfg: loop.Runtime, extra_rings: []const u64) !void {
-    return forwardImpl(e, rd, ch, cs, rings, eh, &.{}, rows, context_cap, null, null, .{ .cfg = cfg, .rings = extra_rings });
+    return forwardImpl(e, rd, ch, cs, rings, eh, &.{}, rows, context_cap, null, null, .{ .cfg = cfg, .rings = extra_rings }, .{});
 }
 
 const LoopDecode = struct {
@@ -1090,7 +1097,7 @@ const LoopDecode = struct {
     rings: []const u64, // pass-major, each pass holds only layers 24..35
 };
 
-fn forwardImpl(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, context_cap: usize, probe: ?Probe, graphs: ?*Graphs, decode: ?LoopDecode) !void {
+fn forwardImpl(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, context_cap: usize, probe: ?Probe, graphs: ?*Graphs, decode: ?LoopDecode, pass: schedule.Pass) !void {
     const w = e.w;
     const R = rows.ids.len;
     if (R == 0 or R > e.round_rows or rows.pos.len != R) return error.BadRound;
@@ -1106,7 +1113,7 @@ fn forwardImpl(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.has_cblk = false;
     rd.kk = 0;
     try setGlue(e, rd, rows);
-    var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
+    var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f, .pass = pass };
     // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
     // (its GPU time covers the reads), landed on the host before each Engram layer's stretch
     var ah: Ahead = .{};
@@ -1174,8 +1181,8 @@ pub const LoopBuffers = if (gpu.backend == .hip) struct {
         const zero_gate = if (cfg.zero) try a.take(width * 4) else 0;
         if (cfg.zero) try prompt.fill(e, zero_gate, 0, width * 4);
         return .{
-            .anchor_h = try a.take(h_bytes),
-            .anchor_pre = try a.take(e.round_rows * e.c.hc * 4),
+            .anchor_h = if (cfg.control) 0 else try a.take(h_bytes),
+            .anchor_pre = if (cfg.control) 0 else try a.take(e.round_rows * e.c.hc * 4),
             .zero_gate = zero_gate,
             .cd_ref = if (cfg.omega != 0) try a.take(h_bytes) else null,
             .kernels = kernels,

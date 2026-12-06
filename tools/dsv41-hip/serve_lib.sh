@@ -241,7 +241,7 @@ serve_env() {
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   # Both ranks use the same loop settings. Unset keys preserve the stock launch environment.
   local loop_key
-  for loop_key in LOOP_DIR LOOP_DEPTH LOOP_ZERO LOOP_CD_OMEGA LOOP_CD_REF; do
+  for loop_key in LOOP_DIR LOOP_DEPTH LOOP_CONTROL LOOP_ZERO LOOP_CD_OMEGA LOOP_CD_REF; do
     [ -n "${!loop_key:-}" ] && SERVE_ENV+=("TF_DS_$loop_key=${!loop_key}")
   done
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")

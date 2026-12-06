@@ -25,10 +25,12 @@ pub const Runtime = struct {
     omega: f32 = 0,
     ref: CdRef = .prev,
     zero: bool = false,
+    control: bool = false,
 
     pub const Keys = struct {
         LOOP_DIR: ?[]const u8 = null,
         LOOP_DEPTH: ?[]const u8 = null,
+        LOOP_CONTROL: ?[]const u8 = null,
         LOOP_ZERO: ?[]const u8 = null,
         LOOP_CD_OMEGA: ?[]const u8 = null,
         LOOP_CD_REF: ?[]const u8 = null,
@@ -45,6 +47,10 @@ pub const Runtime = struct {
             const v = trim(s);
             if (std.mem.eql(u8, v, "1")) cfg.zero = true else if (!std.mem.eql(u8, v, "0")) return error.BadLoopZero;
         }
+        if (keys.LOOP_CONTROL) |s| {
+            const v = trim(s);
+            if (std.mem.eql(u8, v, "1")) cfg.control = true else if (!std.mem.eql(u8, v, "0")) return error.BadLoopControl;
+        }
         try cfg.check();
         if (cfg.zero) cfg.omega = 0;
         return cfg;
@@ -54,6 +60,7 @@ pub const Runtime = struct {
         return parse(.{
             .LOOP_DIR = env("TF_DS_LOOP_DIR"),
             .LOOP_DEPTH = env("TF_DS_LOOP_DEPTH"),
+            .LOOP_CONTROL = env("TF_DS_LOOP_CONTROL"),
             .LOOP_ZERO = env("TF_DS_LOOP_ZERO"),
             .LOOP_CD_OMEGA = env("TF_DS_LOOP_CD_OMEGA"),
             .LOOP_CD_REF = env("TF_DS_LOOP_CD_REF"),
@@ -72,6 +79,10 @@ pub const Runtime = struct {
         if (cfg.zero and cfg.omega != 0) return error.BadLoopOmega;
     }
 
+    pub fn active(cfg: Runtime) bool {
+        return cfg.depth > 1 or cfg.control;
+    }
+
     /// Unset preserves stock bounded replay, but loop prefill must visit every row.
     /// An explicit attempt to enable either incompatible path is a startup error.
     pub fn boundedReplay(cfg: Runtime, setting: ?[]const u8, split_min: usize) !bool {
@@ -79,19 +90,19 @@ pub const Runtime = struct {
             if (std.mem.eql(u8, value, "0")) break :blk false;
             if (std.mem.eql(u8, value, "1")) break :blk true;
             return error.BadBoundedReplaySetting;
-        } else cfg.depth == 1;
+        } else !cfg.active();
         if (!enabled and split_min != 0) {
-            if (cfg.depth > 1) return error.LoopNeedsNoPrefillSplit;
+            if (cfg.active()) return error.LoopNeedsNoPrefillSplit;
             return error.PrefillSplitNeedsBoundedReplay;
         }
-        if (cfg.depth > 1 and enabled) return error.LoopNeedsNoBoundedReplay;
+        if (cfg.active() and enabled) return error.LoopNeedsNoBoundedReplay;
         return enabled;
     }
 
     /// The loop-specific serving restrictions, before opening any ranks or allocating state.
     pub fn checkServing(cfg: Runtime, options: anytype, hip: bool, replay: ?[]const u8, split_min: usize) !bool {
         const bounded_replay = try cfg.boundedReplay(replay, split_min);
-        if (cfg.depth > 1) {
+        if (cfg.active()) {
             if (!hip or options.world != 2) return error.LoopNeedsHipTp2;
             if (options.graphs) return error.LoopNeedsEager;
             if (options.modalities != .text) return error.LoopNeedsText;
@@ -100,10 +111,10 @@ pub const Runtime = struct {
         return bounded_replay;
     }
 
-    /// Depth one retains the stock plan bytes, even if LOOP_ZERO was supplied.
+    /// Unadapted depth one retains the stock plan bytes, even with LOOP_ZERO.
     pub fn zeroHandshake(cfg: Runtime, buf: []u8) ![]const u8 {
         try cfg.checkDecode();
-        if (cfg.depth == 1) return "";
+        if (!cfg.active()) return "";
         if (!cfg.zero) return error.LoopAdapterRequiresHandshake;
         return std.fmt.bufPrint(buf, " loop=zero,{d},00000000,{s}", .{ cfg.depth, @tagName(cfg.ref) });
     }
@@ -116,6 +127,12 @@ pub const Runtime = struct {
         if (cfg.depth == 0) return error.BadLoopDepth;
         if (!std.math.isFinite(cfg.omega)) return error.BadLoopOmega;
         if (std.mem.indexOfScalar(u8, cfg.dir, 0) != null) return error.BadLoopDirectory;
+        if (cfg.control) {
+            if (cfg.zero) return error.LoopControlConflictsWithLoopZero;
+            if (cfg.depth != 1) return error.LoopControlNeedsDepthOne;
+            if (cfg.omega != 0) return error.LoopControlNeedsZeroOmega;
+            if (cfg.dir.len == 0) return error.MissingLoopDirectory;
+        }
         if (cfg.depth > 1) {
             if (cfg.zero and cfg.depth > trained_passes) return error.BadLoopDepth;
             if (!cfg.zero and cfg.dir.len == 0) return error.MissingLoopDirectory;
@@ -160,6 +177,12 @@ pub const Manifest = struct {
     /// Exclusive end of the contiguous LoRA inventory starting at core_start.
     lora_end: usize,
     lora_scale: f32,
+    control: bool,
+
+    const Export = struct {
+        layers: ?[]const usize = null,
+        adapter_sha256: ?[]const u8 = null,
+    };
 
     const Json = struct {
         core: [2]usize,
@@ -173,23 +196,47 @@ pub const Manifest = struct {
         control: bool = false,
         coda_lora_layers: usize = schedule.layers - schedule.core_end,
         delta_rms_match: bool = false,
+        entry_sha256: ?[]const u8 = null,
+        adapters: struct { core: Export = .{}, coda: Export = .{} } = .{},
     };
 
-    fn parse(a: std.mem.Allocator, bytes: []const u8) !Manifest {
+    const Parsed = struct {
+        manifest: Manifest,
+        sha256: [3]?[32]u8, // entry, core, coda
+    };
+
+    fn parse(a: std.mem.Allocator, bytes: []const u8) !Parsed {
         const parsed = try std.json.parseFromSlice(Json, a, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const m = parsed.value;
         if (!std.mem.eql(usize, &m.core, &core_range) or
             m.passes != trained_passes or m.hidden != hidden or m.hc_mult != hc_mult or
             m.entry_rank != entry_rank or m.lora_rank != lora_rank or
-            !std.math.isFinite(m.lora_scale) or m.lora_scale <= 0 or m.control)
+            !std.math.isFinite(m.lora_scale) or m.lora_scale <= 0)
             return error.BadLoopManifest;
         if (m.coda.len == 0 or m.coda.len > schedule.layers - schedule.core_end) return error.BadLoopManifest;
         for (m.coda, schedule.core_end..) |layer, want| if (layer != want) return error.BadLoopManifest;
         if (m.coda_lora_layers != m.coda.len) return error.BadLoopCodaLoraLayers;
         // delta_rms_match requires different LoRA numerics; the kernels do not implement it.
         if (m.delta_rms_match) return error.LoopDeltaRmsMatchNotImplemented;
-        return .{ .lora_end = schedule.core_end + m.coda.len, .lora_scale = m.lora_scale };
+        if (m.adapters.core.layers) |core| {
+            if (core.len != schedule.core_layers) return error.BadLoopManifest;
+            for (core, schedule.core_start..) |layer, want| if (layer != want) return error.BadLoopManifest;
+        }
+        if (m.adapters.coda.layers) |coda| if (!std.mem.eql(usize, coda, m.coda)) return error.BadLoopManifest;
+        // Compact exports omit hashes; the exact file inventories are still mandatory.
+        return .{
+            .manifest = .{ .lora_end = schedule.core_end + m.coda.len, .lora_scale = m.lora_scale, .control = m.control },
+            .sha256 = .{ try parseSha(m.entry_sha256), try parseSha(m.adapters.core.adapter_sha256), try parseSha(m.adapters.coda.adapter_sha256) },
+        };
+    }
+
+    fn parseSha(text: ?[]const u8) !?[32]u8 {
+        const hex = text orelse return null;
+        var digest: [32]u8 = undefined;
+        if (hex.len != digest.len * 2) return error.BadLoopSha256;
+        _ = std.fmt.hexToBytes(&digest, hex) catch return error.BadLoopSha256;
+        return digest;
     }
 };
 
@@ -388,18 +435,34 @@ pub const Bundle = struct {
     omega: f32,
     ref: CdRef,
 
-    /// Depth one and explicit zero mode have no bundle. Real-adapter failures propagate.
-    pub fn open(gpa: std.mem.Allocator, io: std.Io, cfg: Runtime, rank: usize) !?Bundle {
-        try cfg.check();
-        if (cfg.depth == 1 or cfg.zero) return null;
-        if (rank >= tp_size) return error.BadLoopRank;
+    control: bool,
+
+    /// An inactive directory is optional, but a present manifest can opt into control.
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, settings: Runtime, rank: usize) !?Bundle {
+        try settings.check();
+        if (settings.dir.len == 0) return null;
+        const required = settings.active() and !settings.zero;
+        if (required and rank >= tp_size) return error.BadLoopRank;
         var arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer arena.deinit();
+        var retained = false;
+        defer if (!retained) arena.deinit();
         const a = arena.allocator();
-        const dir = try std.Io.Dir.cwd().openDir(io, cfg.dir, .{});
+        const dir = std.Io.Dir.cwd().openDir(io, settings.dir, .{}) catch |err| {
+            if (!required and (err == error.FileNotFound or err == error.NotDir)) return null;
+            return err;
+        };
         defer dir.close(io);
-        const json = try dir.readFileAlloc(io, "loop.json", a, .limited(max_manifest_bytes));
-        const manifest = try Manifest.parse(a, json);
+        const json = dir.readFileAlloc(io, "loop.json", a, .limited(max_manifest_bytes)) catch |err| {
+            if (!required and err == error.FileNotFound) return null;
+            return err;
+        };
+        const parsed = try Manifest.parse(a, json);
+        const manifest = parsed.manifest;
+        var cfg = settings;
+        cfg.control = cfg.control or manifest.control;
+        try cfg.checkDecode();
+        if (!cfg.active() or cfg.zero) return null;
+        if (rank >= tp_size) return error.BadLoopRank;
         const parts = [_]Part{ .entry, .core, .coda };
         var indexes: [parts.len]Index = undefined;
         var opened: usize = 0;
@@ -422,13 +485,20 @@ pub const Bundle = struct {
         // Bind the exact ordered coda layer list as part of the raw manifest bytes.
         hash.update(json);
         var tensors: std.StringHashMapUnmanaged(Tensor) = .empty;
-        for (indexes) |index| {
+        for (parts, indexes, parsed.sha256) |part, index, expected_sha| {
+            var file_hash = Sha256.init(.{});
+            if (expected_sha != null) {
+                file_hash.update(&index.prefix);
+                file_hash.update(index.header);
+            }
             hash.update(&index.prefix);
             hash.update(index.header);
             for (index.tensors) |t| {
                 const bytes = scratch[0..t.size];
                 if (try index.file.readPositionalAll(io, bytes, t.offset) != bytes.len) return error.BadSafetensors;
                 hash.update(bytes);
+                if (expected_sha != null) file_hash.update(bytes);
+                if (cfg.control and part == .entry) continue;
                 // Hash even the other rank's groups, but retain only this rank's assigned groups.
                 if (t.spec.group) |group| if (group / (o_groups / tp_size) != rank) continue;
                 const shape = t.spec.shape;
@@ -439,9 +509,19 @@ pub const Bundle = struct {
                 slice.copy(bytes, shape, values);
                 try tensors.put(a, t.spec.name, .{ .shape = slice.shape, .values = values });
             }
+            if (expected_sha) |expected| {
+                var actual: [32]u8 = undefined;
+                file_hash.final(&actual);
+                if (!std.mem.eql(u8, &expected, &actual)) return switch (part) {
+                    .entry => error.LoopEntrySha256Mismatch,
+                    .core => error.LoopCoreSha256Mismatch,
+                    .coda => error.LoopCodaSha256Mismatch,
+                };
+            }
         }
         var digest: [32]u8 = undefined;
         hash.final(&digest);
+        retained = true;
         return .{
             .arena = arena,
             .manifest = manifest,
@@ -450,6 +530,7 @@ pub const Bundle = struct {
             .depth = cfg.depth,
             .omega = cfg.omega,
             .ref = cfg.ref,
+            .control = cfg.control,
         };
     }
 
@@ -486,7 +567,7 @@ pub const Bundle = struct {
 pub fn handshake(bundle: ?*const Bundle, buf: []u8) ![]const u8 {
     const b = bundle orelse return "";
     const omega_bits: u32 = if (b.omega == 0) 0 else @bitCast(b.omega);
-    return std.fmt.bufPrint(buf, " loop={s},{d},{x:0>8},{s}", .{ b.sha256[0..16], b.depth, omega_bits, @tagName(b.ref) });
+    return std.fmt.bufPrint(buf, " loop={s},{d},{x:0>8},{s}{s}", .{ b.sha256[0..16], b.depth, omega_bits, @tagName(b.ref), if (b.control) ",control=1" else "" });
 }
 
 pub fn requirePeer(local: []const u8, peer: []const u8) !void {
@@ -691,6 +772,119 @@ test "loop: TP2 reassembles the R5-A inventory and both ranks bind the same full
     var changed = (try Bundle.open(expect.allocator, expect.io, cfg, 0)).?;
     defer changed.close();
     try expect.expectError(error.LoopHandshakeMismatch, requirePeer(hello, try handshake(&changed, &buf1)));
+}
+
+test "loop: compact control loads both TP2 slices and binds the effective mode to the handshake" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try std.fmt.allocPrint(t.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer t.allocator.free(root_path);
+    try fixture.setup(tmp.dir, false);
+    const settings = try Runtime.parse(.{ .LOOP_DIR = root_path });
+    // Giving stock a regular bundle's directory does not activate its LoRA.
+    try t.expect(try Bundle.open(t.allocator, t.io, settings, 0) == null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "loop.json", .data = fixture.control_manifest });
+    var r0 = (try Bundle.open(t.allocator, t.io, settings, 0)).?;
+    defer r0.close();
+    const explicit = try Runtime.parse(.{ .LOOP_DIR = root_path, .LOOP_CONTROL = " 1 " });
+    var r1 = (try Bundle.open(t.allocator, t.io, explicit, 1)).?;
+    defer r1.close();
+    for ([_]*const Bundle{ &r0, &r1 }) |rank| {
+        try t.expect(rank.control and rank.manifest.control);
+        try t.expectEqual(@as(usize, 40), rank.manifest.lora_end);
+        try t.expectEqual(@as(usize, 352), rank.tensors.count());
+        try t.expectError(error.MissingLoopTensor, rank.entry(1, .a));
+    }
+    for ([_]fixture.File{ .core, .coda }) |part| {
+        var path_buf: [192]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ root_path, part.path() });
+        var source = try st.File.open(t.allocator, t.io, path);
+        defer source.close(t.io);
+        for (source.names.keys()) |name| try checkReassembly(name, source.get(name).?, r0.tensors.get(name), r1.tensors.get(name));
+    }
+    var buf0: [80]u8 = undefined;
+    var buf1: [80]u8 = undefined;
+    const hello = try handshake(&r0, &buf0);
+    try requirePeer(hello, try handshake(&r1, &buf1));
+    r1.control = false; // Isolate the flag: identical manifest, weights, depth and omega.
+    try t.expectError(error.LoopHandshakeMismatch, requirePeer(hello, try handshake(&r1, &buf1)));
+    try t.expectError(error.LoopHandshakeMismatch, requirePeer(hello, try settings.zeroHandshake(&buf1)));
+}
+
+test "loop: control rejects conflicting runtime settings and invalid compact inventory" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try fixture.setup(tmp.dir, true);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "loop.json", .data = fixture.control_manifest });
+    const cases = [_]struct { keys: Runtime.Keys, cfg: Runtime, err: anyerror }{
+        .{ .keys = .{ .LOOP_DEPTH = "2" }, .cfg = .{ .depth = 2 }, .err = error.LoopControlNeedsDepthOne },
+        .{ .keys = .{ .LOOP_CD_OMEGA = "0.3" }, .cfg = .{ .omega = 0.3 }, .err = error.LoopControlNeedsZeroOmega },
+        .{ .keys = .{ .LOOP_ZERO = "1" }, .cfg = .{ .zero = true }, .err = error.LoopControlConflictsWithLoopZero },
+    };
+    for (cases) |case| {
+        var keys = case.keys;
+        keys.LOOP_DIR = path;
+        keys.LOOP_CONTROL = "1";
+        try t.expectError(case.err, Runtime.parse(keys));
+        var cfg = case.cfg;
+        cfg.dir = path;
+        try t.expectError(case.err, Bundle.open(t.allocator, t.io, cfg, 0));
+    }
+    try t.expectError(error.BadLoopControl, Runtime.parse(.{ .LOOP_DIR = path, .LOOP_CONTROL = "yes" }));
+    try t.expectError(error.MissingLoopDirectory, Runtime.parse(.{ .LOOP_CONTROL = "1" }));
+    const cfg: Runtime = .{ .dir = path };
+    try fixture.write(tmp.dir, .coda, .missing, true, 40);
+    try t.expectError(error.MissingLoopTensor, Bundle.open(t.allocator, t.io, cfg, 0));
+    try fixture.write(tmp.dir, .coda, .shape, true, 40);
+    try t.expectError(error.BadLoopShape, Bundle.open(t.allocator, t.io, cfg, 0));
+    const bad = try std.mem.replaceOwned(u8, t.allocator, fixture.control_manifest, "[36,37,38,39]", "[36,37,38,40]");
+    defer t.allocator.free(bad);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "loop.json", .data = bad });
+    try t.expectError(error.BadLoopManifest, Bundle.open(t.allocator, t.io, cfg, 0));
+}
+
+test "loop: explicit control compares declared SHA-256 and zero B leaves oracle output unchanged" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try fixture.setup(tmp.dir, true); // Sparse, zero-filled fixture tensors, including every B.
+    const cfg = try Runtime.parse(.{ .LOOP_DIR = path, .LOOP_CONTROL = "1" });
+    // Hash the complete synthetic entry file independently of the loader's tensor walk.
+    const bytes = try tmp.dir.readFileAlloc(t.io, fixture.File.entry.path(), t.allocator, .limited(16 << 20));
+    defer t.allocator.free(bytes);
+    var digest: [32]u8 = undefined;
+    Sha256.hash(bytes, &digest, .{});
+    var json_buf: [512]u8 = undefined;
+    const json = try std.fmt.bufPrint(&json_buf, "{s},\"entry_sha256\":\"{s}\"}}", .{
+        fixture.manifest[0 .. fixture.manifest.len - 1], &std.fmt.bytesToHex(digest, .lower),
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "loop.json", .data = json });
+    var bundle = (try Bundle.open(t.allocator, t.io, cfg, 0)).?;
+    defer bundle.close();
+    try t.expect(bundle.control and !bundle.manifest.control);
+    const pass: schedule.Pass = .singlePass(bundle.manifest.lora_end);
+    const x: [hidden]f32 = @splat(1);
+    const stock: [head_dim]f32 = @splat(1.25);
+    var mid: [lora_rank]f32 = undefined;
+    for ([_]usize{ 24, 39 }) |layer| {
+        const index = pass.loraIndex(layer).?;
+        const a = try bundle.decodeLora(24 + index, .wkv, .a);
+        const b = try bundle.decodeLora(24 + index, .wkv, .b);
+        var got: [head_dim]f32 = undefined;
+        @import("loop_ref.zig").loraDelta(&got, &x, a.values, b.values, bundle.manifest.lora_scale, &mid);
+        for (&got, stock) |*y, base| y.* += base;
+        try t.expectEqualSlices(u8, std.mem.asBytes(&stock), std.mem.asBytes(&got));
+    }
+    const entry = try tmp.dir.openFile(t.io, fixture.File.entry.path(), .{ .mode = .read_write });
+    defer entry.close(t.io);
+    try entry.writePositionalAll(t.io, &.{1}, bytes.len - 1);
+    try t.expectError(error.LoopEntrySha256Mismatch, Bundle.open(t.allocator, t.io, cfg, 0));
 }
 
 test "loop: missing, wrong-shape, wrong-dtype and overlapping tensors are refused even on the other rank" {

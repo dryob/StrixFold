@@ -113,7 +113,7 @@ pub const Decode = struct {
         const attention = try host.alloc(Attention, end - schedule.core_start);
         const shared_layers = try host.alloc(Shared, attention.len);
         var result: Decode = .{
-            .entry = undefined,
+            .entry = @splat(.{ .a = 0, .b = 0, .gm = 0, .gs = 0 }),
             .attention = attention,
             .shared = shared_layers,
             .lora_end = end,
@@ -121,12 +121,14 @@ pub const Decode = struct {
         };
         const q_start, const q_end = split.wqB(e.c.*);
         const wo_groups = split.woAGroups(e.c.*);
-        for (&result.entry, 1..) |*slot, p| slot.* = .{
-            .a = try uploadTensor(e, arena, try bundle.entry(p, .a)),
-            .b = try uploadTensor(e, arena, try bundle.entry(p, .b)),
-            .gm = try uploadTensor(e, arena, try bundle.entry(p, .gm)),
-            .gs = try uploadTensor(e, arena, try bundle.entry(p, .gs)),
-        };
+        if (!bundle.control) {
+            for (&result.entry, 1..) |*slot, p| slot.* = .{
+                .a = try uploadTensor(e, arena, try bundle.entry(p, .a)),
+                .b = try uploadTensor(e, arena, try bundle.entry(p, .b)),
+                .gm = try uploadTensor(e, arena, try bundle.entry(p, .gm)),
+                .gs = try uploadTensor(e, arena, try bundle.entry(p, .gs)),
+            };
+        }
         for (attention, shared_layers, schedule.core_start..) |*attn, *shared, li| {
             const lay = &e.w.layers[li];
             const uw = @as(usize, lay.groups) * lay.wo_a[0].n;

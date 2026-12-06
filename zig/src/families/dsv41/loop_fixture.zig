@@ -6,6 +6,11 @@ pub const manifest =
     \\ "entry_rank":128,"lora_rank":16,"lora_scale":2.0,"control":false,"source":{"step":300}}
 ;
 
+pub const control_manifest =
+    \\{"format":"sushi-dsv41-loop-v1","core":[24,36],"coda":[36,37,38,39],"passes":3,
+    \\ "entry_rank":128,"hidden":5120,"hc_mult":4,"lora_rank":16,"lora_scale":2.0,"control":true}
+;
+
 pub const v41_manifest =
     \\{"core":[24,36],"coda":[36,37],"passes":3,"hidden":5120,"hc_mult":4,
     \\ "entry_rank":128,"lora_rank":16,"lora_scale":2.0,"control":false,

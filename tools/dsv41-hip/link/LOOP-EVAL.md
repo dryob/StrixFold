@@ -46,3 +46,16 @@
    run `python3 -I test_loop_tfgrade.py`.
 5. **Clean up.** Keep the JSON/JSONL reports, delete the trial dumps, restore
    the original serve config (`WINDOW_LOGITS=` when off), and check `/health`.
+
+## Single-pass LoRA control
+
+Keep depth 1 and point `LOOP_DIR` at the adapter on each rank. For a regular
+bundle (such as R5-A@300), set `LOOP_CONTROL=1`; a manifest with `control:true`
+opts in on its own. Use `LOOP_CD_OMEGA=0` and `LOOP_ZERO=0`. The same 40 layers
+run once: LoRA is active on L24–35 and the declared coda layers only. The entry
+file must pass bundle validation but is not uploaded or executed. There is no
+LoopCD or separate pass ring. Use the loop-capable HIP TP2 kit with `GRAPHS=0`,
+`PREFILL_SPLIT=0`, `PREFILL_BOUNDED_REPLAY=0` and `PROMPT_DISK_GIB=0`.
+Eager DSpark is supported;
+keep drafts off for the teacher-forced comparison above. Use a fresh dump
+directory and compare against the same adapter-free depth-1 arm.

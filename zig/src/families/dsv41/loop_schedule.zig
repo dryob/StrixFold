@@ -13,6 +13,11 @@ pub const Pass = struct {
 
     lora_end: ?usize = null,
 
+    /// Control and stock both use pass 0 and the base rings.
+    pub fn singlePass(lora_end: ?usize) Pass {
+        return .{ .lora_end = lora_end };
+    }
+
     pub fn loraIndex(pass: Pass, layer: usize) ?usize {
         const end = pass.lora_end orelse return null;
         return if (layer >= core_start and layer < end) layer - core_start else null;
@@ -79,7 +84,7 @@ pub const Tail = struct {
         t.next_pass += 1;
         // Frozen coda layers share its pass ID, base rings and single LoopCD boundary.
         if (p == t.depth) return .{ .lo = core_end, .hi = layers, .pass = .{ .id = p - 1, .lora_end = if (t.depth > 1) t.lora_end else null } };
-        // Only repeated core passes use LoRA; control bundles are not supported.
+        // In the repeated schedule only the replayed core passes use LoRA.
         const repeat_lora = p > 0 and t.depth > 1 and t.lora_end != null;
         return .{ .lo = core_start, .hi = core_end, .pass = .{ .id = p, .ring = p, .lora_end = if (repeat_lora) core_end else null } };
     }
@@ -89,9 +94,10 @@ pub const Tail = struct {
 pub const Prefill = struct {
     prefix_end: ?usize,
     tail: ?Tail,
+    prefix_pass: Pass = .{},
 
     pub fn init(layer_count: usize, depth: usize, lora_end: ?usize) Prefill {
-        if (depth == 1) return .{ .prefix_end = layer_count, .tail = null };
+        if (depth == 1) return .{ .prefix_end = layer_count, .tail = null, .prefix_pass = .singlePass(lora_end) };
         std.debug.assert(layer_count == layers);
         return .{ .prefix_end = core_start, .tail = .{ .depth = depth, .lora_end = lora_end } };
     }
@@ -99,7 +105,7 @@ pub const Prefill = struct {
     pub fn next(pf: *Prefill) ?Span {
         if (pf.prefix_end) |hi| {
             pf.prefix_end = null;
-            return .{ .lo = 0, .hi = hi };
+            return .{ .lo = 0, .hi = hi, .pass = pf.prefix_pass };
         }
         if (pf.tail) |*tail| return tail.next();
         return null;
@@ -124,7 +130,7 @@ test "loop: prefill every layer, pass, ring, LoRA and gather site at depths 1 th
                 try t.expectEqual(pass, span.pass.id);
                 try t.expectEqual(if (core) pass else 0, span.pass.ring);
                 try t.expectEqual(if (core and pass > 0) layer - 24 else layer, span.pass.ringLayer(li));
-                try t.expectEqual(adapted and pass > 0, span.pass.loraIndex(li) != null);
+                try t.expectEqual(adapted and (pass > 0 or (depth == 1 and li >= 24)), span.pass.loraIndex(li) != null);
                 for ([_]coll.Phase{ .prompt_attn, .prompt_moe }) |phase| {
                     try t.expectEqual(coll.Site.at(phase, layer + 256 * pass), span.pass.site(phase, li));
                 }
@@ -338,5 +344,34 @@ test "loop: v4.1 keeps a single four-layer coda but hooks only layers 36 and 37"
             }
         }
         try t.expect(tail.next() == null and pf.next() == null);
+    }
+}
+
+test "loop: control hooks only declared layers on base rings without a tail" {
+    const t = std.testing;
+    const taps = [_]u16{ 37, 38, 39 };
+    for ([_]usize{ 38, 40 }) |end| {
+        var pf = Prefill.init(40, 1, end);
+        const prefill = pf.next().?;
+        const decode: Pass = .singlePass(end);
+        try t.expectEqual(@as(usize, 0), prefill.lo);
+        try t.expectEqual(@as(usize, 40), prefill.hi);
+        try t.expect(pf.next() == null); // No tail to drive entry or LoopCD.
+        for (prefill.lo..prefill.hi) |li| {
+            const want: ?usize = if (li >= 24 and li < end) li - 24 else null;
+            try t.expectEqual(want, prefill.pass.loraIndex(li));
+            const route = SharedRoute.forDecode(decode, li, 385, 7, false);
+            try t.expectEqual(want, route.lora_index);
+            try t.expectEqual(if (want == null) @as(usize, 7) else 6, route.slots);
+            for ([_]Pass{ prefill.pass, decode }) |visit| {
+                try t.expectEqual(@as(usize, 0), visit.id);
+                try t.expectEqual(@as(usize, 0), visit.ring);
+                try t.expectEqual(li, visit.ringLayer(li));
+                try t.expectEqual(coll.Site.at(.round_attn, li), visit.site(.round_attn, li));
+            }
+            const tap: ?usize = if (li >= 37) li - 37 else null;
+            try t.expectEqual(tap, prefill.prefillTap(&taps, li));
+            try t.expectEqual(tap, tapIndex(&taps, li));
+        }
     }
 }

@@ -497,6 +497,7 @@ pub fn handshake(fan: *const Fan, id: *const coll.Identity, extra: []const u8) !
     const theirs = try link.recv(&peer_buf);
     if (!compareText(line, theirs)) {
         std.log.err("collectives handshake refused: the ranks differ in the settings listed above", .{});
+        try @import("loop.zig").requirePeer(findKey(line, "loop") orelse "", findKey(theirs, "loop") orelse "");
         return error.Mismatch;
     }
     return se;
