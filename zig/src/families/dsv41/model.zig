@@ -145,8 +145,10 @@ pub const Options = struct {
     disk: bool = false, // sf-disk on (disk.zig): the handshake's plan says " disk=1", so both ranks must agree
 };
 
-/// TF_DS_ROUND_TWICE=1: Model.verify runs every round's forward twice (the replay-idempotence test).
-var round_twice: bool = false;
+/// TF_DS_ROUND_TWICE (a test, every rank alike; the replies must be the bytes of a run without it): 1 = every round's
+/// forward runs twice; 2 = every round runs whole (forward and absorb) with every shared expert left out, its results
+/// dropped, then again as it should: what Tier S's fallback does after a failed offload, on every round.
+var round_twice: u8 = 0;
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
@@ -277,8 +279,9 @@ pub const Model = struct {
         m.aux = .{};
         m.dk = null;
         m.r9 = null;
-        round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
-        if (round_twice) std.log.info("dsv41: TF_DS_ROUND_TWICE: every decode round runs twice (a replay test)", .{});
+        round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch return error.BadSetting else 0;
+        if (round_twice > 2) return error.BadSetting;
+        if (round_twice != 0) std.log.info("dsv41: TF_DS_ROUND_TWICE={d}: every decode round runs twice (a replay test)", .{round_twice});
         r9700.shared = if (std.c.getenv("TF_DS_R9700")) |v| (if (std.mem.eql(u8, std.mem.span(v), "shared")) true else if (std.mem.span(v).len == 0) false else return error.BadSetting) else false; // every rank alike
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
@@ -1341,13 +1344,23 @@ pub const Model = struct {
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts.
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+        if (round_twice == 2) {
+            round.force_skip = true;
+            defer round.force_skip = false;
+            try m.verifyOnce(rows, absorb);
+        }
+        round.force_skip = false;
+        return m.verifyOnce(rows, absorb);
+    }
+
+    fn verifyOnce(m: *Model, rows: round.Rows, absorb: []const bool) !void {
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         // TF_DS_ROUND_TWICE=1 (a test, every rank alike): each round runs again at once, the first run's results
         // dropped: a replayed round must leave what a single one does (the replies' bytes are the single run's)
-        if (round_twice) try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        if (round_twice == 1) try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
             try m.stream.synchronize();
@@ -1382,7 +1395,8 @@ pub const Model = struct {
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
-        if (m.r9) |*x| try x.check(); // (Tier S: a missed or refused offload fails the round here too)
+        // Tier S: a missed or refused offload refuses the round here too (R9700Failed: lanes.zig runs it again)
+        if (r9700.active()) if (m.r9) |*x| try x.check();
         if (m.prof) m.t_absorb = m.now() - t1;
     }
 

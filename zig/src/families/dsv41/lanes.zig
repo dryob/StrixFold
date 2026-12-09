@@ -22,6 +22,7 @@ const draft = @import("draft.zig");
 const sampling = @import("sampling.zig");
 const link = @import("link.zig");
 const disk_mod = @import("disk.zig");
+const r9700 = @import("r9700.zig");
 const pair_exit = @import("pair_exit.zig");
 const pd = @import("core").prompt_disk;
 const image_key = lanes.image_key;
@@ -155,7 +156,7 @@ fn topTwo(row: []const f32) [2]struct { u32, f32 } {
 pub var logits_dump: ?[]const u8 = null;
 
 /// Rank 0's primitives to rank 1 (kind u8, step u64, fields little-endian); 10-15 are sf-disk's, sent with " disk=1".
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19 };
 
 /// A frame being written.
 pub const Wire = struct {
@@ -279,6 +280,13 @@ pub const Built = struct {
             b.r += w.ids.len;
         }
         const R = b.r;
+        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n] };
+    }
+
+    /// The round last built, as it was (a redo: nothing was built or resized since).
+    pub fn last(b: *Built) !round.Rows {
+        const R = b.r;
+        if (R == 0 or b.n == 0) return error.BadRound;
         return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n] };
     }
 };
@@ -1313,7 +1321,16 @@ pub const Lanes = struct {
         }
         const t1 = m.now();
         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len]);
+        m.verify(rows, self.built.absorb[0..windows.len]) catch |err| {
+            if (err != error.R9700Failed) return err;
+            // Tier S's fallback: the round's sums lack the shared expert, none of its results was read. The breaker
+            // trips for good, rank 1 hears it, and both ranks run the same round again as without the offload
+            const f0 = m.now();
+            r9700.tripped = true;
+            if (try self.begin(.redo)) try self.flush();
+            try m.verify(rows, self.built.absorb[0..windows.len]);
+            std.log.warn("lanes: step {d} rank 0: the shared-expert offload ended; the round ran again without it ({d:.2} ms), the offload stays off", .{ self.step, @as(f64, @floatFromInt(m.now() - f0)) / 1e6 });
+        };
         const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
         var greedy = true;
@@ -1974,14 +1991,14 @@ fn inPass(kind: Kind) bool {
     return switch (kind) {
         .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume => true,
         .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows => true, // (sf-disk's, sent within a pass)
-        .fill_begin, .verify, .pass, .done, .disk_sync, .fill_end => false,
+        .fill_begin, .verify, .redo, .pass, .done, .disk_sync, .fill_end => false,
     };
 }
 
 /// Whether a frame ends rank 1's prompt pass; a paused pass (fill_pause) lives through the other streams' rounds.
 fn endsPass(kind: Kind, paused: bool) bool {
     if (inPass(kind)) return false;
-    return !(paused and (kind == .verify or kind == .pass));
+    return !(paused and (kind == .verify or kind == .redo or kind == .pass));
 }
 
 /// Rank 1's prompt pass across frames: paused, and set aside by a pass begun while it was paused (a cut-in).
@@ -1994,7 +2011,7 @@ const Passes = struct {
         if (kind == .fill_begin and p.paused) p.aside = true;
         if (!endsPass(kind, p.paused)) return .{ .pass = false, .disk = false };
         p.paused = false;
-        const stays = p.aside and (kind == .fill_begin or kind == .verify or kind == .pass);
+        const stays = p.aside and (kind == .fill_begin or kind == .verify or kind == .redo or kind == .pass);
         p.aside = stays;
         return .{ .pass = true, .disk = !stays };
     }
@@ -2438,6 +2455,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             16 => .fill_pause,
             17 => .fill_end,
             18 => .fill_resume,
+            19 => .redo,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
@@ -2486,6 +2504,14 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     follow_prof.enqueue += m.t_enqueue;
                     follow_prof.forward += m.t_forward;
                 }
+            },
+            .redo => {
+                // rank 0's Tier S fallback: the offload is off from here, and the round just run runs again
+                try r.end();
+                r9700.tripped = true;
+                std.log.warn("lanes: step {d} rank 1: rank 0 ended the shared-expert offload; the last round runs again without it", .{step - 1});
+                const rows = try built.last();
+                m.verify(rows, built.absorb[0..built.n]) catch |err| try refused(m, err);
             },
             .pass => {
                 const f = try PassFrame.read(&r);

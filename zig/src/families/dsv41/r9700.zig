@@ -2,8 +2,10 @@
 //! Rank 1 adds nothing for it; rank 0 sends each decode layer's input rows to a helper process (another GPU, its own
 //! KFD process) through a host slab and adds the helper's full-width rows to its MoE partial before the gather
 //! (r9700.hip's send and await). Prompt chunks and the drafter are untouched. A refusal or a missed deadline sets the
-//! sticky `failed` on the device; `check` (after the round's synchronize, before its tokens are used) then fails the
-//! round: this slice has no local fallback, it fails closed.
+//! sticky `failed` on the device; `check` (after the round's synchronize, before its tokens are used) then refuses
+//! the round with R9700Failed. The fallback is lanes.zig's: the breaker trips (`tripped`), rank 0 tells rank 1 (a redo
+//! frame) and both run that round again without the offload, as every round after it (a decode round leaves the same
+//! state when it runs twice: TF_DS_ROUND_TWICE's test).
 const std = @import("std");
 const gpu = @import("gpu");
 
@@ -54,8 +56,16 @@ const AwaitK = gpu.Kernel("r9700.await", params.Await);
 
 extern "c" fn mlock(addr: *const anyopaque, len: usize) c_int;
 
-/// TF_DS_R9700=shared (model.zig sets it before the plan text): the mode both ranks run.
+/// TF_DS_R9700=shared (model.zig sets it before the plan text): the mode both ranks start in.
 pub var shared: bool = false;
+/// The breaker, sticky until the pair restarts: the offload failed once (rank 0 saw it after a round, rank 1 heard it
+/// in rank 0's redo frame), so every later round runs as without TF_DS_R9700, the shared expert on both ranks again.
+pub var tripped: bool = false;
+
+/// Whether this round runs with the shared expert offloaded.
+pub fn active() bool {
+    return shared and !tripped;
+}
 
 pub const R9700 = struct {
     map: []align(std.heap.page_size_min) u8,
@@ -121,7 +131,7 @@ pub const R9700 = struct {
         st.epoch = epoch;
         st.seq = req;
         st.soft_ticks = ticks(wall_clock_hz, soft_us);
-        std.log.info("dsv41: TF_DS_R9700=shared: slab {s}, helper epoch {d}, seq {d}, deadline {d} us (soft {d} us); no local fallback: a miss fails the round", .{ std.mem.span(path), epoch, req, deadline_us, soft_us });
+        std.log.info("dsv41: TF_DS_R9700=shared: slab {s}, helper epoch {d}, seq {d}, deadline {d} us (soft {d} us); a miss reruns its round without the offload", .{ std.mem.span(path), epoch, req, deadline_us, soft_us });
         return .{ .map = map, .slab = slab, .slab_dev = try slab.device(), .state_buf = state_buf, .state = st, .state_dev = try state_buf.device(), .send = send, .wait = wait, .deadline_ticks = ticks(wall_clock_hz, deadline_us), .hz = wall_clock_hz };
     }
 
@@ -168,7 +178,7 @@ pub const R9700 = struct {
                 r.told = true;
                 const why = @atomicLoad(u32, &r.state.reason, .acquire);
                 const names = [_][]const u8{ "?", "slab header", "a request still outstanding", "deadline", "another helper epoch", "done past seq", "helper status", "rows" };
-                std.log.err("r9700: the offload failed ({s}) after {d} requests; this build has no local fallback: restart the pair without TF_DS_R9700", .{ names[@min(why, names.len - 1)], @atomicLoad(u64, &r.state.sent, .acquire) });
+                std.log.warn("r9700: the offload failed ({s}) after {d} requests: the round runs again without it, and so does every later one until the pair restarts", .{ names[@min(why, names.len - 1)], @atomicLoad(u64, &r.state.sent, .acquire) });
                 r.report(true);
             }
             return error.R9700Failed;
