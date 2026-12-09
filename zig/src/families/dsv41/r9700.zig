@@ -40,10 +40,17 @@ pub const State = extern struct {
     soft_ticks: u64,
     total_sum: u64,
     total_max: u64,
+    // per row count (index rows - 1)
+    n_r: [rows_max]u64,
+    wait_r: [rows_max]u64,
+    waitmax_r: [rows_max]u64,
+    total_r: [rows_max]u64,
+    totalmax_r: [rows_max]u64,
+    waited_r: [rows_max]u64,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(State) == 96);
+    std.debug.assert(@sizeOf(State) == 96 + 6 * 8 * rows_max);
 }
 
 pub const params = struct {
@@ -169,6 +176,17 @@ pub const R9700 = struct {
             r.us(@atomicLoad(u64, &st.wait_sum, .acquire)) / n, r.us(@atomicLoad(u64, &st.wait_max, .acquire)),
             r.us(@atomicLoad(u64, &st.total_sum, .acquire)) / n, r.us(@atomicLoad(u64, &st.total_max, .acquire)),
         });
+        // by the round's row count: how often the reply was not yet there when the routed experts were done
+        for (0..rows_max) |k| {
+            const c = @atomicLoad(u64, &st.n_r[k], .acquire);
+            if (c == 0) continue;
+            const cf: f64 = @floatFromInt(c);
+            std.log.info("r9700: rows {d}: {d} replies, {d} not yet there at the await; exposed wait mean {d:.2} us max {d:.1} us; publish-to-seen mean {d:.1} us max {d:.1} us", .{
+                k + 1,                                                 c,                                                  @atomicLoad(u64, &st.waited_r[k], .acquire),
+                r.us(@atomicLoad(u64, &st.wait_r[k], .acquire)) / cf,  r.us(@atomicLoad(u64, &st.waitmax_r[k], .acquire)),
+                r.us(@atomicLoad(u64, &st.total_r[k], .acquire)) / cf, r.us(@atomicLoad(u64, &st.totalmax_r[k], .acquire)),
+            });
+        }
     }
 
     /// After the stream synchronized: a round whose offload failed is refused before any of its logits are read.
@@ -177,7 +195,7 @@ pub const R9700 = struct {
             if (!r.told) {
                 r.told = true;
                 const why = @atomicLoad(u32, &r.state.reason, .acquire);
-                const names = [_][]const u8{ "?", "slab header", "a request still outstanding", "deadline", "another helper epoch", "done past seq", "helper status", "rows" };
+                const names = [_][]const u8{ "?", "slab header", "a request still outstanding", "deadline", "another helper epoch", "done past seq", "helper status", "rows", "a reply row is not finite" };
                 std.log.warn("r9700: the offload failed ({s}) after {d} requests: the round runs again without it, and so does every later one until the pair restarts", .{ names[@min(why, names.len - 1)], @atomicLoad(u64, &r.state.sent, .acquire) });
                 r.report(true);
             }

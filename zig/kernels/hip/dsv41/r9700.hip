@@ -39,13 +39,17 @@ static_assert(offsetof(R9Slab, x) == 4096 && offsetof(R9Slab, y) == 167936 && si
 struct R9State {
     uint32_t failed, reason, epoch, pad;
     uint64_t seq, publish, sent, ok, wait_sum, wait_max, late, soft_ticks, total_sum, total_max;
+    // per row count (index rows - 1): replies, exposed-wait sum / max, publish-to-seen sum / max, replies that were not
+    // yet there at the await's first look
+    uint64_t n_r[R9_R], wait_r[R9_R], waitmax_r[R9_R], total_r[R9_R], totalmax_r[R9_R], waited_r[R9_R];
 };
-static_assert(sizeof(R9State) == 96, "state");
+static_assert(sizeof(R9State) == 96 + 6 * 8 * R9_R, "state");
 
 template <class T> __device__ __forceinline__ T r9_ld(T* p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM); }
 template <class T> __device__ __forceinline__ void r9_st(T* p, T v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM); }
 
-// reasons: 1 header, 2 a request still outstanding, 3 deadline, 4 another epoch, 5 done past seq, 6 helper status, 7 rows
+// reasons: 1 header, 2 a request still outstanding, 3 deadline, 4 another epoch, 5 done past seq, 6 helper status, 7 rows,
+// 8 a row of the reply is not finite
 __device__ __forceinline__ void r9_fail(R9State* s, uint32_t why) {
     uint32_t idle = 0u;
     if (__hip_atomic_compare_exchange_strong(&s->failed, &idle, 1u, __ATOMIC_RELEASE, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) {
@@ -98,8 +102,10 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_r9700_await(R9Slab* slab
         go = 0;
         if (r9_ld(&s->failed) == 0u) {
             const uint64_t q = s->seq, t0 = s->publish, start = wall_clock64();
+            bool first = true, waited = false;
             for (;;) {
                 const uint64_t d = r9_ld(&slab->done_seq);
+                if (first) { first = false; waited = d != q; }
                 const uint64_t now = wall_clock64();
                 if (d == q) {
                     if (r9_ld(&slab->status) != 0u) r9_fail(s, 6u);
@@ -113,6 +119,13 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_r9700_await(R9Slab* slab
                         s->total_sum += tot;
                         if (tot > s->total_max) s->total_max = tot;
                         if (w > s->soft_ticks) s->late += 1;
+                        const uint32_t k = rows - 1u;
+                        s->n_r[k] += 1;
+                        s->wait_r[k] += w;
+                        if (w > s->waitmax_r[k]) s->waitmax_r[k] = w;
+                        s->total_r[k] += tot;
+                        if (tot > s->totalmax_r[k]) s->totalmax_r[k] = tot;
+                        if (waited) s->waited_r[k] += 1;
                     }
                     break;
                 }
@@ -127,6 +140,24 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_r9700_await(R9Slab* slab
     if (!go) return;
     const float4* y = reinterpret_cast<const float4*>(slab->y) + (size_t)blockIdx.x * (R9_D / 4);
     float4* o = reinterpret_cast<float4*>(out) + (size_t)blockIdx.x * (R9_D / 4);
+    // the reply's row must be finite: a NaN or an Inf refuses the round (reason 8) and this row adds nothing. (Another
+    // row's block may have added its own: the round is refused whole and runs again, as after any failure.)
+    __shared__ int bad;
+    if (threadIdx.x == 0) bad = 0;
+    __syncthreads();
+    int mine = 0;
+    for (int i = threadIdx.x; i < R9_D / 4; i += 256) {
+        const float4 b = y[i];
+        // (x - x is 0 for a finite x and NaN for a NaN or an Inf; this kit is built without fast-math)
+        const float t = (b.x - b.x) + (b.y - b.y) + (b.z - b.z) + (b.w - b.w);
+        if (!(t == 0.0f)) mine = 1;
+    }
+    if (mine) bad = 1;  // (a benign race: every writer stores 1)
+    __syncthreads();
+    if (bad) {
+        if (threadIdx.x == 0) r9_fail(s, 8u);
+        return;
+    }
     for (int i = threadIdx.x; i < R9_D / 4; i += 256) {
         float4 a = o[i];
         const float4 b = y[i];
