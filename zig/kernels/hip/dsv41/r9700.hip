@@ -3,8 +3,9 @@
  * model stream, capturable in the round's graphs:
  *   send   copies the layer's input rows (bf16 [rows, 5120]) into the slab and publishes req_seq = the state's seq + 1
  *          (the sequence lives on the device, so a replayed graph issues fresh requests);
- *   await  waits for done_seq == seq (one guard load a block), bounded by `deadline` ticks from the publish, then adds
- *          the helper's rows (fp32 [rows, 5120]: the full-width shared expert, edited) into the MoE sum.
+ *   await  waits for done_seq == seq (one guard load a block), at most `deadline` ticks from its own start (the wait
+ *          the round is exposed to: the routed experts ran between send and await), then adds the helper's rows
+ *          (fp32 [rows, 5120]: the full-width shared expert, edited) into the MoE sum.
  * Any refusal (bad header, another epoch, a request still outstanding, the deadline, a helper error) sets the state's
  * sticky `failed` with its reason and neither kernel touches the slab or the sum again: the host reads `failed` after
  * the round, before a token of it is used. No RMW atomics on the slab (the helper's GPU may sit behind USB4): acquire
@@ -111,12 +112,12 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_r9700_await(R9Slab* slab
                         if (w > s->wait_max) s->wait_max = w;
                         s->total_sum += tot;
                         if (tot > s->total_max) s->total_max = tot;
-                        if (tot > s->soft_ticks) s->late += 1;
+                        if (w > s->soft_ticks) s->late += 1;
                     }
                     break;
                 }
                 if (d > q) { r9_fail(s, 5u); break; }
-                if (now - t0 >= deadline_ticks) { r9_fail(s, 3u); break; }
+                if (now - start >= deadline_ticks) { r9_fail(s, 3u); break; }
                 if (r9_ld(&s->failed) != 0u) break;
                 __builtin_amdgcn_s_sleep(1);
             }

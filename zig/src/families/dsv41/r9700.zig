@@ -78,7 +78,8 @@ pub const R9700 = struct {
     pub fn open(d: *const gpu.Driver, kit: *const gpu.Kit, wall_clock_hz: u64) !R9700 {
         const path: [*:0]const u8 = if (std.c.getenv("TF_DS_R9700_SLAB")) |v| v else "/dev/shm/tf-r9700-slab";
         const deadline_us: u64 = if (std.c.getenv("TF_DS_R9700_DEADLINE_US")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting else 300;
-        const soft_us: u64 = if (std.c.getenv("TF_DS_R9700_SOFT_US")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting else 300;
+        // (counted only: exposed waits longer than this are `late` in the log line)
+        const soft_us: u64 = if (std.c.getenv("TF_DS_R9700_SOFT_US")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting else 50;
         if (deadline_us == 0 or deadline_us > 10_000_000) return error.BadSetting;
         const send = SendK.bind(kit, &.{}) catch |err| {
             std.log.err("TF_DS_R9700=shared: the kit has no r9700.send / r9700.await ({t})", .{err});
@@ -153,7 +154,7 @@ pub const R9700 = struct {
         if (ok == 0 or (!final and ok - r.logged_ok < 20000)) return;
         r.logged_ok = ok;
         const n: f64 = @floatFromInt(ok);
-        std.log.info("r9700: sent {d} ok {d} late {d}; exposed wait mean {d:.1} us max {d:.1} us; publish-to-seen mean {d:.1} us max {d:.1} us", .{
+        std.log.info("r9700: sent {d} ok {d} late {d}; exposed wait mean {d:.2} us max {d:.1} us; publish-to-seen mean {d:.1} us max {d:.1} us", .{
             @atomicLoad(u64, &st.sent, .acquire),            ok,                                                    @atomicLoad(u64, &st.late, .acquire),
             r.us(@atomicLoad(u64, &st.wait_sum, .acquire)) / n, r.us(@atomicLoad(u64, &st.wait_max, .acquire)),
             r.us(@atomicLoad(u64, &st.total_sum, .acquire)) / n, r.us(@atomicLoad(u64, &st.total_max, .acquire)),

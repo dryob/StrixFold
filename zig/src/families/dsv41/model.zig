@@ -145,6 +145,9 @@ pub const Options = struct {
     disk: bool = false, // sf-disk on (disk.zig): the handshake's plan says " disk=1", so both ranks must agree
 };
 
+/// TF_DS_ROUND_TWICE=1: Model.verify runs every round's forward twice (the replay-idempotence test).
+var round_twice: bool = false;
+
 pub const Model = struct {
     gpa: std.mem.Allocator,
     host: std.heap.ArenaAllocator, // allocations that live as long as the model
@@ -274,6 +277,8 @@ pub const Model = struct {
         m.aux = .{};
         m.dk = null;
         m.r9 = null;
+        round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (round_twice) std.log.info("dsv41: TF_DS_ROUND_TWICE: every decode round runs twice (a replay test)", .{});
         r9700.shared = if (std.c.getenv("TF_DS_R9700")) |v| (if (std.mem.eql(u8, std.mem.span(v), "shared")) true else if (std.mem.span(v).len == 0) false else return error.BadSetting) else false; // every rank alike
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
@@ -1340,6 +1345,9 @@ pub const Model = struct {
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        // TF_DS_ROUND_TWICE=1 (a test, every rank alike): each round runs again at once, the first run's results
+        // dropped: a replayed round must leave what a single one does (the replies' bytes are the single run's)
+        if (round_twice) try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
             try m.stream.synchronize();
