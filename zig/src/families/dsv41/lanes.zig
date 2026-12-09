@@ -156,7 +156,7 @@ fn topTwo(row: []const f32) [2]struct { u32, f32 } {
 pub var logits_dump: ?[]const u8 = null;
 
 /// Rank 0's primitives to rank 1 (kind u8, step u64, fields little-endian); 10-15 are sf-disk's, sent with " disk=1".
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19, plain = 20, offload_off = 21 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19, plain = 20, offload_off = 21, offload_on = 22 };
 
 /// A frame being written.
 pub const Wire = struct {
@@ -1306,13 +1306,22 @@ pub const Lanes = struct {
             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
+        // Tier S after a trip: once the cooldown is over the helper is asked again; if it answers, both ranks go back
+        // to the offload from this round on (rank 1 hears it before the round's frame)
+        if (r9700.rearmDue(m.now())) {
+            if (m.r9Rearm()) {
+                r9700.tripped = false;
+                try self.send(.offload_on);
+                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d})", .{ self.step, r9700.trips, r9700.rearm_max });
+            } else r9700.tripped_at = m.now(); // (not ready: asked again a cooldown later)
+        }
         // Tier S, before the round's frame: the mode both ranks run it in. An unusable helper (none at start, a stale
         // heartbeat) ends the offload for good; a round of more rows than the slab holds runs plain, this once
         if (r9700.shared and !r9700.tripped) {
             var total: usize = 0;
             for (wins[0..windows.len]) |w| total += w.ids.len;
             if (!m.r9Usable()) {
-                r9700.tripped = true;
+                r9700.trip(m.now());
                 try self.send(.offload_off);
                 std.log.warn("lanes: step {d} rank 0: the shared-expert helper is not there (none at start, or its heartbeat is stale); the offload is off until the pair restarts", .{self.step});
             } else if (!r9700.fits(total)) {
@@ -1341,7 +1350,7 @@ pub const Lanes = struct {
             // Tier S's fallback: the round's sums lack the shared expert, none of its results was read. The breaker
             // trips for good, rank 1 hears it, and both ranks run the same round again as without the offload
             const f0 = m.now();
-            r9700.tripped = true;
+            r9700.trip(f0);
             if (try self.begin(.redo)) try self.flush();
             try m.verify(rows, self.built.absorb[0..windows.len]);
             std.log.warn("lanes: step {d} rank 0: the shared-expert offload ended; the round ran again without it ({d:.2} ms), the offload stays off", .{ self.step, @as(f64, @floatFromInt(m.now() - f0)) / 1e6 });
@@ -2006,14 +2015,14 @@ fn inPass(kind: Kind) bool {
     return switch (kind) {
         .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume => true,
         .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows => true, // (sf-disk's, sent within a pass)
-        .fill_begin, .verify, .redo, .plain, .offload_off, .pass, .done, .disk_sync, .fill_end => false,
+        .fill_begin, .verify, .redo, .plain, .offload_off, .offload_on, .pass, .done, .disk_sync, .fill_end => false,
     };
 }
 
 /// Whether a frame ends rank 1's prompt pass; a paused pass (fill_pause) lives through the other streams' rounds.
 fn endsPass(kind: Kind, paused: bool) bool {
     if (inPass(kind)) return false;
-    return !(paused and (kind == .verify or kind == .redo or kind == .plain or kind == .offload_off or kind == .pass));
+    return !(paused and (kind == .verify or kind == .redo or kind == .plain or kind == .offload_off or kind == .offload_on or kind == .pass));
 }
 
 /// Rank 1's prompt pass across frames: paused, and set aside by a pass begun while it was paused (a cut-in).
@@ -2026,7 +2035,7 @@ const Passes = struct {
         if (kind == .fill_begin and p.paused) p.aside = true;
         if (!endsPass(kind, p.paused)) return .{ .pass = false, .disk = false };
         p.paused = false;
-        const stays = p.aside and (kind == .fill_begin or kind == .verify or kind == .redo or kind == .plain or kind == .offload_off or kind == .pass);
+        const stays = p.aside and (kind == .fill_begin or kind == .verify or kind == .redo or kind == .plain or kind == .offload_off or kind == .offload_on or kind == .pass);
         p.aside = stays;
         return .{ .pass = true, .disk = !stays };
     }
@@ -2473,6 +2482,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             19 => .redo,
             20 => .plain,
             21 => .offload_off,
+            22 => .offload_on,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
@@ -2533,6 +2543,12 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 try r.end();
                 r9700.tripped = true;
                 std.log.warn("lanes: step {d} rank 1: rank 0 ended the shared-expert offload (no helper)", .{step - 1});
+            },
+            .offload_on => {
+                // rank 0 re-armed the offload: from the next round on no rank runs the shared expert again
+                try r.end();
+                r9700.tripped = false;
+                std.log.info("lanes: step {d} rank 1: rank 0 re-armed the shared-expert offload", .{step - 1});
             },
             .redo => {
                 // rank 0's Tier S fallback: the offload is off from here, and the round just run runs again

@@ -468,6 +468,8 @@ pub const Model = struct {
                     if (n == 0 or n > r9700.rows_max) return error.BadSetting;
                     r9700.rows_cap = n;
                 }
+                if (std.c.getenv("TF_DS_R9700_REARM_S")) |v| r9700.rearm_ns = (std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting) * std.time.ns_per_s;
+                if (std.c.getenv("TF_DS_R9700_REARM_MAX")) |v| r9700.rearm_max = std.fmt.parseInt(u32, std.mem.span(v), 10) catch return error.BadSetting;
                 // no slab or no ready helper: the model starts all the same; the first round finds the offload
                 // unavailable (Model.r9Usable), trips the breaker and both ranks run as without TF_DS_R9700
                 m.r9 = r9700.R9700.open(d, m.kit, caps.wall_clock_hz) catch |err| switch (err) {
@@ -1454,10 +1456,20 @@ pub const Model = struct {
     /// its heartbeat is fresh). False = the caller trips the breaker before the round (lanes.zig).
     pub fn r9Usable(m: *const Model) bool {
         const r = if (m.r9) |*x| x else return false;
+        return r.alive(monoNs() orelse return true);
+    }
+
+    /// Rank 0, tripped: the helper is asked to take requests again (r9700.R9700.rearm); false without a helper.
+    pub fn r9Rearm(m: *Model) bool {
+        const r = if (m.r9) |*x| x else return false;
+        return r.rearm(monoNs() orelse return false);
+    }
+
+    /// CLOCK_MONOTONIC in ns (the helper's heartbeat clock).
+    fn monoNs() ?u64 {
         var ts: std.c.timespec = undefined;
-        if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return true;
-        const now_ns: u64 = @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-        return r.alive(now_ns);
+        if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return null;
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
     }
 
     /// The monotonic clock (ns).

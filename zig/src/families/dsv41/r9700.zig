@@ -69,6 +69,27 @@ pub var shared: bool = false;
 /// The breaker, sticky until the pair restarts: the offload failed once (rank 0 saw it after a round, rank 1 heard it
 /// in rank 0's redo frame), so every later round runs as without TF_DS_R9700, the shared expert on both ranks again.
 pub var tripped: bool = false;
+/// Rank 0, after a trip: when it happened (Model.now's ns) and how often; the offload is tried again TF_DS_R9700_REARM_S
+/// (default 30; 0: never) after a trip, at most TF_DS_R9700_REARM_MAX (20) times in the pair's life. (Seen in the
+/// soak of 10 Dec: memory reclaim evicted the GPUs' queues for 7.5 ms, one round missed its 5 ms deadline, and the
+/// offload would have stayed off for good.)
+pub var tripped_at: u64 = 0;
+pub var trips: u32 = 0;
+pub var rearm_ns: u64 = 30 * std.time.ns_per_s;
+pub var rearm_max: u32 = 20;
+
+/// Rank 0: the breaker trips.
+pub fn trip(now_ns: u64) void {
+    tripped = true;
+    tripped_at = now_ns;
+    trips += 1;
+}
+
+/// Rank 0: whether a re-arm is due.
+pub fn rearmDue(now_ns: u64) bool {
+    return shared and tripped and rearm_ns != 0 and trips <= rearm_max and now_ns -% tripped_at >= rearm_ns;
+}
+
 /// This one round runs as without the offload on both ranks (its rows are more than the slab holds): set by lanes.zig
 /// around the round on rank 0, and on rank 1 by rank 0's `plain` frame. Nothing trips.
 pub var plain_round: bool = false;
@@ -212,6 +233,23 @@ pub const R9700 = struct {
         return hb != 0 and (now_ns < hb or now_ns - hb < r.stale_ns);
     }
 
+    /// After a trip, between rounds (the stream idle): whether the helper takes requests again (a fresh heartbeat, a
+    /// ready header, nothing outstanding); then the device state is cleared for it, its epoch and sequence taken anew.
+    pub fn rearm(r: *R9700, mono_ns: u64) bool {
+        if (!r.alive(mono_ns)) return false;
+        const epoch = word(u32, r.map, off.epoch);
+        const req = word(u64, r.map, off.req_seq);
+        const done = word(u64, r.map, off.done_seq);
+        if (word(u64, r.map, off.magic_) != magic or word(u32, r.map, off.abi_) != abi or epoch == 0 or req != done) return false;
+        const st = r.state;
+        st.epoch = epoch;
+        st.seq = req;
+        st.reason = 0;
+        @atomicStore(u32, &st.failed, 0, .release);
+        r.told = false;
+        return true;
+    }
+
     /// After the stream synchronized: a round whose offload failed is refused before any of its logits are read.
     pub fn check(r: *R9700) !void {
         if (@atomicLoad(u32, &r.state.failed, .acquire) != 0) {
@@ -219,7 +257,7 @@ pub const R9700 = struct {
                 r.told = true;
                 const why = @atomicLoad(u32, &r.state.reason, .acquire);
                 const names = [_][]const u8{ "?", "slab header", "a request still outstanding", "deadline", "another helper epoch", "done past seq", "helper status", "rows", "a reply row is not finite" };
-                std.log.warn("r9700: the offload failed ({s}) after {d} requests: the round runs again without it, and so does every later one until the pair restarts", .{ names[@min(why, names.len - 1)], @atomicLoad(u64, &r.state.sent, .acquire) });
+                std.log.warn("r9700: the offload failed ({s}) after {d} requests: the round runs again without it; the offload is off until it is re-armed or the pair restarts", .{ names[@min(why, names.len - 1)], @atomicLoad(u64, &r.state.sent, .acquire) });
                 r.report(true);
             }
             return error.R9700Failed;
