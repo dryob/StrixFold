@@ -1139,7 +1139,9 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const d = c.hidden;
     const sl = e.slots();
     // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
-    const shared_id = lay.experts.count - @intFromBool(lay.shared == null);
+    // (a fused block's table holds the shared expert too, as its last entry: the same id as a block without an edit;
+    // the prompt chunks still run it apart, below)
+    const shared_id = lay.experts.count - @intFromBool(lay.shared == null or lay.shared_fused);
     var kc: usize = 0;
     if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant gate (rowmm_gate's chunk sums) and its routing
