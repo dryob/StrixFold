@@ -459,7 +459,17 @@ pub const Model = struct {
             // kit's functions: the set's errdefer above is all there is to undo)
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
             m.dk = try hip_load.dense(m.kit);
-            if (r9700.shared and o.rank == 0) m.r9 = try r9700.R9700.open(d, m.kit, caps.wall_clock_hz);
+            if (r9700.shared and o.rank == 0) {
+                // no slab or no ready helper: the model starts all the same; the first round finds the offload
+                // unavailable (Model.r9Usable), trips the breaker and both ranks run as without TF_DS_R9700
+                m.r9 = r9700.R9700.open(d, m.kit, caps.wall_clock_hz) catch |err| switch (err) {
+                    error.R9700NoSlab, error.R9700HelperNotReady, error.R9700SlabSize => blk: {
+                        std.log.warn("dsv41: TF_DS_R9700=shared but the helper is not usable ({t}): serving without the offload", .{err});
+                        break :blk null;
+                    },
+                    else => return err,
+                };
+            }
         }
         errdefer m.unloadKernels();
         errdefer if (m.r9) |*x| x.close();
@@ -1427,6 +1437,16 @@ pub const Model = struct {
         pt.* = try round.PhaseTimer.init(m.gpa, m.ctx.d);
         m.ptimer = pt;
         m.rd.timer = t;
+    }
+
+    /// Rank 0, Tier S on and not tripped: whether the next round can be offloaded (a helper was there at start and
+    /// its heartbeat is fresh). False = the caller trips the breaker before the round (lanes.zig).
+    pub fn r9Usable(m: *const Model) bool {
+        const r = if (m.r9) |*x| x else return false;
+        var ts: std.c.timespec = undefined;
+        if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return true;
+        const now_ns: u64 = @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+        return r.alive(now_ns);
     }
 
     /// The monotonic clock (ns).

@@ -22,6 +22,7 @@ const off = struct {
     const epoch = 128;
     const req_seq = 192;
     const done_seq = 256;
+    const heartbeat_ns = 512;
 };
 
 /// r9700.hip's R9State: rank 0's own mapped coherent words.
@@ -68,10 +69,18 @@ pub var shared: bool = false;
 /// The breaker, sticky until the pair restarts: the offload failed once (rank 0 saw it after a round, rank 1 heard it
 /// in rank 0's redo frame), so every later round runs as without TF_DS_R9700, the shared expert on both ranks again.
 pub var tripped: bool = false;
+/// This one round runs as without the offload on both ranks (its rows are more than the slab holds): set by lanes.zig
+/// around the round on rank 0, and on rank 1 by rank 0's `plain` frame. Nothing trips.
+pub var plain_round: bool = false;
 
 /// Whether this round runs with the shared expert offloaded.
 pub fn active() bool {
-    return shared and !tripped;
+    return shared and !tripped and !plain_round;
+}
+
+/// Whether a round of `rows` rows can be offloaded at all.
+pub fn fits(rows: usize) bool {
+    return rows <= rows_max;
 }
 
 pub const R9700 = struct {
@@ -87,6 +96,7 @@ pub const R9700 = struct {
     hz: u64,
     logged_ok: u64 = 0,
     told: bool = false,
+    stale_ns: u64 = 1_500_000_000,
 
     fn word(comptime T: type, map: []const u8, at: usize) T {
         return @atomicLoad(T, @as(*const T, @ptrCast(@alignCast(map.ptr + at))), .acquire);
@@ -112,7 +122,7 @@ pub const R9700 = struct {
         if (std.c.lseek64(fd, 0, 2) != slab_bytes) return error.R9700SlabSize;
         const map = try std.posix.mmap(null, slab_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         errdefer std.posix.munmap(map);
-        _ = mlock(map.ptr, map.len);
+        if (mlock(map.ptr, map.len) != 0) std.log.warn("TF_DS_R9700=shared: mlock of the slab's host view failed (RLIMIT_MEMLOCK?); it stays pinned by the GPU registration only", .{});
         const epoch = word(u32, map, off.epoch);
         const req = word(u64, map, off.req_seq);
         const done = word(u64, map, off.done_seq);
@@ -139,7 +149,9 @@ pub const R9700 = struct {
         st.seq = req;
         st.soft_ticks = ticks(wall_clock_hz, soft_us);
         std.log.info("dsv41: TF_DS_R9700=shared: slab {s}, helper epoch {d}, seq {d}, deadline {d} us (soft {d} us); a miss reruns its round without the offload", .{ std.mem.span(path), epoch, req, deadline_us, soft_us });
-        return .{ .map = map, .slab = slab, .slab_dev = try slab.device(), .state_buf = state_buf, .state = st, .state_dev = try state_buf.device(), .send = send, .wait = wait, .deadline_ticks = ticks(wall_clock_hz, deadline_us), .hz = wall_clock_hz };
+        const stale_ms: u64 = if (std.c.getenv("TF_DS_R9700_STALE_MS")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting else 1500;
+        if (stale_ms == 0) return error.BadSetting;
+        return .{ .stale_ns = stale_ms * std.time.ns_per_ms, .map = map, .slab = slab, .slab_dev = try slab.device(), .state_buf = state_buf, .state = st, .state_dev = try state_buf.device(), .send = send, .wait = wait, .deadline_ticks = ticks(wall_clock_hz, deadline_us), .hz = wall_clock_hz };
     }
 
     pub fn close(r: *R9700) void {
@@ -187,6 +199,13 @@ pub const R9700 = struct {
                 r.us(@atomicLoad(u64, &st.total_r[k], .acquire)) / cf, r.us(@atomicLoad(u64, &st.totalmax_r[k], .acquire)),
             });
         }
+    }
+
+    /// Before a round is sent: the helper's heartbeat (CLOCK_MONOTONIC ns, written every ms while idle and after each
+    /// request) must be fresh. A stale one means a stopped or dead helper: the round is not offloaded at all.
+    pub fn alive(r: *const R9700, now_ns: u64) bool {
+        const hb = word(u64, r.map, off.heartbeat_ns);
+        return hb != 0 and (now_ns < hb or now_ns - hb < r.stale_ns);
     }
 
     /// After the stream synchronized: a round whose offload failed is refused before any of its logits are read.
