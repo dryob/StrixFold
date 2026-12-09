@@ -60,6 +60,7 @@ pub const tcp_wire = @import("tcp_wire.zig");
 pub const tcp_coll = @import("tcp_coll.zig");
 pub const blas = @import("blas.zig");
 pub const dense = @import("dense.zig");
+pub const r9700 = @import("r9700.zig");
 /// HIP builds only: the helpers from the AMD kit (a CUDA build never references it).
 pub const hip_load = @import("hip_load.zig");
 

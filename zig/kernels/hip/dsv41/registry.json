@@ -196,6 +196,15 @@
     ]
    },
    {
+   "source": "r9700.hip",
+   "owner": "tier-s",
+   "kit": "dsv41",
+   "kernels": [
+    {"id": "r9700.send", "symbol": "tf_ds_r9700_send", "block": [256, 1, 1], "numerics": "exact"},
+    {"id": "r9700.await", "symbol": "tf_ds_r9700_await", "block": [256, 1, 1], "numerics": "exact"}
+   ]
+  },
+  {
    "source": "coll.hip",
    "owner": "w-link",
    "kit": "dsv41",
