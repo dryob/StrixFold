@@ -93,6 +93,16 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_r9700_send(R9Slab* slab,
     }
 }
 
+/* Tier H's probe (TF_DS_R9700_HOTSKIP): the routed picks of a hot expert become -1 (the experts' decode adds nothing
+ * for a pick outside the table). pick int32 [n], hot u8 [experts] for this layer. One block. */
+extern "C" __global__ void __launch_bounds__(256) tf_ds_r9700_hot_mask(int32_t* pick, const uint8_t* hot, uint32_t n,
+                                                                       uint32_t experts) {
+    for (uint32_t i = threadIdx.x; i < n; i += 256u) {
+        const int32_t e = pick[i];
+        if (e >= 0 && (uint32_t)e < experts && hot[e] != 0) pick[i] = -1;
+    }
+}
+
 /* grid: rows blocks, a block a row. */
 extern "C" __global__ void __launch_bounds__(256) tf_ds_r9700_await(R9Slab* slab, float* out, R9State* s, uint32_t rows,
                                                                     uint64_t deadline_ticks) {

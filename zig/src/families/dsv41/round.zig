@@ -841,6 +841,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         // the shared expert is the table's last entry: the routed slots alone through the table (its slot dropped)
         if (two2d(e) != null or rd.pick_r == 0) return error.NotPortedYet;
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
+        if (e.hot) |h| try h.mask(e.s, rd.pick_r, R * (sl - 1), li); // (the probe: the hot experts' slots add nothing)
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
@@ -857,6 +858,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
         if (two2d(e) != null) return error.NotPortedYet;
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
+        if (e.hot) |h| try h.mask(e.s, rd.pick_r, R * (sl - 1), li); // (the probe: the hot experts' slots add nothing)
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);

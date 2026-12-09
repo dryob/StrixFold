@@ -60,6 +60,22 @@ pub const params = struct {
 };
 
 const SendK = gpu.Kernel("r9700.send", params.Send);
+pub const HotMaskK = gpu.Kernel("r9700.hot_mask", extern struct { pick: u64, hot: u64, n: u32, experts: u32 });
+
+/// Tier H's probe (TF_DS_R9700_HOTSKIP=FILE, every rank alike; a measurement): the hot experts' routed slots are left
+/// out of every decode round. `hot` is u8 [layers][experts] in this rank's VRAM.
+pub const HotSkip = struct {
+    k: HotMaskK,
+    hot: u64,
+    experts: usize,
+
+    pub fn mask(h: *const HotSkip, s: gpu.Stream, pick: u64, n: usize, layer: usize) !void {
+        try h.k.launch(s, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, .{ .pick = pick, .hot = h.hot + layer * h.experts, .n = @intCast(n), .experts = @intCast(h.experts) });
+    }
+};
+/// The probe's file (model.zig reads it before the plan text) and its sha256's first 8 hex digits.
+pub var hotskip_file: ?[*:0]const u8 = null;
+pub var hotskip_id: [8]u8 = @splat('0');
 const AwaitK = gpu.Kernel("r9700.await", params.Await);
 
 extern "c" fn mlock(addr: *const anyopaque, len: usize) c_int;

@@ -179,6 +179,8 @@ pub const Model = struct {
     dk: ?dense.Kernels = null, // HIP: dense.hip's kernels, when the kit has them (Engine.dk)
     r9: ?r9700.R9700 = null, // HIP rank 0 with TF_DS_R9700=shared (Engine.r9)
     r9_want: bool = false, // rank 0 with TF_DS_R9700=shared: an offloaded round needs r9
+    hot: ?r9700.HotSkip = null, // TF_DS_R9700_HOTSKIP (Engine.hot)
+    hot_buf: ?gpu.DeviceBuffer = null,
     edit_id: []const u8 = "", // TF_DS_EDIT's file (edit.zig): its SHA-256's first 16 hex characters, "" when none
     rdma_mod: ?gpu.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
     ring: ?*prompt.Ring = null,
@@ -281,6 +283,8 @@ pub const Model = struct {
         m.dk = null;
         m.r9 = null;
         m.r9_want = false;
+        m.hot = null;
+        m.hot_buf = null;
         round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch return error.BadSetting else 0;
         if (round_twice > 2) return error.BadSetting;
         if (round_twice != 0) std.log.info("dsv41: TF_DS_ROUND_TWICE={d}: every decode round runs twice (a replay test)", .{round_twice});
@@ -289,6 +293,10 @@ pub const Model = struct {
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         weights.fuse_shared = if (std.c.getenv("TF_DS_SHARED_FUSE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
         if (weights.fuse_shared) std.log.info("dsv41: TF_DS_SHARED_FUSE: an edited block's shared expert runs in the experts' table in decode rounds", .{});
+        r9700.hotskip_file = null;
+        if (std.c.getenv("TF_DS_R9700_HOTSKIP")) |v| if (std.mem.span(v).len > 0) {
+            r9700.hotskip_file = v;
+        };
         if (std.c.getenv("TF_DS_R9700_PROBE")) |v| if (std.mem.span(v).len > 0) {
             round.skip_file = v;
             std.log.info("dsv41: TF_DS_R9700_PROBE: a round leaves the shared expert out while {s} exists (a measurement)", .{std.mem.span(v)});
@@ -461,6 +469,31 @@ pub const Model = struct {
             // kit's functions: the set's errdefer above is all there is to undo)
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
             m.dk = try hip_load.dense(m.kit);
+            if (r9700.hotskip_file) |hf| {
+                const want = c.layers * c.experts;
+                var raw: [40 * 384]u8 = undefined;
+                if (want > raw.len) return error.BadSetting;
+                const fd = std.c.open(hf, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+                if (fd < 0) return error.BadSetting;
+                defer _ = std.c.close(fd);
+                var got: usize = 0;
+                while (got < want) {
+                    const n = std.c.read(fd, raw[got..].ptr, want - got);
+                    if (n <= 0) return error.BadSetting;
+                    got += @intCast(n);
+                }
+                var extra: [1]u8 = undefined;
+                if (std.c.read(fd, &extra, 1) != 0) return error.BadSetting;
+                var hd: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(raw[0..want], &hd, .{});
+                r9700.hotskip_id = std.fmt.bytesToHex(hd[0..4].*, .lower);
+                var hot_n: usize = 0;
+                for (raw[0..want]) |x| hot_n += @intFromBool(x != 0);
+                m.hot_buf = try gpu.DeviceBuffer.alloc(d, want);
+                try gpu.copyH2D(d, m.hot_buf.?.ptr, raw[0..want]);
+                m.hot = .{ .k = try r9700.HotMaskK.bind(m.kit, &.{}), .hot = m.hot_buf.?.ptr, .experts = c.experts };
+                std.log.info("dsv41: TF_DS_R9700_HOTSKIP {s} (sha {s}): {d} hot routed experts ({d:.1} a layer) are left out of decode rounds; the sums are not the model's (a measurement)", .{ std.mem.span(hf), r9700.hotskip_id, hot_n, @as(f64, @floatFromInt(hot_n)) / @as(f64, @floatFromInt(c.layers)) });
+            }
             if (r9700.shared and o.rank == 0) {
                 m.r9_want = true;
                 if (std.c.getenv("TF_DS_R9700_ROWS")) |v| {
@@ -483,6 +516,7 @@ pub const Model = struct {
         }
         errdefer m.unloadKernels();
         errdefer if (m.r9) |*x| x.close();
+        errdefer if (m.hot_buf) |*x| x.free();
         if (r9700.shared and (gpu.backend != .hip or sp.world != 2)) return error.NotPortedYet;
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
@@ -544,7 +578,7 @@ pub const Model = struct {
                 m.two.?.rings = &m.rdma_rings.?;
             }
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null, .hot = if (m.hot) |*x| x else null };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -645,6 +679,7 @@ pub const Model = struct {
             m.gpa.destroy(t);
         }
         if (m.r9) |*x| x.close();
+        if (m.hot_buf) |*x| x.free();
         m.rd.dropSide(&m.eng);
         m.rd.dropPrefetch();
         if (m.aio) |x| x.deinit();
@@ -724,6 +759,7 @@ pub const Model = struct {
             .image_rows = o.image_rows,
             .shared_fuse = weights.fuse_shared,
             .r9700 = r9700.shared,
+            .hotskip = if (r9700.hotskip_file != null) &r9700.hotskip_id else "",
         });
         return id;
     }
@@ -755,7 +791,8 @@ pub const Model = struct {
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
         image_rows: usize = image_rows_default, // " image_tokens=N", only when not the default
         shared_fuse: bool = false, // TF_DS_SHARED_FUSE (weights.fuse_shared): " shared_fuse=1", only when on
-        r9700: bool = false, // TF_DS_R9700=shared (r9700.shared): " r9700=shared" last, only when on
+        r9700: bool = false, // TF_DS_R9700=shared (r9700.shared): " r9700=shared", only when on
+        hotskip: []const u8 = "", // TF_DS_R9700_HOTSKIP's file (its sha's first 8 hex): " hotskip=..." last, only when on
     };
 
     /// The handshake's plan text (identity), in `buf`.
@@ -764,7 +801,7 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -772,6 +809,8 @@ pub const Model = struct {
             img,
             if (p.shared_fuse) " shared_fuse=1" else "",
             if (p.r9700) " r9700=shared" else "",
+            if (p.hotskip.len > 0) " hotskip=" else "",
+            p.hotskip,
         });
     }
 
