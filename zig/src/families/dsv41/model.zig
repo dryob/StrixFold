@@ -178,6 +178,7 @@ pub const Model = struct {
     aux: tri_aux.Aux = .{}, // their kernels (Engine.t.aux)
     dk: ?dense.Kernels = null, // HIP: dense.hip's kernels, when the kit has them (Engine.dk)
     r9: ?r9700.R9700 = null, // HIP rank 0 with TF_DS_R9700=shared (Engine.r9)
+    r9_want: bool = false, // rank 0 with TF_DS_R9700=shared: an offloaded round needs r9
     edit_id: []const u8 = "", // TF_DS_EDIT's file (edit.zig): its SHA-256's first 16 hex characters, "" when none
     rdma_mod: ?gpu.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
     ring: ?*prompt.Ring = null,
@@ -279,6 +280,7 @@ pub const Model = struct {
         m.aux = .{};
         m.dk = null;
         m.r9 = null;
+        m.r9_want = false;
         round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch return error.BadSetting else 0;
         if (round_twice > 2) return error.BadSetting;
         if (round_twice != 0) std.log.info("dsv41: TF_DS_ROUND_TWICE={d}: every decode round runs twice (a replay test)", .{round_twice});
@@ -460,6 +462,12 @@ pub const Model = struct {
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
             m.dk = try hip_load.dense(m.kit);
             if (r9700.shared and o.rank == 0) {
+                m.r9_want = true;
+                if (std.c.getenv("TF_DS_R9700_ROWS")) |v| {
+                    const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting;
+                    if (n == 0 or n > r9700.rows_max) return error.BadSetting;
+                    r9700.rows_cap = n;
+                }
                 // no slab or no ready helper: the model starts all the same; the first round finds the offload
                 // unavailable (Model.r9Usable), trips the breaker and both ranks run as without TF_DS_R9700
                 m.r9 = r9700.R9700.open(d, m.kit, caps.wall_clock_hz) catch |err| switch (err) {
@@ -1364,6 +1372,9 @@ pub const Model = struct {
     }
 
     fn verifyOnce(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+        // Tier S on rank 0 with no helper object: this round would leave the shared expert out and add nothing for
+        // it. Refused before it runs (lanes.zig ends the offload before its first round; this is every other caller's)
+        if (m.r9_want and m.r9 == null and r9700.active() and !round.force_skip) return error.R9700Failed;
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();

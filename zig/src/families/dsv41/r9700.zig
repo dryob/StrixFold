@@ -78,9 +78,12 @@ pub fn active() bool {
     return shared and !tripped and !plain_round;
 }
 
-/// Whether a round of `rows` rows can be offloaded at all.
+/// TF_DS_R9700_ROWS (rank 0; 1..16, default 16): a round of more rows than this runs plain on both ranks.
+pub var rows_cap: usize = rows_max;
+
+/// Whether a round of `rows` rows is offloaded.
 pub fn fits(rows: usize) bool {
-    return rows <= rows_max;
+    return rows <= rows_cap;
 }
 
 pub const R9700 = struct {
@@ -151,6 +154,7 @@ pub const R9700 = struct {
         std.log.info("dsv41: TF_DS_R9700=shared: slab {s}, helper epoch {d}, seq {d}, deadline {d} us (soft {d} us); a miss reruns its round without the offload", .{ std.mem.span(path), epoch, req, deadline_us, soft_us });
         const stale_ms: u64 = if (std.c.getenv("TF_DS_R9700_STALE_MS")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting else 1500;
         if (stale_ms == 0) return error.BadSetting;
+        std.log.info("dsv41: TF_DS_R9700=shared: rounds of up to {d} rows are offloaded; a heartbeat older than {d} ms ends the offload", .{ rows_cap, stale_ms });
         return .{ .stale_ns = stale_ms * std.time.ns_per_ms, .map = map, .slab = slab, .slab_dev = try slab.device(), .state_buf = state_buf, .state = st, .state_dev = try state_buf.device(), .send = send, .wait = wait, .deadline_ticks = ticks(wall_clock_hz, deadline_us), .hz = wall_clock_hz };
     }
 
