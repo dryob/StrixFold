@@ -1032,7 +1032,7 @@ fn skipMode() u8 {
     var buf: [512]u8 = undefined;
     var mode: u8 = 0;
     for ([_][]const u8{ ".t", ".e" }, 0..) |suffix, bit| {
-        const path = std.fmt.bufPrintZ(&buf, "{s}{s}", .{ std.mem.span(f), suffix }) catch continue;
+        const path = std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ std.mem.span(f), suffix }, 0) catch continue;
         if (std.c.access(path.ptr, 0) == 0) mode |= @as(u8, 1) << @intCast(bit);
     }
     return mode;
