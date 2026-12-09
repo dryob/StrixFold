@@ -91,9 +91,17 @@ pub const Layer = struct {
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
     experts: Experts = undefined, // the routed experts and, unless `shared` is set, the shared one last
     shared: ?SharedFfn = null, // the shared expert alone (w2 dense or edited): experts.count is the routed experts'
+    // fuse_shared on an edited block: the table holds the shared expert too (experts.count is the routed experts' + 1,
+    // as in a block that is not edited) and a decode round runs it there, its edit after; `shared` stays for the
+    // prompt chunks
+    shared_fused: bool = false,
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
 };
+
+/// TF_DS_SHARED_FUSE=1 (every rank alike; model.zig sets it before the weights load): an edited block's shared expert
+/// is loaded into the routed experts' table as well (Layer.shared_fused).
+pub var fuse_shared: bool = false;
 
 pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64 };
 
@@ -550,7 +558,8 @@ const Loader = struct {
         const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
         if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
         const shared_alone = dense_w2 or w2_edit != null;
-        lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone);
+        lay.shared_fused = fuse_shared and w2_edit != null;
+        lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone and !lay.shared_fused);
         if (shared_alone) {
             var pb: [256]u8 = undefined;
             lay.shared = .{

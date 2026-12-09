@@ -200,7 +200,10 @@ pub const Round = struct {
     sh_u: u64 = 0,
     sh_h: u64 = 0,
     sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [R, D]; zero when no block is edited)
-    skip_shared: bool = false, // this round leaves the shared expert out (skip_file; its sum is then not the model's)
+    // this round leaves the shared expert out (skip_file; its sum is then not the model's): bit 0 in the blocks that
+    // hold it in the table, bit 1 in the blocks that have it apart (Layer.shared)
+    skip_shared: u8 = 0,
+    mw_z: u64 = 0, // fp32 [R, slots]: a fused block's weights, the shared slot's 0 (its column stays zero)
     pm: u64, // fp32 [R, D]
     gm: u64, // fp32 [world, R, D]
     // Engram
@@ -352,6 +355,12 @@ pub const Round = struct {
             rd.sh_h = try a.take(R * sh.w1.n * 2);
             break;
         }
+        rd.mw_z = 0;
+        for (w.layers) |lay| if (lay.shared_fused) {
+            rd.mw_z = try a.take(R * e.slots() * 4);
+            try prompt.fill(e, rd.mw_z, 0, R * e.slots() * 4);
+            break;
+        };
         // an edited down's rows before their edit (prompt.SharedBufs.y)
         for (w.layers) |lay| if (lay.shared) |sh| if (sh.edit != null) {
             rd.sh_y = try a.take(R * d * 4);
@@ -819,23 +828,34 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const sl = e.slots();
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
     // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
-    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - @intFromBool(lay.shared == null), rd.pick, rd.mw, R, c.experts, sl);
+    const in_table = lay.shared == null or lay.shared_fused;
+    const skip = rd.skip_shared & (if (lay.shared == null) @as(u8, 1) else 2) != 0;
+    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - @intFromBool(in_table), rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
-    if (lay.shared) |sh| {
-        // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
-        if (two2d(e) != null) return error.NotPortedYet;
-        try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
-        var xsd = ch.xsd;
-        xsd.slots = sl - 1;
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
-        if (!rd.skip_shared) try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
-    } else if (rd.skip_shared) {
+    if (in_table and skip) {
         // the shared expert is the table's last entry: the routed slots alone through the table (its slot dropped)
         if (two2d(e) != null or rd.pick_r == 0) return error.NotPortedYet;
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
+    } else if (lay.shared_fused) {
+        // an edited block's shared expert in the table: every slot through it, the shared slot's weight 0 (the routed
+        // slots' sum, the same fma chain), then its output rows (the scratch's y, the last slot of each row) edited
+        // and added
+        if (two2d(e) != null or rd.mw_z == 0) return error.NotPortedYet;
+        const ed = lay.shared.?.edit orelse return error.SharedDownNotEdited;
+        try e.ops.copyRows(e.s, rd.mw, sl * 4, rd.mw_z, sl * 4, (sl - 1) * 4, R);
+        try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw_z, rd.moeOut(e), R, c.swiglu_limit);
+        try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.xsd.y + (sl - 1) * c.hidden * 4, sl * c.hidden, rd.moeOut(e), c.hidden, c.hidden, R, true);
+    } else if (lay.shared) |sh| {
+        // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
+        if (two2d(e) != null) return error.NotPortedYet;
+        try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
+        var xsd = ch.xsd;
+        xsd.slots = sl - 1;
+        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
+        if (!skip) try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
     } else if (two2d(e)) |tw| {
         // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
         try exl3_experts2d.decodeGateUp(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
@@ -951,7 +971,7 @@ pub const Graphs = struct {
     /// (0: never), the check that the eager path leaves the state the graphs do.
     eager_every: u64 = 0,
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: bool = false };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: u8 = 0 };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -1005,6 +1025,19 @@ pub const Graphs = struct {
 /// shared expert runs elsewhere; the sum, and so the text, is then not the model's). Graphs keep the two apart.
 pub var skip_file: ?[*:0]const u8 = null;
 
+/// The round's skip bits from skip_file: FILE itself: both; FILE.t: the table blocks; FILE.e: the blocks apart.
+fn skipMode() u8 {
+    const f = skip_file orelse return 0;
+    if (std.c.access(f, 0) == 0) return 3;
+    var buf: [512]u8 = undefined;
+    var mode: u8 = 0;
+    for ([_][]const u8{ ".t", ".e" }, 0..) |suffix, bit| {
+        const path = std.fmt.bufPrintZ(&buf, "{s}{s}", .{ std.mem.span(f), suffix }) catch continue;
+        if (std.c.access(path.ptr, 0) == 0) mode |= @as(u8, 1) << @intCast(bit);
+    }
+    return mode;
+}
+
 /// A round of these rows through every layer and the head: rd.logits [R, vocab] and rd.taps. The caches (ring, the
 /// compressed rows, the positional store) are the prompt's, extended by the rows; eh: the Engram host (the rows' n-grams
 /// hashed from `seq`, the whole sequence's ids through the rows'). With `graphs` each stretch runs as its graph and a
@@ -1025,7 +1058,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.has_cblk = false;
     rd.kk = 0;
     // TF_DS_R9700_PROBE (a measurement): this rank leaves the shared expert out of the round while the file exists
-    rd.skip_shared = if (skip_file) |f| std.c.access(f, 0) == 0 else false;
+    rd.skip_shared = skipMode();
     try setGlue(e, rd, rows);
     var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
     // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
