@@ -200,6 +200,7 @@ pub const Round = struct {
     sh_u: u64 = 0,
     sh_h: u64 = 0,
     sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [R, D]; zero when no block is edited)
+    skip_shared: bool = false, // this round leaves the shared expert out (skip_file; its sum is then not the model's)
     pm: u64, // fp32 [R, D]
     gm: u64, // fp32 [world, R, D]
     // Engram
@@ -827,7 +828,14 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
-        try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
+        if (!rd.skip_shared) try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
+    } else if (rd.skip_shared) {
+        // the shared expert is the table's last entry: the routed slots alone through the table (its slot dropped)
+        if (two2d(e) != null or rd.pick_r == 0) return error.NotPortedYet;
+        try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
+        var xsd = ch.xsd;
+        xsd.slots = sl - 1;
+        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
     } else if (two2d(e)) |tw| {
         // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
         try exl3_experts2d.decodeGateUp(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
@@ -943,7 +951,7 @@ pub const Graphs = struct {
     /// (0: never), the check that the eager path leaves the state the graphs do.
     eager_every: u64 = 0,
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32 };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: bool = false };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -992,6 +1000,11 @@ pub const Graphs = struct {
     }
 };
 
+/// TF_DS_R9700_PROBE=FILE (a measurement, each rank its own; unset: off, the rounds as before): while FILE exists a
+/// decode round leaves the shared expert out of every layer's MoE sum on this rank (the time a rank saves when the
+/// shared expert runs elsewhere; the sum, and so the text, is then not the model's). Graphs keep the two apart.
+pub var skip_file: ?[*:0]const u8 = null;
+
 /// A round of these rows through every layer and the head: rd.logits [R, vocab] and rd.taps. The caches (ring, the
 /// compressed rows, the positional store) are the prompt's, extended by the rows; eh: the Engram host (the rows' n-grams
 /// hashed from `seq`, the whole sequence's ids through the rows'). With `graphs` each stretch runs as its graph and a
@@ -1011,6 +1024,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.has_cand = false;
     rd.has_cblk = false;
     rd.kk = 0;
+    // TF_DS_R9700_PROBE (a measurement): this rank leaves the shared expert out of the round while the file exists
+    rd.skip_shared = if (skip_file) |f| std.c.access(f, 0) == 0 else false;
     try setGlue(e, rd, rows);
     var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
     // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
@@ -1035,7 +1050,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn }, e, rd, ch, cs, rings, &cy, li, end);
+            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .skip_shared = rd.skip_shared }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;

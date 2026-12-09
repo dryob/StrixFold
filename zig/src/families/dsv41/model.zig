@@ -273,6 +273,10 @@ pub const Model = struct {
         m.dk = null;
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
+        if (std.c.getenv("TF_DS_R9700_PROBE")) |v| if (std.mem.span(v).len > 0) {
+            round.skip_file = v;
+            std.log.info("dsv41: TF_DS_R9700_PROBE: a round leaves the shared expert out while {s} exists (a measurement)", .{std.mem.span(v)});
+        };
         m.spans = .empty;
         m.img_buf = null;
         m.host = std.heap.ArenaAllocator.init(gpa);
