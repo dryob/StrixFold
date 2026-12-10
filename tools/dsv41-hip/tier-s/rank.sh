@@ -16,6 +16,8 @@ serve_load "$RANK"
 # --prefetch (rank 1), exactly as the conf's own value would.
 case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; esac
 pd=$here/prefix-$MODE${R9_L2:+-l2$R9_L2}
+# this host's prompt-cache directory elsewhere (a roomier filesystem the container mounts): its parent's path in $here/prefix-root
+[ -s "$here/prefix-root" ] && pd=$(head -n 1 "$here/prefix-root")/prefix-$MODE${R9_L2:+-l2$R9_L2}
 serve_env
 serve_cmd
 extra=(TF_DS_R9700_PROBE="$here/skip" TF_DS_PROMPT_DISK_DIR="$pd")
