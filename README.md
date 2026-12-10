@@ -1,3 +1,22 @@
+> **Fork notes (dryob/StrixFold).** This is a working fork of
+> [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold) kept for one two-box Strix Halo deployment.
+> Upstream's README follows unchanged. Nothing here is endorsed by upstream; the code is Apache-2.0 like upstream.
+>
+> | branch | what it is |
+> |---|---|
+> | `ds41-prod` (default) | the deployed build: upstream `main` (`89dd6b7`) + PR #76 (`TF_LOG_TIME`) + this note. Code tree is identical to `prod-log-time` |
+> | `prod-log-time` | the same code without this note (commit `0337c21`) |
+> | `r9700-tier-s` | experimental: offload each MoE layer's shared expert to a discrete Radeon AI PRO R9700 (gfx1201) helper process through a shared-memory slab; default off, a missed deadline replays the round without it |
+> | `w61-safety` | `r9700-tier-s` plus safety work: no-helper fallback, NaN rejection, heartbeat, row cap, breaker re-arm |
+> | `w61-tierh` | `w61-safety` plus a measurement-only hot-expert skip switch (default off, not a feature) |
+> | `feat/tbstream-transport` | experimental `tbstream` USB4 transport backend (HIP/TP2); not hardware-qualified |
+> | `main` | upstream `main`, untouched |
+>
+> Everything experimental is off unless its setting is turned on. Host-specific values (addresses, paths, model
+> locations) live in an untracked `my.conf` outside the repository that `tools/dsv41-hip/serve.conf` documents; the
+> tree itself carries no machine names, addresses or keys. Hardware-test runbooks for the experimental branches are
+> kept privately, so `TBSTREAM-TEST.md` is only an outline.
+
 # StrixFold
 
 [![Discord](https://img.shields.io/badge/Discord-StrixFold-5865F2?logo=discord&logoColor=white)](https://discord.gg/D4FgAJnKd9)
