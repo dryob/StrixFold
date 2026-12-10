@@ -1308,16 +1308,15 @@ pub const EngramHost = struct {
     t_decode: u64 = 0,
     t_upload: u64 = 0,
     calls: u64 = 0,
-    // a prompt chunk's rows read ahead on a thread (engramReadAhead): Engram layer j's rows of the chunk at
-    // [ahead_start, ahead_start + ahead_n), ready when ahead_ready[j]
-    ahead_w: [2][]u8 = .{ &.{}, &.{} },
-    ahead_s: [2][]u8 = .{ &.{}, &.{} },
-    ahead_rows: [2][]u16 = .{ &.{}, &.{} },
-    ahead_flat: [2][]i64 = .{ &.{}, &.{} },
-    ahead_ready: [2]bool = .{ false, false },
-    ahead_start: usize = 0,
-    ahead_n: usize = 0,
-    ahead_err: ?anyerror = null,
+    // a prompt chunk's rows read ahead on a thread (engramReadAhead) into a set: Engram layer j's rows of the chunk at
+    // [start, start + n), ready when its ready[j]. The chunk in hand takes its rows from sets[cur]; the chunk before
+    // planned them into sets[planned]. Without `early` there is one set (cur = planned = 0, as before); with it
+    // (TF_DS_ENGRAM_EARLY) the next chunk's rows go to the other set, so their read can start while this chunk still
+    // keeps its second Engram layer's rows.
+    sets: [2]AheadSet = .{ .{}, .{} },
+    cur: usize = 0,
+    planned: usize = 0,
+    early: bool = false,
     // a profile's prompt Engram split (ns summed, the stream synchronized at each cut): the rows ready on the host,
     // their upload, the projection, the quarters' exchange, the sum and gate
     p_rows: u64 = 0,
@@ -1333,22 +1332,8 @@ pub const EngramHost = struct {
         const hi = (rank + 1) * cols / world;
         const k = hi - lo;
         const t = tables.layers.get(@intCast(c.engram_layers.slice()[0])) orelse return error.MissingEngramTable;
-        var aw: [2][]u8 = .{ &.{}, &.{} };
-        var as: [2][]u8 = .{ &.{}, &.{} };
-        var ar: [2][]u16 = .{ &.{}, &.{} };
-        var af: [2][]i64 = .{ &.{}, &.{} };
-        for (0..@min(2, c.engram_layers.slice().len)) |j| {
-            const tj = tables.layers.get(@intCast(c.engram_layers.slice()[j])) orelse return error.MissingEngramTable;
-            aw[j] = try gpa.alloc(u8, cap * k * tj.row_w);
-            as[j] = try gpa.alloc(u8, cap * k * tj.row_s);
-            ar[j] = try gpa.alloc(u16, cap * k * tj.row_w);
-            af[j] = try gpa.alloc(i64, cap * k);
-        }
         return .{
-            .ahead_w = aw,
-            .ahead_s = as,
-            .ahead_rows = ar,
-            .ahead_flat = af,
+            .sets = .{ try allocSet(gpa, c, hasher, tables, k, cap), .{} },
             .hasher = hasher,
             .tables = tables,
             .pool = pool,
@@ -1361,41 +1346,75 @@ pub const EngramHost = struct {
             .rows = try gpa.alloc(u16, cap * k * t.row_w),
         };
     }
+
+    fn allocSet(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, k: usize, cap: usize) !AheadSet {
+        var st: AheadSet = .{ .hashes = try gpa.alloc(i64, cap * hasher.layers * hasher.cols()) };
+        for (0..@min(2, c.engram_layers.slice().len)) |j| {
+            const tj = tables.layers.get(@intCast(c.engram_layers.slice()[j])) orelse return error.MissingEngramTable;
+            st.w[j] = try gpa.alloc(u8, cap * k * tj.row_w);
+            st.s[j] = try gpa.alloc(u8, cap * k * tj.row_s);
+            st.rows[j] = try gpa.alloc(u16, cap * k * tj.row_w);
+            st.flat[j] = try gpa.alloc(i64, cap * k);
+        }
+        return st;
+    }
+
+    /// TF_DS_ENGRAM_EARLY: the second read-ahead set (as init's first, for chunks of `cap` rows).
+    pub fn enableEarly(eh: *EngramHost, gpa: std.mem.Allocator, c: *const Config, cap: usize) !void {
+        eh.sets[1] = try allocSet(gpa, c, eh.hasher, eh.tables, eh.hi - eh.lo, cap);
+        eh.early = true;
+    }
+};
+
+/// One chunk's Engram rows read ahead (EngramHost.sets): the n-grams' hashes, and each of the first two Engram layers'
+/// row ids, FP8 rows, scales and decoded rows.
+pub const AheadSet = struct {
+    hashes: []i64 = &.{}, // [cap][layers][cols]
+    w: [2][]u8 = .{ &.{}, &.{} },
+    s: [2][]u8 = .{ &.{}, &.{} },
+    rows: [2][]u16 = .{ &.{}, &.{} },
+    flat: [2][]i64 = .{ &.{}, &.{} },
+    ready: [2]bool = .{ false, false },
+    start: usize = 0,
+    n: usize = 0,
+    err: ?anyerror = null,
 };
 
 /// A prompt chunk's Engram layer j rows ahead of its layer, on a thread of the caller's while the GPU runs the layers
-/// before it: the n-grams hashed (j 0: every layer's at once), the rows read and decoded into ahead_rows[j], exactly
-/// as engramApply would at the layer. Errors land in ahead_err.
-pub fn engramReadAhead(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) void {
-    engramAhead1(eh, c, seq, start, n, j) catch |err| {
-        eh.ahead_err = err;
+/// before it: the n-grams hashed (j 0: every layer's at once), the rows read and decoded into set si's rows[j], exactly
+/// as engramApply would at the layer. Errors land in the set's err.
+pub fn engramReadAhead(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, si: usize) void {
+    engramAhead1(eh, c, seq, start, n, j, si) catch |err| {
+        eh.sets[si].err = err;
     };
 }
 
-/// The next chunk's rows of both Engram layers (fillChunk starts it once this chunk's last Engram layer is applied).
-pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize) void {
+/// The next chunk's rows of both Engram layers into set si (fillChunk starts it once this chunk's last Engram layer is
+/// applied; with TF_DS_ENGRAM_EARLY once its first is, when the chunk has its own second layer's rows already).
+pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, si: usize) void {
     for (0..@min(2, c.engram_layers.slice().len)) |j| {
-        engramAhead1(eh, c, seq, start, n, j) catch |err| {
-            eh.ahead_err = err;
+        engramAhead1(eh, c, seq, start, n, j, si) catch |err| {
+            eh.sets[si].err = err;
             return;
         };
     }
 }
 
-fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) !void {
+fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, si: usize) !void {
     const li = c.engram_layers.slice()[j];
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
     const cols = eh.hasher.cols();
     const k = eh.hi - eh.lo;
-    if (j == 0) eh.hasher.hashes(seq, start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
+    const st = &eh.sets[si];
+    if (j == 0) eh.hasher.hashes(seq, start, n, st.hashes[0 .. n * eh.hasher.layers * cols]);
     for (0..n) |r| {
-        for (0..k) |q| eh.ahead_flat[j][r * k + q] = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
+        for (0..k) |q| st.flat[j][r * k + q] = st.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
     }
     const m = n * k;
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
-    if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
-    engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
-    eh.ahead_ready[j] = true;
+    if (eh.paio) |aio| try aioGather(aio, t, st.flat[j][0..m], st.w[j][0 .. m * t.row_w], st.s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, st.flat[j][0..m], st.w[j][0 .. m * t.row_w], st.s[j][0 .. m * t.row_s]);
+    engram.decodeRows(st.w[j][0 .. m * t.row_w], st.s[j][0 .. m * t.row_s], st.rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+    st.ready[j] = true;
 }
 
 /// Layer li's Engram on the chunk (engram_apply, no image span), as _forward_k runs it before the attention mixes: a
@@ -1439,9 +1458,10 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
     var tq = if (prof) pstamp(e, eh) else 0;
     // the rows read ahead (fillChunk's thread) when they cover this chunk's, else read here
     var rows: []u16 = eh.rows;
-    if (l < 2 and eh.ahead_ready[l] and eh.ahead_start <= ch.start and ch.start + n <= eh.ahead_start + eh.ahead_n) {
-        rows = eh.ahead_rows[l][(ch.start - eh.ahead_start) * k * t.row_w ..];
-        if (ch.start + n == eh.ahead_start + eh.ahead_n) eh.ahead_ready[l] = false;
+    const st = &eh.sets[eh.cur];
+    if (l < 2 and st.ready[l] and st.start <= ch.start and ch.start + n <= st.start + st.n) {
+        rows = st.rows[l][(ch.start - st.start) * k * t.row_w ..];
+        if (ch.start + n == st.start + st.n) st.ready[l] = false;
     } else {
         eh.hasher.hashes(seq, ch.start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
         for (0..n) |r| {
