@@ -32,7 +32,7 @@ Measured on two Strix Halo nodes (gfx1151) with the card on rank 0's host, `L2_P
 | `rank1-drop-in.conf`, `rank1-stop.sh` | rank 1 host (user unit) | makes the unit that starts rank 1 run `rank.sh 1 r9` |
 | `helper/` | build once | `helper.hip`, `slab.h`, `build.sh` (builds the helper and its `.hsaco` kernels from this repo's kernel sources) |
 
-The scripts contain no host name, address or path: everything comes from the env file. `install.sh render /tmp/units` shows the exact units without touching the system.
+The scripts contain no host name, address, path or service name: everything comes from the env file, and the names of further units or containers that may hold a GPU process beside the attached card come from `/etc/tier-s/gpu-allow` (local to the machine, optional, one name a line, `#` comments; without it `tier-s.sh rank0-pre` accepts only the helper's and rank 0's units). `install.sh render /tmp/units` shows the exact units without touching the system.
 
 ## Setup (once)
 
@@ -65,6 +65,9 @@ You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9
 8. **Build every engine for the pair in the same directory.** The kit manifest's sha is part of the prompt cache's identity and the hand-written kernel objects' bytes depend on the build directory's path: the same commit built in two directories gives two kits, hence an empty prompt cache after the swap.
 9. **Check the host's free memory before a compile on the rank 0 host.** A full engine compile takes about 4 GiB beside a model that leaves a few; a memory cap on the build container limits the build, not the dip.
 
+10. **Replace the helper's file by a rename, never by a copy onto it** (`cp new helper.new && mv helper.new helper`): a copy onto the running helper's executable fails ("text file busy") and leaves a half-done swap. `tier-s.sh` waits for the READY line of the helper's current start, not for one earlier in the boot's journal.
+11. **A reply that an offload trip interrupts differs from the Tier S reference** (the rounds after the trip run plain for the re-arm time): compare reply bytes only between runs without a trip.
+
 ## Settings `rank.sh` reads from files in `$TIER_S_DIR` (none = the build's defaults)
 
 | file | rank | setting |
@@ -75,6 +78,7 @@ You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9
 | `prefix-root` (a path) | each its own | the parent of the prompt-cache directory (see rule 6) |
 | `engram-dir` (a path) | each its own | the Engram tables elsewhere; keep the directory's name (a symlink of the same name does), the prompt cache's identity has it |
 | `engram-readers` (a number), `engram-early` | each its own | `TF_DS_ENGRAM_READERS`, `TF_DS_ENGRAM_EARLY=1` (measured: no gain on never-seen 11K / 22K / 50K-token prompts, bytes identical; off) |
+| `draft-experts` | both, the same | `TF_DS_DRAFT_EXPERTS=r9700`: no rank loads the DSpark drafter's expert tables; the helper computes each drafter stage's whole MoE (needs the helper started with `TF_P5_DRAFTER_PACK`, a file made by `helper/stage_draft.py`, and `helper/build.sh`'s `drx-*.hsaco`). Measured: 3.2 GiB less GPU memory on each rank, replies byte-identical, prompt cache kept, prefill not slower; drafted single-stream decode 2–3 % slower (about 1.3 ms a round); without a usable helper, and for 30 s after every offload trip, the pair drafts nothing (single-stream decode about 30 instead of 74 tok/s). Off by default |
 | `logits-sha`, `coll-time` | rank 0 | test gates (`TF_DS_LOGITS_SHA=1`; `TF_DS_COLL_TIME=1`, see rule 7) |
 
 ## Rollback (no card)

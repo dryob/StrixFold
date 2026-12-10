@@ -66,6 +66,9 @@ if [ -s "$here/graphs-max" ]; then gm=$(tr -cd 0-9 < "$here/graphs-max" | head -
 # the keep grain (TF_DS_KEEP_GRAIN=N, EVERY rank alike: the same file on both hosts or on neither): a prompt pass keeps its
 # last state at a multiple of N rows instead of the 2048-row chunk end (a conversation's next turn runs less again)
 if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -c 5); [ -n "$kg" ] && extra+=(TF_DS_KEEP_GRAIN="$kg"); fi
+# the drafter's experts on the card (TF_DS_DRAFT_EXPERTS=r9700, EVERY rank alike: the file on both hosts or on neither; needs the
+# helper started with its drafter pack): no rank loads the DSpark stages' experts; without a usable helper the pair drafts nothing
+[ -e "$here/draft-experts" ] && extra+=(TF_DS_DRAFT_EXPERTS=r9700)
 # Engram host settings, each rank its own: the reader threads (TF_DS_ENGRAM_READERS=N; 64 without the file) and the earlier
 # read-ahead (TF_DS_ENGRAM_EARLY=1: the next chunk's rows are read from this chunk's first Engram layer on)
 if [ -s "$here/engram-readers" ]; then er=$(tr -cd 0-9 < "$here/engram-readers" | head -c 4); [ -n "$er" ] && extra+=(TF_DS_ENGRAM_READERS="$er"); fi
