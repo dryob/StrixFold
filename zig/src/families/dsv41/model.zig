@@ -571,6 +571,10 @@ pub const Model = struct {
         if (o.graphs) {
             m.graphs = round.Graphs.init(gpa);
             if (std.c.getenv("TF_DS_GRAPHS_EAGER")) |v| m.graphs.?.eager_every = std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting;
+            if (std.c.getenv("TF_DS_GRAPHS_MAX")) |v| {
+                m.graphs.?.cap = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting;
+                if (m.graphs.?.cap != 0) std.log.info("dsv41: TF_DS_GRAPHS_MAX={d}: at most that many captured stretches are kept (the one used longest ago is dropped)", .{m.graphs.?.cap});
+            }
         }
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);

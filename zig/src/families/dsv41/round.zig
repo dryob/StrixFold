@@ -976,9 +976,17 @@ pub const Graphs = struct {
     /// TF_DS_GRAPHS_EAGER=N (every rank alike): every Nth round runs its stretches eagerly instead of from their graphs
     /// (0: never), the check that the eager path leaves the state the graphs do.
     eager_every: u64 = 0,
+    /// TF_DS_GRAPHS_MAX=N (each rank its own; 0, the default: no bound, as before): at most N captured stretches are
+    /// kept. A capture beyond that first drops the stretch replayed longest ago (the stream synchronized, then its exec
+    /// destroyed); it is captured again when it next comes up. A capture and its replays launch the same kernels with
+    /// the same arguments, so the bytes do not depend on the bound. (Every exec holds device memory for its launches:
+    /// unbounded, a rank's GTT grows with every new rows / bucket / stretch / skip_shared it meets.)
+    cap: usize = 0,
+    dropped: u64 = 0,
+    tick: u64 = 0,
 
     pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: u8 = 0 };
-    const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
+    const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry, used: u64 = 0 };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
         return .{ .gpa = gpa };
@@ -1001,12 +1009,15 @@ pub const Graphs = struct {
             if (!std.meta.eql(en.start, cy.*)) return error.GraphStateMismatch;
             try en.exec.launchOn(e.s);
             g.replayed += 1;
+            g.tick += 1;
+            en.used = g.tick;
             cy.* = en.end;
             rd.kk = cy.kk;
             rd.has_cand = cy.has_cand;
             rd.has_cblk = cy.has_cblk;
             return;
         }
+        if (g.cap != 0) while (g.map.count() >= g.cap) try g.drop(e);
         const start = cy.*;
         try gpu.graph.beginCapture(e.s, .thread_local);
         stretch(e, rd, ch, cs, rings, cy, li, end, null) catch |err| {
@@ -1020,9 +1031,30 @@ pub const Graphs = struct {
         defer graph.deinit();
         var exec = try graph.instantiate();
         errdefer exec.deinit();
-        try g.map.put(g.gpa, key, .{ .exec = exec, .start = start, .end = cy.* });
+        g.tick += 1;
+        try g.map.put(g.gpa, key, .{ .exec = exec, .start = start, .end = cy.*, .used = g.tick });
         g.captured += 1;
+        if (g.captured % 32 == 0) std.log.info("dsv41: graphs: {d} captured, {d} kept, {d} dropped (TF_DS_GRAPHS_MAX {d})", .{ g.captured, g.map.count(), g.dropped, g.cap });
         try exec.launchOn(e.s);
+    }
+
+    /// Drops the stretch used longest ago. The stream is synchronized first: a launch of it may still be running
+    /// (a stretch ends with its graph's every stream joined, so the main stream's end is the graph's).
+    fn drop(g: *Graphs, e: *const Engine) !void {
+        var oldest: ?Key = null;
+        var best: u64 = std.math.maxInt(u64);
+        var it = g.map.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.used < best) {
+                best = kv.value_ptr.used;
+                oldest = kv.key_ptr.*;
+            }
+        }
+        const k = oldest orelse return;
+        try e.s.synchronize();
+        var gone = g.map.fetchRemove(k).?;
+        gone.value.exec.deinit();
+        g.dropped += 1;
     }
 };
 
