@@ -52,6 +52,29 @@ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
 
+/// TF_DS_KEEP_GRAIN=N (every rank alike; default chunk_rows: as before): a prompt pass keeps its last state at the
+/// multiple of N at or before its replay cut instead of the chunk end before it, so the conversation's next turn
+/// runs again at most N + the window rows of this prompt instead of up to a chunk. N divides chunk_rows and is a
+/// multiple of 16 (the compressors' ratio 2 and the candidates' blocks of 8 stay whole at a chunk's start). The pass
+/// cuts its chunk at that point (chunkLen); a resume from such a state runs a first short chunk to the next chunk
+/// line and is on the chunks' grid again. The sf-disk blocks and the cache's marks stay on the chunk grid.
+pub var keep_grain: usize = chunk_rows;
+
+/// Where a prompt of `len` tokens keeps its last state (replay = len - the window): 0, none.
+pub fn keepEnd(len: usize, replay: usize) usize {
+    return @min(replay, len - 1) / keep_grain * keep_grain;
+}
+
+/// The rows of a pass's chunk at `start` of a prompt of `len` tokens: a whole chunk or the prompt's rest, as before,
+/// with the default grain; else to the next chunk line, to the prompt's end, or to the keep point when it lies inside.
+pub fn chunkLen(start: usize, len: usize, replay: usize) usize {
+    if (keep_grain == chunk_rows) return @min(chunk_rows, len - start);
+    var n = @min(chunk_rows - start % chunk_rows, len - start);
+    const k = keepEnd(len, replay);
+    if (k > start and k - start < n) n = k - start;
+    return n;
+}
+
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
 pub const frame_protocol = 7;
@@ -231,6 +254,7 @@ pub const Model = struct {
     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
     // Engram rows during this one (fillChunk), joined before the prompt can change (joinAhead)
     fill_seq: []const i32 = &.{},
+    fill_replay: usize = 0, // the pass's replay cut, as its chunks carry it (the read-ahead plans the next chunk's rows with it)
     ahead: ?std.Thread = null,
     // the chunk before this one planned this chunk's Engram rows read-ahead (set where it plans it, whether or not its
     // thread started; cleared by joinAhead and by the chunk taking it): the same on every rank, so fillSplit decides
@@ -290,6 +314,13 @@ pub const Model = struct {
         weights.fuse_shared = if (std.c.getenv("TF_DS_SHARED_FUSE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
         weights.embed_link = if (std.c.getenv("TF_DS_EMBED_LINK")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
         if (weights.embed_link and (o.world != 2 or gpu.backend != .hip)) return error.BadSetting;
+        keep_grain = chunk_rows;
+        if (std.c.getenv("TF_DS_KEEP_GRAIN")) |v| if (std.mem.span(v).len > 0) {
+            const g = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting;
+            if (g < 16 or g % 16 != 0 or chunk_rows % g != 0) return error.BadSetting;
+            keep_grain = g;
+            if (g != chunk_rows) std.log.info("dsv41: TF_DS_KEEP_GRAIN={d}: a prompt pass keeps its last state at a multiple of {d} rows (its chunk is cut there)", .{ g, g });
+        }; // every rank alike
         if (weights.fuse_shared) std.log.info("dsv41: TF_DS_SHARED_FUSE: an edited block's shared expert runs in the experts' table in decode rounds", .{});
         if (std.c.getenv("TF_DS_R9700_PROBE")) |v| if (std.mem.span(v).len > 0) {
             round.skip_file = v;
@@ -743,6 +774,7 @@ pub const Model = struct {
             .shared_fuse = weights.fuse_shared,
             .r9700 = r9700.shared,
             .embed_link = weights.embed_link,
+            .keep_grain = keep_grain,
         });
         return id;
     }
@@ -775,16 +807,19 @@ pub const Model = struct {
         image_rows: usize = image_rows_default, // " image_tokens=N", only when not the default
         shared_fuse: bool = false, // TF_DS_SHARED_FUSE (weights.fuse_shared): " shared_fuse=1", only when on
         r9700: bool = false, // TF_DS_R9700=shared (r9700.shared): " r9700=shared", only when on
-        embed_link: bool = false, // TF_DS_EMBED_LINK (weights.embed_link): " embed_link=1" last, only when on
+        embed_link: bool = false, // TF_DS_EMBED_LINK (weights.embed_link): " embed_link=1", only when on
+        keep_grain: usize = chunk_rows, // TF_DS_KEEP_GRAIN: " keep_grain=N" last, only when not the chunk
     };
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {
+        var gb: [32]u8 = undefined;
+        const grain = if (p.keep_grain != chunk_rows) try std.fmt.bufPrint(&gb, " keep_grain={d}", .{p.keep_grain}) else "";
         var cb: [32]u8 = undefined;
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -793,6 +828,7 @@ pub const Model = struct {
             if (p.shared_fuse) " shared_fuse=1" else "",
             if (p.r9700) " r9700=shared" else "",
             if (p.embed_link) " embed_link=1" else "",
+            grain,
         });
     }
 
@@ -1013,6 +1049,7 @@ pub const Model = struct {
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        m.fill_replay = replay;
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1108,7 +1145,7 @@ pub const Model = struct {
                         ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
                 } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
                     // the next chunk's rows while this one's layers run
-                    const nn = @min(chunk_rows, m.fill_seq.len - start - n);
+                    const nn = chunkLen(start + n, m.fill_seq.len, m.fill_replay);
                     eh.ahead_start = start + n;
                     eh.ahead_n = nn;
                     eh.ahead_ready = .{ false, false };
@@ -1167,7 +1204,7 @@ pub const Model = struct {
             if (!eh.ahead_ready[j + 1])
                 ahead.* = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
         } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
-            const nn = @min(chunk_rows, m.fill_seq.len - start - n);
+            const nn = chunkLen(start + n, m.fill_seq.len, m.fill_replay);
             eh.ahead_start = start + n;
             eh.ahead_n = nn;
             eh.ahead_ready = .{ false, false };
