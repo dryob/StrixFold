@@ -11,6 +11,9 @@ const Plane = disk.Plane;
 const envVar = disk.envVar;
 
 /// A rank's namespace text (pd.namespaceOf names its directory): what its states' bytes depend on, less conf=/disk=.
+/// kit_sha256 is the kit manifest's: its hand-written objects' bytes depend on the build directory's path (12-10: the
+/// same commit built in two directories gave two manifests, in one directory twice the same), so builds for one
+/// deployment come from one directory or every build starts a new namespace.
 pub fn identityText(a: std.mem.Allocator, parts: Parts) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     const w = struct {
@@ -31,6 +34,7 @@ pub fn identityText(a: std.mem.Allocator, parts: Parts) ![]u8 {
     var it = std.mem.tokenizeScalar(u8, parts.plan, ' ');
     while (it.next()) |tok| {
         if (std.mem.startsWith(u8, tok, "conf=") or std.mem.startsWith(u8, tok, "disk=")) continue;
+        if (noStateBytes(tok)) continue;
         try w(&out, a, "plan.{s}", .{tok});
     }
     try w(&out, a, "engram={s}", .{parts.engram});
@@ -62,10 +66,17 @@ pub fn seedText(a: std.mem.Allocator, parts: Parts) ![]u8 {
     var it = std.mem.tokenizeScalar(u8, parts.plan, ' ');
     while (it.next()) |tok| {
         if (std.mem.startsWith(u8, tok, "conf=") or std.mem.startsWith(u8, tok, "disk=")) continue;
+        if (noStateBytes(tok)) continue;
         try w(&out, a, "plan.{s}", .{tok});
     }
     try w(&out, a, "block_tokens={d}", .{block_tokens});
     return out.toOwnedSlice(a);
+}
+
+/// Plan tokens that change no kept state's bytes, so a pair that turns them on or off keeps its states on disk:
+/// embed_link (the same embedding rows by another way) and keep_grain (the disk's states are chunk ends either way).
+fn noStateBytes(tok: []const u8) bool {
+    return std.mem.startsWith(u8, tok, "embed_link=") or std.mem.startsWith(u8, tok, "keep_grain=");
 }
 
 pub const Parts = struct {
