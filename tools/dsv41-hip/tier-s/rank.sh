@@ -58,6 +58,11 @@ if [ -s "$here/graphs-max" ]; then gm=$(tr -cd 0-9 < "$here/graphs-max" | head -
 # the embed link (TF_DS_EMBED_LINK=1, EVERY rank alike: the file must exist on both hosts or on neither; the handshake
 # refuses a pair that differs): only rank 0 keeps the token embedding table, the other rank gets the rows over the link
 [ -e "$here/embed-link" ] && extra+=(TF_DS_EMBED_LINK=1)
+# the keep grain (TF_DS_KEEP_GRAIN=N, EVERY rank alike: the same file on both hosts or on neither): a prompt pass keeps its
+# last state at a multiple of N rows instead of the 2048-row chunk end (a conversation's next turn runs less again)
+if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -c 5); [ -n "$kg" ] && extra+=(TF_DS_KEEP_GRAIN="$kg"); fi
+# a test's gate (rank 0): each prompt's logits' sha256 in the log
+[ "$RANK" = 0 ] && [ -e "$here/logits-sha" ] && extra+=(TF_DS_LOGITS_SHA=1)
 # Tier H's ceiling probe (the w61-tierh build, every rank alike): R9_HOTSKIP = a placement file's name in this directory
 [ -n "${R9_HOTSKIP:-}" ] && extra+=(TF_DS_R9700_HOTSKIP="$here/$R9_HOTSKIP")
 exec flock -n /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"
