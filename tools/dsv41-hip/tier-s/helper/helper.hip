@@ -1,4 +1,5 @@
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #include <immintrin.h>
 #include "abi.h"
 #include "slab.h"
@@ -126,17 +127,87 @@ template<class A> void launch(hipFunction_t f,dim3 g,int t,int l,hipStream_t s,A
 }
 template<class T>T* ptr(U64 p){return reinterpret_cast<T*>(p);}
 
+// ---- the DSpark drafter stages' MoE (layers L + j, j < DS; only with a drafter pack) -------------------------------
+// draft.zig Drafter.moe for a decode window: the gate's logits x @ gate_w^T in fp32 (rowmm_gate's 256-wide chunk sums,
+// added in chunk order), the routing (tri_kernels.py _route_row: score sqrt(softplus(logit)), choice by score + bias,
+// top DK with the lowest index among ties, weights score / (sum + 1e-20) * routed_scaling, the shared expert in every
+// row's last slot at weight 1), then exl3_experts.decode's three launches (decode_prep, grouped_cp epi1 for gate / up,
+// grouped_cp epi2 for down and the slots' combine in slot order) with the WHOLE experts (both ranks' halves at once).
+constexpr int DS=3, NE=128, DE=NE+1, DK=3, DSL=DK+1, DI=tier_s::W;   // stages, routed, table (shared last), top-k, slots
+constexpr int SKG=4;   // exl3_experts.config(D, I, true)[2]: gate / up's K splits (cands {8,4,4,1}: 5120 % 256 == 0)
+__device__ __forceinline__ float bf16f(uint16_t b){return __uint_as_float(uint32_t(b)<<16);}
+// x bf16 [rows, D] @ gate_w fp16 [NE, D]^T -> lg fp32 [rows, NE]; a wave an expert, the weight row read once for all rows
+__global__ void __launch_bounds__(32) drx_gate(const uint16_t* x,const __half* w,float* lg,int rows){
+    const int e=blockIdx.x,lane=threadIdx.x;
+    float acc[R];
+#pragma unroll
+    for(int i=0;i<R;++i)acc[i]=0.f;
+    const __half* we=w+size_t(e)*D;
+    for(int c=0;c<D/256;++c){
+        const int k=c*256+8*lane;
+        const uint4 wv=*reinterpret_cast<const uint4*>(we+k);
+        const __half* wh=reinterpret_cast<const __half*>(&wv);
+        float wf[8];
+#pragma unroll
+        for(int j=0;j<8;++j)wf[j]=__half2float(wh[j]);
+#pragma unroll
+        for(int i=0;i<R;++i){
+            if(i<rows){
+                const uint4 xv=*reinterpret_cast<const uint4*>(x+size_t(i)*D+k);
+                const uint16_t* xh=reinterpret_cast<const uint16_t*>(&xv);
+                float s=0.f;
+#pragma unroll
+                for(int j=0;j<8;++j)s=fmaf(wf[j],bf16f(xh[j]),s);
+#pragma unroll
+                for(int o=16;o;o>>=1)s+=__shfl_xor(s,o,32);
+                acc[i]+=s;   // the chunk sums from zero in chunk order
+            }
+        }
+    }
+    if(!lane)
+#pragma unroll
+        for(int i=0;i<R;++i)if(i<rows)lg[i*NE+e]=acc[i];
+}
+// _sqrt_softplus: F.softplus (threshold 20) then sqrt; below -16 exp(lg / 2) directly
+__device__ __forceinline__ float drx_score(float lg){return lg<-16.f?expf(0.5f*lg):sqrtf(lg>20.f?lg:log1pf(expf(lg)));}
+// a block a row: pick int32 / wts fp32 [rows, DSL]
+__global__ void __launch_bounds__(NE) drx_route(const float* lg,const float* bias,int32_t* pick,float* wts,float scale){
+    __shared__ float sc[NE],sel[NE];
+    const int r=blockIdx.x,e=threadIdx.x;
+    const float s=drx_score(lg[r*NE+e]);
+    sc[e]=s;sel[e]=s+bias[e];
+    __syncthreads();
+    if(e)return;
+    int id[DK];float v[DK],tot=0.f;
+    for(int k=0;k<DK;++k){
+        int best=-1;
+        for(int i=0;i<NE;++i)if(sel[i]!=-INFINITY&&(best<0||sel[i]>sel[best]))best=i;   // the lowest index among ties
+        if(best<0)best=0;
+        id[k]=best;v[k]=sc[best];tot+=v[k];sel[best]=-INFINITY;
+    }
+    for(int k=0;k<DK;++k){pick[r*DSL+k]=id[k];wts[r*DSL+k]=v[k]/(tot+1e-20f)*scale;}
+    pick[r*DSL+DK]=NE;wts[r*DSL+DK]=1.f;
+}
+
 struct Engine {
     struct Linear {U64 t,su,sv,tp,kp;int k2;};
     struct Layer {Linear w[3];U64 r=0,g=0;float alpha=0;};
+    // a drafter stage: exl3_experts' tables (weights.zig Experts) of its 129 whole experts, the gate and its bias
+    struct Stage {U64 tp[3],k2[3],suh_g,suh_u,svh_g,svh_u,suh_d,svh_d,gate_w,gate_b;};
     hipStream_t stream{};
-    hipModule_t ex{},dense{};
+    hipModule_t ex{},dense{},drx{};
     hipFunction_t prep{},gu{},down{},rot{},gl[2]{},swi{},edit{};
+    hipFunction_t dprep{},dgu{},ddown{};
     std::array<Layer,L> layers{};
+    std::array<Stage,DS> stages{};
+    bool drafter=false;float dscale=0,dlimit=0;
     std::vector<void*> memory;
     U64 x,y,xg,xu,xd,z,ids,count,members,epoch,ready,readycnt,gucnt,dcnt,pick;
     U64 g,u,h,raw,counters[3];
+    // the drafter's decode scratch (exl3_experts.DecodeScratch at R rows of DSL slots), logits, picks and weights
+    U64 dlg,dpick,dmw,dxg,dxu,dxd,dz,dy,dcnt_gu,dcnt_d,depoch,dready,dready_cnt,dids,dcount,dmembers;
     hipGraphExec_t graphs[L][R]{};
+    hipGraphExec_t dgraphs[DS][R]{};
     Slab* slab;
     U64 request_seq;
     int W=tier_s::W;
@@ -146,7 +217,8 @@ struct Engine {
         return U64(q);
     }
     template<class T> U64 upload(const T& v){return alloc(sizeof(T),&v);}
-    Engine(const char* arch,const char* weights,const char* kit,Slab* slab):slab(slab){
+    int layers_served() const {return L+(drafter?DS:0);}
+    Engine(const char* arch,const char* weights,const char* kit,Slab* slab,const char* drafter_pack=nullptr):slab(slab){
         HIP(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
         auto mod=[&](hipModule_t* out,const char* kind){HIP(hipModuleLoad(out,(std::string(kit)+"/"+kind+"-"+arch+".hsaco").c_str()));};
         mod(&ex,"subset");mod(&dense,"dense");
@@ -180,13 +252,92 @@ struct Engine {
         ready=alloc(4);readycnt=alloc(4);gucnt=alloc(4*(W/128));dcnt=alloc(4*R*(D/128));pick=alloc(4*R);
         g=alloc(4*R*W);u=alloc(4*R*W);h=alloc(2*R*W);raw=alloc(4*R*D);
         for(auto& c:counters)c=alloc(4*(D/128));
+        if(drafter_pack&&*drafter_pack)load_drafter(arch,drafter_pack,kit);
         // Host->VRAM copies are synchronous; also complete HIP initialization before readiness.
         HIP(hipDeviceSynchronize());
     }
+    // The drafter pack (stage_draft.py, tag TFP5DX01; its docstring has the layout) and the drx module's kernels.
+    void load_drafter(const char* arch,const char* path,const char* kit){
+        HIP(hipModuleLoad(&drx,(std::string(kit)+"/drx-"+arch+".hsaco").c_str()));
+        auto fn=[&](hipFunction_t* f,const char* name){HIP(hipModuleGetFunction(f,drx,("tf_ds_"+std::string(name)).c_str()));};
+        fn(&dprep,"exl3_experts_decode_prep");
+        fn(&dgu,"exl3_experts_grouped_cp_lo2_hi16_epi1");fn(&ddown,"exl3_experts_grouped_cp_lo2_hi16_epi2");
+        std::ifstream f(path,std::ios::binary);require(bool(f),"cannot open the drafter pack");
+        auto read=[&](void* to,size_t n){require(bool(f.read(static_cast<char*>(to),n)),"truncated drafter pack");};
+        char tag[8];uint32_t dims[6];float consts[2];read(tag,8);read(dims,24);read(consts,8);
+        require(!memcmp(tag,"TFP5DX01",8)&&dims[0]==DS&&dims[1]==D&&dims[2]==DI&&dims[3]==DE&&dims[4]==DK&&!dims[5],"wrong drafter pack format");
+        dscale=consts[0];dlimit=consts[1];
+        require(std::isfinite(dscale)&&dscale>0&&dlimit==10.f,"bad drafter routing constants");
+        std::vector<char> buf(64<<20);
+        auto dev=[&](size_t n){require(n<=buf.size(),"drafter table too large");read(buf.data(),n);return alloc(n,buf.data());};
+        for(int j=0;j<DS;++j){
+            auto& s=stages[j];
+            uint32_t idx;read(&idx,4);require(idx==uint32_t(j),"drafter stage out of order");
+            std::array<std::array<int32_t,DE>,3> k2;
+            for(auto& m:k2){read(m.data(),4*DE);for(int v:m)require(v>=2&&v<=16,"drafter K2 outside the (2, 16) kernels");}
+            U64 total;read(&total,8);
+            U64 want=0;for(auto& m:k2)for(int v:m)want+=U64(D)*DI*v/16;
+            require(total==want,"drafter trellis size mismatch");
+            s.gate_w=dev(2*size_t(NE)*D);
+            s.gate_b=dev(4*NE);
+            s.suh_g=dev(2*size_t(DE)*D);s.suh_u=dev(2*size_t(DE)*D);
+            s.svh_g=dev(2*size_t(DE)*DI);s.svh_u=dev(2*size_t(DE)*DI);
+            s.suh_d=dev(2*size_t(DE)*DI);s.svh_d=dev(2*size_t(DE)*D);
+            // one buffer: gate trellises of every expert, then up, then down (pack_trellises), each 16-byte aligned
+            void* base;HIP(hipMalloc(&base,total));memory.push_back(base);
+            U64 at=0;
+            for(int m=0;m<3;++m){
+                std::array<int64_t,DE> ptrs;
+                for(int e=0;e<DE;++e){
+                    const U64 n=U64(D)*DI*k2[m][e]/16;
+                    ptrs[e]=int64_t(U64(base)+at);
+                    for(U64 done=0;done<n;){
+                        const size_t c=std::min<U64>(buf.size(),n-done);read(buf.data(),c);
+                        HIP(hipMemcpy(static_cast<char*>(base)+at+done,buf.data(),c,hipMemcpyHostToDevice));done+=c;
+                    }
+                    at+=n;
+                }
+                s.tp[m]=alloc(sizeof(ptrs),ptrs.data());s.k2[m]=alloc(4*DE,k2[m].data());
+            }
+            require(at==total,"drafter trellis accounting");
+        }
+        require(f.peek()==std::char_traits<char>::eof()&&!f.bad(),"trailing drafter pack data");
+        // DecodeScratch.sizes(R, DSL, D, I, DE): p = R DSL member rows, maxu = min(p, DE) expert places
+        constexpr int P=R*DSL, MAXU=P<DE?P:DE;
+        dlg=alloc(4*size_t(R)*NE);dpick=alloc(4*P);dmw=alloc(4*P);
+        dxg=alloc(2*size_t(P)*D);dxu=alloc(2*size_t(P)*D);dxd=alloc(2*size_t(P)*DI);
+        dz=alloc(4*size_t(std::max(2*SKG*DI,D))*P);dy=alloc(4*size_t(P)*D);
+        dcnt_gu=alloc(4*MAXU*(DI/128));dcnt_d=alloc(4*R*(D/128));depoch=alloc(4);
+        dready=alloc(4*MAXU);dready_cnt=alloc(4*MAXU);dids=alloc(4*MAXU);dcount=alloc(4);
+        dmembers=alloc(4*MAXU*((R+127)/128*128));HIP(hipMemset(ptr<void>(dmembers),0xff,4*MAXU*((R+127)/128*128)));
+        drafter=true;
+    }
     ~Engine(){
         for(auto& per_layer:graphs)for(auto ge:per_layer)if(ge)hipGraphExecDestroy(ge);
+        for(auto& per_stage:dgraphs)for(auto ge:per_stage)if(ge)hipGraphExecDestroy(ge);
         for(auto p:memory)hipFree(p);
+        if(drx)hipModuleUnload(drx);
         hipModuleUnload(dense);hipModuleUnload(ex);hipStreamDestroy(stream);
+    }
+    // Drafter.moe of stage j for r rows (r < exact_rows: exl3_experts.decode): y = each row's slots weighted, summed.
+    void moe(int j,int r){
+        const auto& s=stages[j];
+        const int p=r*DSL, maxu=std::min(p,DE), mt=(r+15)/16;
+        hipLaunchKernelGGL(drx_gate,dim3(NE),dim3(32),0,stream,ptr<const uint16_t>(x),ptr<const __half>(s.gate_w),ptr<float>(dlg),r);
+        hipLaunchKernelGGL(drx_route,dim3(r),dim3(NE),0,stream,ptr<const float>(dlg),ptr<const float>(s.gate_b),ptr<int32_t>(dpick),ptr<float>(dmw),dscale);
+        // decode_prep: groups the picks, rotates gate / up's input rows; its combine of unrouted rows never runs (every
+        // row routes DSL slots)
+        Prep pp={x,D,dpick,s.suh_g,s.suh_u,dxg,dxu,D,DSL,DE,r,dids,dcount,dmembers,r,dmw,dy,0,y,D,1,depoch};
+        Group v={dxg,dxu,s.tp[0],s.tp[1],s.k2[0],s.k2[1],dids,dcount,dmembers,dz,D,DI,p,SKG,r,DSL,{}};
+        v.ep.pick=dpick;v.ep.E=DE;v.ep.svh_g=s.svh_g;v.ep.svh_u=s.svh_u;v.ep.suh_d=s.suh_d;v.ep.xd=dxd;v.ep.limit=dlimit;
+        v.ep.act_mode=1;v.ep.store_y=1;v.ep.cnt=dcnt_gu;v.ep.ready=dready;v.ep.ready_cnt=dready_cnt;v.ep.epoch=depoch;
+        v.ep.discard=8*SKG<=32;
+        Group d={dxd,dxd,s.tp[2],s.tp[2],s.k2[2],s.k2[2],dids,dcount,dmembers,dz,DI,D,p,1,r,DSL,{}};
+        d.ep.pick=dpick;d.ep.E=DE;d.ep.svh_d=s.svh_d;d.ep.y=dy;d.ep.wts=dmw;d.ep.out=y;d.ep.act_mode=1;d.ep.store_y=1;
+        d.ep.cnt=dcnt_d;d.ep.ready=dready;d.ep.ready_cnt=dready_cnt;d.ep.epoch=depoch;d.ep.discard=4*DSL<=32;
+        launch(dprep,dim3(1+(p*(D/128)*2+7)/8),256,2*p*4,stream,pp);
+        launch(dgu,dim3(maxu,DI/128,2*SKG*mt),128,0,stream,v);
+        launch(ddown,dim3(maxu,D/128,mt),128,0,stream,d);
     }
     void plain(const Layer& a,int r){
         // One expert, one weight-1 slot per row. EPI2 writes slot y directly (no combine).
@@ -225,21 +376,26 @@ struct Engine {
         linear(r,a,true);
         launch(edit,dim3(r),256,0,stream,Edit{a.r,a.g,a.alpha,raw,D,y,D,D,0});
     }
+    // a request's layer: 0 .. L-1 the target's shared experts (as before), L .. L+DS-1 a drafter stage's whole MoE
+    void run(int l,int r){if(l<L)compute(l,r);else moe(l-L,r);}
+    hipGraphExec_t& graph_of(int l,int r){return l<L?graphs[l][r-1]:dgraphs[l-L][r-1];}
     void capture(int l,int r){
         HIP(hipStreamBeginCapture(stream,hipStreamCaptureModeThreadLocal));
         hipLaunchKernelGGL(receive,dim3(1),dim3(256),0,stream,slab,ptr<uint4>(x),r*D/8,ptr<U64>(request_seq));
-        compute(l,r);
+        run(l,r);
         hipLaunchKernelGGL(reply,dim3(1),dim3(256),0,stream,slab,ptr<float4>(y),r*D/4,ptr<U64>(request_seq));
         hipGraph_t graph{};HIP(hipStreamEndCapture(stream,&graph));
-        HIP(hipGraphInstantiate(&graphs[l][r-1],graph,nullptr,nullptr,0));HIP(hipGraphDestroy(graph));
+        HIP(hipGraphInstantiate(&graph_of(l,r),graph,nullptr,nullptr,0));HIP(hipGraphDestroy(graph));
     }
 };
 
 void server(Mapping& m,Engine& e){
     // Materialize every graph before announcing a usable epoch. Pre-run against no slab
     // request to initialize HIP dispatch and all launch geometries before taking traffic.
-    for(int l=0;l<L;++l)for(int r=1;r<=R;++r)e.capture(l,r);
+    const int layers=e.layers_served();
+    for(int l=0;l<layers;++l)for(int r=1;r<=R;++r)e.capture(l,r);
     for(int l:{0,10,11,29})for(int r=1;r<=R;++r)e.compute(l,r);
+    for(int l=L;l<layers;++l)for(int r=1;r<=R;++r)e.run(l,r);
     HIP(hipStreamSynchronize(e.stream));
     U64 old_magic=acquire(&m.cpu->magic);
     require(old_magic==0 || (old_magic==magic && acquire(&m.cpu->abi)==abi),"slab is not ABI v1");
@@ -251,7 +407,7 @@ void server(Mapping& m,Engine& e){
     release(&m.cpu->heartbeat_ns,ns());
     release(&m.cpu->epoch,prev+1);
     release(&m.cpu->magic,magic);
-    printf("READY pid=%d helper epoch=%u last=%llu graphs=%d\n",getpid(),prev+1,(unsigned long long)last,L*R);fflush(stdout);
+    printf("READY pid=%d helper epoch=%u last=%llu graphs=%d\n",getpid(),prev+1,(unsigned long long)last,layers*R);fflush(stdout);
     // Idle backoff (helper4): spin only while traffic is recent. After TF_P5_IDLE_SPIN_US (default 30000) without a request the loop
     // sleeps TF_P5_IDLE_SLEEP_US (default 200) between polls, so an idle helper no longer holds a core at 100 % (a few watts of
     // package power, measured with RAPL). The first request after an idle spell waits at most one sleep (+ timer slack) once; the helper spins
@@ -272,11 +428,11 @@ void server(Mapping& m,Engine& e){
         if(stopping)break;
         if(seq<=last){release(&m.cpu->heartbeat_ns,ns());continue;}
         uint32_t l=m.cpu->layer,r=m.cpu->rows;
-        if(l>=L || !r || r>R || seq!=last+1){
+        if(l>=uint32_t(layers) || !r || r>R || seq!=last+1){
             release(&m.cpu->status,uint32_t(bad_request));release(&m.cpu->done_seq,seq);
         } else {
             try {
-                HIP(hipGraphLaunch(e.graphs[l][r-1],e.stream));
+                HIP(hipGraphLaunch(e.graph_of(l,r),e.stream));
                 // Observe completion on CPU without HIP's implicit blocking wait/scheduler.
                 hipError_t rc;
                 do {rc=hipStreamQuery(e.stream);if(rc==hipErrorNotReady)_mm_pause();}while(rc==hipErrorNotReady);
@@ -308,6 +464,70 @@ struct Client {
     }
 };
 
+// The drafter stages (layers L .. L+DS-1): the gate + routing against the host in double precision (each pick must be
+// within a near-tie of the host's choice, the weights close), then every row width's reply against the same stage run
+// eagerly (1e-6 abs, as the 40 layers), and the reply's timing.
+void verify_drafter(Client& c,Mapping& m,Engine& e,std::vector<uint16_t>& x,uint32_t& rng){
+    std::vector<uint16_t> gw(size_t(NE)*D);std::vector<float> gb(NE);
+    std::vector<int32_t> pk(R*DSL);std::vector<float> mw(R*DSL),ref(R*D);
+    auto h2f=[](uint16_t h){   // IEEE fp16 bits -> float (exact)
+        const int ex=(h>>10)&31,mant=h&1023;const float sgn=h&0x8000?-1.f:1.f;
+        if(ex==31)return mant?NAN:sgn*INFINITY;
+        return sgn*(ex?std::ldexp(float(1024+mant),ex-25):std::ldexp(float(mant),-24));
+    };
+    auto b2f=[](uint16_t b){uint32_t u=uint32_t(b)<<16;float f;memcpy(&f,&u,4);return f;};
+    for(int r:{1,2,3,4,8,12,16}){
+        for(auto& q:x){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;q=uint16_t(0x3c80+(rng%640))|uint16_t((rng>>16)&0x8000);}
+        HIP(hipMemcpy(ptr<void>(e.x),x.data(),2*x.size(),hipMemcpyHostToDevice));
+        std::vector<double> times;double maxerr=0,coldmax=0;size_t over=0;
+        for(int j=0;j<DS;++j){
+            const int l=L+j;
+            e.run(l,r);HIP(hipStreamSynchronize(e.stream));
+            HIP(hipMemcpy(ref.data(),ptr<void>(e.y),size_t(r)*D*4,hipMemcpyDeviceToHost));
+            HIP(hipMemcpy(pk.data(),ptr<void>(e.dpick),4*r*DSL,hipMemcpyDeviceToHost));
+            HIP(hipMemcpy(mw.data(),ptr<void>(e.dmw),4*r*DSL,hipMemcpyDeviceToHost));
+            HIP(hipMemcpy(gw.data(),ptr<void>(e.stages[j].gate_w),2*gw.size(),hipMemcpyDeviceToHost));
+            HIP(hipMemcpy(gb.data(),ptr<void>(e.stages[j].gate_b),4*NE,hipMemcpyDeviceToHost));
+            for(int i=0;i<r;++i){
+                double sc[NE],sel[NE],tot=0;
+                for(int q=0;q<NE;++q){
+                    double lg=0;for(int k=0;k<D;++k)lg+=double(h2f(gw[size_t(q)*D+k]))*b2f(x[size_t(i)*D+k]);
+                    sc[q]=std::sqrt(lg>20?lg:std::log1p(std::exp(lg)));sel[q]=sc[q]+gb[q];
+                }
+                require(pk[i*DSL+DK]==NE && mw[i*DSL+DK]==1.f,"drafter shared slot");
+                for(int k=0;k<DK;++k){
+                    int best=0;for(int q=1;q<NE;++q)if(sel[q]>sel[best])best=q;
+                    const int got=pk[i*DSL+k];
+                    require(got>=0&&got<NE&&(got==best||std::abs(sel[got]-sel[best])<1e-4),"drafter routing pick");
+                    tot+=sc[got];sel[got]=-INFINITY;
+                }
+                for(int k=0;k<DK;++k){
+                    const double want=sc[pk[i*DSL+k]]/(tot+1e-20)*e.dscale;
+                    if(std::abs(want-mw[i*DSL+k])>1e-4*std::max(1.0,std::abs(want))){
+                        fprintf(stderr,"drafter weight layer=%d row=%d slot=%d want=%.9g got=%.9g\n",l,i,k,want,mw[i*DSL+k]);
+                        require(false,"drafter routing weight");
+                    }
+                }
+            }
+            for(int rep=0;rep<=8;++rep){
+                auto q=c.send(l,r,20000);
+                if(q.code!=ok){fprintf(stderr,"drafter reply r=%d layer=%d rep=%d code=%u\n",r,l,rep,q.code);require(false,"missing or rejected drafter reply");}
+                if(rep){times.push_back(q.us);over+=q.us>=300;}else coldmax=std::max(coldmax,q.us);
+                for(int i=0;i<r*D;++i){
+                    const float a=ref[i],b=m.cpu->y[i];
+                    require(std::isfinite(a)&&std::isfinite(b),"nonfinite drafter output");
+                    maxerr=std::max(maxerr,std::abs(double(a)-b));
+                    if(std::abs(double(a)-b)>1e-6){fprintf(stderr,"drafter mismatch layer=%d rows=%d element=%d expected=%.9g got=%.9g\n",l,r,i,a,b);require(false,"drafter parity 1e-6 abs exceeded");}
+                }
+            }
+        }
+        std::sort(times.begin(),times.end());
+        auto pct=[&](int p){return times[(times.size()*p+99)/100-1];};
+        printf("PASS drafter r=%d n=%zu p50_us=%.3f p99_us=%.3f max_us=%.3f cold_max_us=%.3f over300=%zu max_abs=%.9g\n",r,times.size(),pct(50),pct(99),times.back(),coldmax,over,maxerr);
+        fflush(stdout);
+    }
+}
+
 void run_client(Mapping& m,Engine& e,int rate,const std::string& mode){
     Client c(m,e,rate);
     printf("READY pid=%d gfx1151 epoch=%u clock=%d\n",getpid(),c.epoch,rate);fflush(stdout);
@@ -317,7 +537,7 @@ void run_client(Mapping& m,Engine& e,int rate,const std::string& mode){
         require(q.code==3 && q.us>=299 && q.us<=350,"client failed to meet the 300 us fault deadline");
         return;
     }
-    auto invalid=c.send(L,1,20000);require(invalid.code==bad_request,"bad layer not rejected");
+    auto invalid=c.send(e.layers_served(),1,20000);require(invalid.code==bad_request,"bad layer not rejected");
     invalid=c.send(0,0,20000);require(invalid.code==bad_request,"bad rows not rejected");
     // Each row width is tested across all 40 layers with deterministic BF16 random input.
     // Repeats use a rotating layer order, with first transit excluded from steady-state.
@@ -357,6 +577,7 @@ void run_client(Mapping& m,Engine& e,int rate,const std::string& mode){
         }
         fflush(stdout);
     }
+    if(e.drafter)verify_drafter(c,m,e,x,rng);
 }
 
 int main(int argc,char** argv){try {
@@ -376,7 +597,10 @@ int main(int argc,char** argv){try {
     Mapping m(slab_path,serve);
     const bool compute_weights=serve||mode=="verify";
     if(compute_weights){
-        Engine e(arch,argv[2],argv[3],m.gpu);
+        // TF_P5_DRAFTER_PACK=PATH (stage_draft.py's TFP5DX01 file): also serve layers L .. L+DS-1 (40-42), the DSpark
+        // drafter stages' whole MoE, with KIT_DIR/drx-ARCH.hsaco. Unset or empty: exactly the 40 layers as before.
+        const char* pack=getenv("TF_P5_DRAFTER_PACK");
+        Engine e(arch,argv[2],argv[3],m.gpu,pack);
         if(serve){signal(SIGTERM,stop);signal(SIGINT,stop);server(m,e);}else run_client(m,e,rate,mode);
     }else{
         auto epoch=acquire(&m.cpu->epoch);require(epoch&&acquire(&m.cpu->magic)==magic,"no previously ready helper");
