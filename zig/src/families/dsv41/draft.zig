@@ -658,9 +658,9 @@ pub const Drafter = struct {
     /// TF_DS_DRAFT_EXPERTS=r9700: stage j's MoE on the R9700 helper. No rank runs the gate, the routing or an expert:
     /// each writes zeros to its part of the MoE gather (the block moe() writes), and rank 0 (the rank with the offload,
     /// Engine.r9) then sends the stage's input rows x (bf16 [R, D], as moe() reads them) to the helper, at most
-    /// r9700.rows_max a request (rank 0's TF_DS_R9700_ROWS when lower), as layer layers + j, and adds each reply to its part: the helper's rows are the whole
-    /// MoE output (every slot, both ranks' halves; fp32 [n, D]), so the gather's rank-ordered sum is the helper's rows
-    /// + 0. The same two kernels as a round's shared-expert offload (round.zig moe), on the pass's stream and in its
+    /// r9700.rows_max a request (rank 0's TF_DS_R9700_ROWS when lower), as layer layers + j, and adds each reply to
+    /// its part: the helper's rows are the whole MoE output (every slot, both ranks' halves; fp32 [n, D]), so the
+    /// gather's rank-ordered sum is the helper's rows + 0. The same two kernels as a round's shared-expert offload (round.zig moe), on the pass's stream and in its
     /// graphs. A request the helper misses or refuses adds nothing (its rows stay zeros) and sets the offload's sticky
     /// failure, after which the pass's later requests do nothing either: the pass ends as any other on both ranks,
     /// its drafts are proposals whatever they are, and the caller reads the failure after it (Model.draftOffloadFailed).
@@ -669,10 +669,10 @@ pub const Drafter = struct {
         const part = e.sendOf(dr.pm, dr.gm, R * d * 4);
         try prompt.fill(e, part, 0, R * d * 4);
         const r9 = e.r9 orelse return; // rank 1, or rank 0 without a helper at start (no pass is asked then: lanes.zig)
-        const most = @min(r9700.rows_max, r9700.rows_cap);
+        const most: usize = @min(r9700.rows_max, r9700.rows_cap);
         var r0: usize = 0;
         while (r0 < R) : (r0 += most) {
-            const n = @min(most, R - r0);
+            const n: usize = @min(most, R - r0);
             try r9.sendX(e.s, dr.x + r0 * d * 2, n, e.c.layers + j);
             try r9.awaitAdd(e.s, part + r0 * d * 4, n);
         }

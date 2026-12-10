@@ -282,6 +282,52 @@ fn expectFakeHistory(s: *sm.Stream) !void {
     }
 }
 
+test "a backend that cannot draft now: one row a stream and no drafts, together or alone; drafts again once it can" {
+    var cfg = try servedModel();
+    defer cfg.deinit(gpa);
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var streams: [3]sm.Stream = undefined;
+    for (&streams, 0..) |*s, i| s.* = try sm.Stream.init(gpa, .{ .id = "nd", .prompt = if (i % 2 == 0) &p1 else &p2, .max_new = 48, .eos = &.{}, .drafts = true });
+    defer for (&streams) |*s| s.deinit(gpa);
+    target.no_drafts = true;
+    // joining: no drafts asked (depth 0), as a stream joining at the bypass load
+    for (&streams) |*s| try engine.addStream(s);
+    for (&streams) |*s| try std.testing.expectEqual(@as(u32, 0), s.next.?.count);
+    try std.testing.expectEqual(@as(u64, 0), target.positive_depth_requests);
+    // shared rounds: a row a stream, a token a round
+    for (0..3) |_| try engine.step();
+    try std.testing.expectEqual(@as(usize, 3), target.max_verify_rows);
+    try std.testing.expectEqual(@as(u64, 0), target.positive_depth_requests);
+    for (&streams) |*s| try std.testing.expectEqual(@as(usize, 4), s.emitted().len);
+    // a stream alone: the same
+    streams[1].paused = true;
+    streams[2].paused = true;
+    try engine.step();
+    try std.testing.expectEqual(@as(usize, 5), streams[0].emitted().len);
+    try std.testing.expectEqual(@as(u32, 0), streams[0].next.?.count);
+    try std.testing.expectEqual(@as(u64, 0), target.positive_depth_requests);
+    // the head can draft again: this round still verifies one row (nothing is held), then asks for drafts
+    target.no_drafts = false;
+    try engine.step();
+    try std.testing.expectEqual(@as(usize, 6), streams[0].emitted().len);
+    try std.testing.expect(target.positive_depth_requests > 0);
+    try std.testing.expect(streams[0].next.?.count > 0);
+    // and held drafts are dropped when it cannot again: the next round is one row
+    target.no_drafts = true;
+    try engine.step();
+    try std.testing.expectEqual(@as(usize, 7), streams[0].emitted().len);
+    try std.testing.expectEqual(@as(u32, 0), streams[0].next.?.count);
+    target.no_drafts = false;
+    streams[1].paused = false;
+    streams[2].paused = false;
+    while (engine.activeCount() > 0) try engine.step();
+    for (&streams) |*s| try expectFakeHistory(s);
+}
+
 test "draft bypass refuses unsupported backends and invalid thresholds" {
     var cfg = try model();
     defer cfg.deinit(gpa);

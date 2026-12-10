@@ -1,7 +1,9 @@
 //! Tier S (TF_DS_R9700=shared, every rank alike; default off): the shared expert of every block leaves the TP pair.
 //! Rank 1 adds nothing for it; rank 0 sends each decode layer's input rows to a helper process (another GPU, its own
 //! KFD process) through a host slab and adds the helper's full-width rows to its MoE partial before the gather
-//! (r9700.hip's send and await). Prompt chunks and the drafter are untouched. A refusal or a missed deadline sets the
+//! (r9700.hip's send and await). Prompt chunks are untouched, and so is the drafter unless TF_DS_DRAFT_EXPERTS=r9700
+//! sends its blocks' whole MoE to the same helper (draft.zig moeRemote: layers 40 and up, a failed request of a pass
+//! read after it by passFailure, the breaker tripped by lanes.zig with nothing run again). A refusal or a missed deadline sets the
 //! sticky `failed` on the device; `check` (after the round's synchronize, before its tokens are used) then refuses
 //! the round with R9700Failed. The fallback is lanes.zig's: the breaker trips (`tripped`), rank 0 tells rank 1 (a redo
 //! frame) and both run that round again without the offload, as every round after it (a decode round leaves the same
@@ -106,6 +108,9 @@ pub var rows_cap: usize = rows_max;
 pub fn fits(rows: usize) bool {
     return rows <= rows_cap;
 }
+
+/// r9700.hip's reasons for the sticky `failed` (State.reason).
+const reason_names = [_][]const u8{ "?", "slab header", "a request still outstanding", "deadline", "another helper epoch", "done past seq", "helper status", "rows", "a reply row is not finite" };
 
 pub const R9700 = struct {
     map: []align(std.heap.page_size_min) u8,
@@ -250,14 +255,25 @@ pub const R9700 = struct {
         return true;
     }
 
+    /// After a drafter pass's stream synchronized (TF_DS_DRAFT_EXPERTS=r9700): why a request of it failed, null when
+    /// none did. Nothing runs again for it: the caller trips the breaker (the sticky `failed` stays until a re-arm).
+    pub fn passFailure(r: *R9700) ?[]const u8 {
+        if (@atomicLoad(u32, &r.state.failed, .acquire) == 0) return null;
+        const why = @atomicLoad(u32, &r.state.reason, .acquire);
+        if (!r.told) {
+            r.told = true;
+            r.report(true);
+        }
+        return reason_names[@min(why, reason_names.len - 1)];
+    }
+
     /// After the stream synchronized: a round whose offload failed is refused before any of its logits are read.
     pub fn check(r: *R9700) !void {
         if (@atomicLoad(u32, &r.state.failed, .acquire) != 0) {
             if (!r.told) {
                 r.told = true;
                 const why = @atomicLoad(u32, &r.state.reason, .acquire);
-                const names = [_][]const u8{ "?", "slab header", "a request still outstanding", "deadline", "another helper epoch", "done past seq", "helper status", "rows", "a reply row is not finite" };
-                std.log.warn("r9700: the offload failed ({s}) after {d} requests: the round runs again without it; the offload is off until it is re-armed or the pair restarts", .{ names[@min(why, names.len - 1)], @atomicLoad(u64, &r.state.sent, .acquire) });
+                std.log.warn("r9700: the offload failed ({s}) after {d} requests: the round runs again without it; the offload is off until it is re-armed or the pair restarts", .{ reason_names[@min(why, reason_names.len - 1)], @atomicLoad(u64, &r.state.sent, .acquire) });
                 r.report(true);
             }
             return error.R9700Failed;

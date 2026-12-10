@@ -1561,6 +1561,19 @@ pub const Model = struct {
         return r.alive(monoNs() orelse return true);
     }
 
+    /// Rank 0 with TF_DS_DRAFT_EXPERTS=r9700: whether a drafter pass can be asked now: the offload is on and not
+    /// tripped, a helper was there at start and its heartbeat is fresh. (Rank 1 runs no round loop and never asks.)
+    pub fn draftOffloadUsable(m: *const Model) bool {
+        return r9700.shared and !r9700.tripped and m.r9Usable();
+    }
+
+    /// Rank 0, after a drafter pass (its stream synchronized): why a request of it to the helper failed, null when none
+    /// did (r9700.R9700.passFailure). The pass itself ended as any other; the caller trips the breaker.
+    pub fn draftOffloadFailure(m: *Model) ?[]const u8 {
+        const r = if (m.r9) |*x| x else return null;
+        return r.passFailure();
+    }
+
     /// Rank 0, tripped: the helper is asked to take requests again (r9700.R9700.rearm); false without a helper.
     pub fn r9Rearm(m: *Model) bool {
         const r = if (m.r9) |*x| x else return false;
@@ -1688,7 +1701,39 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     p.disk = false;
     p.edit = "";
     try std.testing.expectEqualStrings(stock ++ " image_tokens=32768", try Model.planText(&buf, p));
+    // TF_DS_DRAFT_EXPERTS=r9700 says so after the other settings (before keep_grain=), so a pair that differs refuses
+    p.draft_experts = true;
+    try std.testing.expectEqualStrings(stock ++ " image_tokens=32768 draft_experts=r9700", try Model.planText(&buf, p));
+    p.draft_experts = false;
     try std.testing.expect(!@hasField(Options, "disk") or (Options{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = .{ 0, 0, 0, 0 }, .port = 0 }).disk == false);
+}
+
+test "TF_DS_DRAFT_EXPERTS=r9700 is in the handshake's plan and in neither sf-disk's namespace nor its chain seed" {
+    const di = @import("disk_identity.zig");
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 8, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = false, .disk = true, .r9700 = true };
+    var ob: [512]u8 = undefined;
+    var nb: [512]u8 = undefined;
+    const off = try Model.planText(&ob, p);
+    try std.testing.expect(std.mem.indexOf(u8, off, "draft_experts") == null); // off: today's text
+    p.draft_experts = true;
+    const on = try Model.planText(&nb, p);
+    try std.testing.expect(std.mem.endsWith(u8, on, " r9700=shared draft_experts=r9700")); // the peers compare it
+    // a pair that turns it on or off keeps its states on disk: the same namespace, the same chain
+    const a = std.testing.allocator;
+    var parts: di.Parts = .{ .rank = 0, .world = 2, .deploy = "70cfb8c", .bundle = "c178a012", .kit_sha256 = "k", .hip_runtime = 1, .arch = "gfx1151", .plan = off, .engram = "none", .token_map = "none", .ds_kit = "d", .window = 128, .snap_bytes = 1, .planes = "" };
+    const id_off = try di.identityText(a, parts);
+    defer a.free(id_off);
+    const seed_off = try di.seedText(a, parts);
+    defer a.free(seed_off);
+    parts.plan = on;
+    const id_on = try di.identityText(a, parts);
+    defer a.free(id_on);
+    const seed_on = try di.seedText(a, parts);
+    defer a.free(seed_on);
+    try std.testing.expectEqualStrings(id_off, id_on);
+    try std.testing.expectEqualStrings(seed_off, seed_on);
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

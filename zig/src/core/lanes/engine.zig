@@ -112,7 +112,8 @@ pub const Engine = struct {
         if (e.cfg.family_mtp and s.drafts) {
             // the head reads the prompt's last row and the first token, and drafts the one after it
             // a stream joining at the bypass load drafts nothing (its first shared round would drop the drafts)
-            const bypassed = e.cfg.draft_bypass_at != 0 and e.activeCount() + 1 >= e.cfg.draft_bypass_at;
+            // (nor one whose backend cannot draft now: Backend.noDrafts)
+            const bypassed = (e.cfg.draft_bypass_at != 0 and e.activeCount() + 1 >= e.cfg.draft_bypass_at) or e.backend.noDrafts();
             const d: u32 = if (bypassed) 0 else @intCast(try e.rule.depth(win.who(s)));
             asked = d;
             try e.backend.draft(&.{.{ .stream = s, .follow = &.{}, .first = feed, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = d }});
@@ -250,9 +251,15 @@ pub const Engine = struct {
         s.priced = null;
         const a = e.arena.allocator();
         var plans = [_]Plan{try win.plan(e, s, copied)};
+        // a backend that cannot draft now (Backend.noDrafts): the pending row alone, as a shared round at the bypass load
+        const undrafted = e.backend.noDrafts();
+        if (undrafted and plans[0].kind != .forced) {
+            const at = plans[0].position;
+            plans[0] = .{ .stream = s, .position = at, .kind = .none };
+        }
         if (plans[0].kind == .head and e.cfg.node_probabilities) try win.allocate(e, &plans);
         const plan = plans[0];
-        const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null;
+        const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null and !undrafted;
         const windows = [_]be.Window{try win.build(e, plan, early)};
         const rows = windows[0].rows();
         var out = [_]be.Verified{.{ .sampled = try a.alloc(u32, rows), .drafts = try a.alloc(u32, rows - 1) }};
@@ -269,7 +276,10 @@ pub const Engine = struct {
                 try e.askDrafts(&.{.{ .stream = s, .follow = o.follow, .rows = o.path, .start = plan.position, .position = s.cache_len + 1, .depth = d, .early = true }});
             } else {
                 if (early) if (e.backend.vtable.unspeculate) |undo| try undo(e.backend.ptr, s);
-                try e.draftLate(s, plan.position, o.follow, o.path, null);
+                // (asked again after the verify: a backend that can draft again by now holds drafts for the next round)
+                var budget: ?i64 = null;
+                if (e.backend.noDrafts()) budget = 0;
+                try e.draftLate(s, plan.position, o.follow, o.path, budget);
             }
             if (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard)) {
                 const ms = e.clock.elapsedMs(.cost);
@@ -302,7 +312,7 @@ pub const Engine = struct {
         const a = e.arena.allocator();
         const plans = try a.alloc(Plan, entries.len);
         for (entries, plans) |s, *p| p.* = try win.plan(e, s, null);
-        if (e.cfg.draft_bypass_at != 0 and plans.len >= e.cfg.draft_bypass_at) {
+        if ((e.cfg.draft_bypass_at != 0 and plans.len >= e.cfg.draft_bypass_at) or e.backend.noDrafts()) {
             // at the bypass load every stream verifies its pending row alone, as with drafts off: held or copied rows
             // would advance the streams unevenly, and streams decoding alike in step share their rows' experts
             for (plans) |*p| {
@@ -344,6 +354,8 @@ pub const Engine = struct {
             for (plans) |p| active += @intFromBool(!p.stream.finished);
             if (active >= e.cfg.draft_bypass_at) @memset(budgets, 0);
         }
+        // a backend that cannot draft now (asked after the verify: one that can again by now drafts for the next round)
+        if (e.backend.noDrafts()) @memset(budgets, 0);
         const ids = try a.alloc(ev.Value, heads.items.len);
         for (ids, heads.items) |*id, i| id.* = str(plans[i].stream.id);
         try trail.event(e, &.{ f("ev", str("budgets")), f("streams", .{ .list = ids }), f("depths", .{ .i64s = budgets }) });

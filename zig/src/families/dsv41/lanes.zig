@@ -23,6 +23,7 @@ const sampling = @import("sampling.zig");
 const link = @import("link.zig");
 const disk_mod = @import("disk.zig");
 const r9700 = @import("r9700.zig");
+const weights = @import("weights.zig");
 const pair_exit = @import("pair_exit.zig");
 const pd = @import("core").prompt_disk;
 const image_key = lanes.image_key;
@@ -767,6 +768,7 @@ pub const Lanes = struct {
     built: Built = .{},
     prof: ?Profile = null,
     fix_k: ?usize = null, // a measurement (tf-dsv41-lanes --fix-k): K drafts a stream, chances 1 to K and 0 past it
+    drafts_off: bool = false, // TF_DS_DRAFT_EXPERTS=r9700: noDrafts' last answer (a change is logged once)
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, least recently used first (made, or last resumed)
@@ -816,6 +818,7 @@ pub const Lanes = struct {
             .keep = keepFn,
             .draft = draftFn,
             .probabilities = probabilitiesFn,
+            .no_drafts = noDraftsFn,
             .release = releaseFn,
         } };
     }
@@ -1443,6 +1446,26 @@ pub const Lanes = struct {
         }
     }
 
+    /// TF_DS_DRAFT_EXPERTS=r9700 (rank 0): whether no drafter pass can be asked now, because the R9700 helper that runs
+    /// the drafter's experts is not usable: none at start, the offload's breaker tripped and not re-armed, or a stale
+    /// heartbeat. The round loop then asks for no drafts and verifies one row a stream (the bypass path of
+    /// TF_DS_DRAFT_BYPASS_AT: no pass frame, no pass; the rounds' absorbs go on), and drafts again once this is false
+    /// (the breaker re-arms in verify). False without the setting: the round loop as before.
+    fn noDraftsFn(ptr: *anyopaque) bool {
+        const self = of(ptr);
+        const m = self.m;
+        if (!weights.draft_experts_r9700 or !m.drafting()) return false;
+        const off = !m.draftOffloadUsable();
+        if (off != self.drafts_off) {
+            self.drafts_off = off;
+            if (off) {
+                const why: []const u8 = if (m.r9 == null) "no helper was there at start" else if (r9700.tripped) "the offload's breaker is tripped" else "its heartbeat is stale";
+                std.log.warn("lanes: step {d} rank 0: drafting is off: the R9700 helper that runs the drafter's experts is not usable ({s}); rounds verify one row a stream until the offload is re-armed", .{ self.step, why });
+            } else std.log.info("lanes: step {d} rank 0: drafting is on again: the R9700 helper runs the drafter's experts", .{self.step});
+        }
+        return off;
+    }
+
     /// One drafter pass for every stream asked: its pending token at its new length, `depth` drafts held.
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         return draftWindows(ptr, requests) catch |err| {
@@ -1493,6 +1516,15 @@ pub const Lanes = struct {
         }
         const t0 = m.now();
         try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps, if (race) keys[0..n] else null);
+        // TF_DS_DRAFT_EXPERTS=r9700: a request of the pass that the helper missed or refused left zeros for its rows, and
+        // the pass ended as any other on both ranks. The breaker trips as after a round's failed offload and rank 1
+        // hears it; nothing runs again (the drafts are proposals: the next rounds ask for none and verify one row a
+        // stream, so these are never read), and the offload and drafting come back when the breaker re-arms
+        if (weights.draft_experts_r9700 and !r9700.tripped) if (m.draftOffloadFailure()) |why| {
+            r9700.trip(m.now());
+            try self.send(.offload_off);
+            std.log.warn("lanes: step {d} rank 0: a drafter pass's request to the R9700 helper failed ({s}): the pass ended with zeros in its place, its drafts are not used, and the shared-expert offload and drafting are off until the offload is re-armed", .{ self.step, why });
+        };
         const pass_ms = @as(f64, @floatFromInt(m.now() - t0)) / 1e6;
         for (asked[0..n]) |l| l.tel.draft.add(pass_ms);
         if (self.prof) |*p| {

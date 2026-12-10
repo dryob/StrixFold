@@ -52,6 +52,7 @@ pub const Fake = struct {
     // with error.KeptStateLost (a cut-in whose state went at its placement; a family refuses it before any frame)
     slice_chunks: usize = 0, // prefill_slice reads this many chunks a call short of a whole pass (0: all)
     fail_round: std.atomic.Value(bool) = .init(false), // set (any thread): the next round fails with error.RoundFailed
+    no_drafts: bool = false, // Backend.noDrafts' answer: a head that cannot draft now
 
     pub fn deinit(x: *Fake) void {
         var it = x.lanes.valueIterator();
@@ -67,7 +68,11 @@ pub const Fake = struct {
     }
 
     pub fn backend(x: *Fake) be.Backend {
-        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_slice = prefillSlice, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release } };
+        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_slice = prefillSlice, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .no_drafts = noDrafts, .release = release } };
+    }
+
+    fn noDrafts(ptr: *anyopaque) bool {
+        return self(ptr).no_drafts;
     }
 
     fn self(ptr: *anyopaque) *Fake {

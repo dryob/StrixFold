@@ -71,6 +71,10 @@ pub const Backend = struct {
         tree: ?*const fn (ptr: *anyopaque, s: *Stream, gpa: std.mem.Allocator) anyerror!?Held = null,
         /// The head's best tokens and probabilities at each level it drafted for the stream (waits for the drafts).
         alternatives: ?*const fn (ptr: *anyopaque, s: *Stream, out: []Alternative) anyerror!usize = null,
+        /// Whether the head cannot draft now (a backend whose head depends on something that can go away at run time):
+        /// while true the round loop asks for no drafts and verifies each stream's pending row alone, as at the
+        /// bypass load (Config.draft_bypass_at); absorbs go on, so drafting resumes once it is false again.
+        no_drafts: ?*const fn (ptr: *anyopaque) bool = null,
         /// The stream left the rounds: free its caches and held drafts.
         release: *const fn (ptr: *anyopaque, s: *Stream) void,
     };
@@ -103,6 +107,11 @@ pub const Backend = struct {
     }
     pub fn draft(b: Backend, requests: []const DraftRequest) !void {
         return b.vtable.draft(b.ptr, requests);
+    }
+    /// VTable.no_drafts now; false for a backend without it.
+    pub fn noDrafts(b: Backend) bool {
+        const f = b.vtable.no_drafts orelse return false;
+        return f(b.ptr);
     }
     pub fn release(b: Backend, s: *Stream) void {
         b.vtable.release(b.ptr, s);
