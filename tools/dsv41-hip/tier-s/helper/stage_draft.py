@@ -80,8 +80,8 @@ class Shard:
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('output', type=Path)
-    p.add_argument('--source', type=Path, default=Path('/llm/strixfold/nas-src') / SOURCE)
-    p.add_argument('--config', type=Path, default=Path.home() / 'models/tf-port/inputs-tp2-1m/model/config.json')
+    p.add_argument('--source', type=Path, required=True, help='the EXL3 checkpoint directory (' + SOURCE + ')')
+    p.add_argument('--config', type=Path, required=True, help="the served model's config.json")
     a = p.parse_args()
     config_raw = a.config.read_bytes()
     config = json.loads(config_raw)
