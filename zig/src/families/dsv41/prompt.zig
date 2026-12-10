@@ -144,6 +144,28 @@ pub const Engine = struct {
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
 
+    /// TF_DS_EMBED_LINK=1 (weights.embed_link): the rows' buffers (model.zig takes them); null: every rank its own table.
+    embed_link: ?EmbedLink = null,
+
+    /// recv [world, cap, D] bf16: an all-gather's blocks, rank 0's the rows; iota int64 [cap] = 0, 1, ..
+    pub const EmbedLink = struct { recv: u64, iota: u64, cap: usize };
+
+    /// embed_init of `rows` rows: h [rows, hc, D] = the ids' embedding rows in every stream, pre = (1, 0, 0, 0).
+    /// With the embed link rank 0 also copies the rows out of its table (glue.gather_rows: bytes) into its block of
+    /// an all-gather at `site`, and the other rank runs the same embed_init on those rows (ids 0 .. rows - 1) instead
+    /// of a table of its own: the same bytes in h. Every rank issues the gather, so the setting is every rank's.
+    pub fn embed(e: *const Engine, ids: u64, h: u64, pre: u64, rows: usize, invalid: u64, site: coll.Site) !void {
+        const d = e.c.hidden;
+        const l = e.embed_link orelse return tri_basic.embedInit(e.t, e.w.embed, ids, h, pre, rows, d, e.c.hc);
+        if (rows > l.cap) return error.EmbedLinkRows;
+        const bytes = rows * d * 2;
+        const own = l.recv + @as(u64, e.comm.rank) * bytes;
+        if (e.comm.rank == 0) try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, ids, own, d * 2, rows, invalid);
+        try e.comm.allGather(site, own, l.recv, rows * d, .bf16, e.s);
+        if (e.comm.rank == 0) return tri_basic.embedInit(e.t, e.w.embed, ids, h, pre, rows, d, e.c.hc);
+        try tri_basic.embedInit(e.t, l.recv, l.iota, h, pre, rows, d, e.c.hc);
+    }
+
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank, at `site`: the RDMA ring when the
     /// engine has one and the slice fits a slot (whole float4s), else the Coll. The same bytes either way.
     pub fn gatherF32(e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
@@ -762,7 +784,7 @@ pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_
     try upload(e, ch.ids, ids.ptr, n * 8);
     ch.pos = ch.pos0;
     try upload(e, ch.pos, host_pos.ptr, n * 8);
-    try tri_basic.embedInit(e.t, e.w.embed, ch.ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
+    try e.embed(ch.ids, ch.h, ch.pre, n, ch.invalid, .at(.prompt_embed, 0));
 }
 
 /// merge_image_embeddings on the chunk: each span row's embedding (in every one of the hc streams) replaced by its

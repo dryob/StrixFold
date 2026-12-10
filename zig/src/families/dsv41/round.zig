@@ -1150,7 +1150,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     const d = c.hidden;
     if (li == 0) {
         try rd.mark(e, .start);
-        try tri_basic.embedInit(t, w.embed, rd.ids, cy.h, cy.pre, R, d, c.hc);
+        try e.embed(rd.ids, cy.h, cy.pre, R, ch.invalid, .at(.round_embed, 0));
         try rd.mark(e, .embed);
     }
     var sh = cy.sh;

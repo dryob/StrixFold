@@ -288,6 +288,8 @@ pub const Model = struct {
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         weights.fuse_shared = if (std.c.getenv("TF_DS_SHARED_FUSE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
+        weights.embed_link = if (std.c.getenv("TF_DS_EMBED_LINK")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
+        if (weights.embed_link and (o.world != 2 or gpu.backend != .hip)) return error.BadSetting;
         if (weights.fuse_shared) std.log.info("dsv41: TF_DS_SHARED_FUSE: an edited block's shared expert runs in the experts' table in decode rounds", .{});
         if (std.c.getenv("TF_DS_R9700_PROBE")) |v| if (std.mem.span(v).len > 0) {
             round.skip_file = v;
@@ -554,6 +556,18 @@ pub const Model = struct {
         }
         const caps = chunkCaps(m.split_min); // (the handshake's chunk_caps)
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
+        if (weights.embed_link) {
+            // a launch's rows at most: a prompt chunk's (the rounds' and the drafter's are fewer; embed() refuses more)
+            const cap = @max(@max(caps[0], caps[1]), 1024);
+            const recv = try m.arena.take(o.world * cap * c.hidden * 2);
+            const iota = try m.arena.take(cap * 8);
+            const host = try a.alloc(i64, cap);
+            for (host, 0..) |*x, i| x.* = @intCast(i);
+            try gpu.fill8Async(d, m.stream.handle, recv, 0, o.world * cap * c.hidden * 2);
+            try prompt.upload(&m.eng, iota, host.ptr, cap * 8);
+            m.eng.embed_link = .{ .recv = recv, .iota = iota, .cap = cap };
+            std.log.info("dsv41: TF_DS_EMBED_LINK: rank 0's embedding rows reach this rank over the collective (rows a launch at most {d}; this rank {s} the table)", .{ cap, if (o.rank == 0) "keeps" else "does not load" });
+        }
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
         if (caps[1] > 0) m.ch2 = try prompt.Chunk.init(&m.eng, &m.arena, caps[1], m.context_cap);
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
@@ -728,6 +742,7 @@ pub const Model = struct {
             .image_rows = o.image_rows,
             .shared_fuse = weights.fuse_shared,
             .r9700 = r9700.shared,
+            .embed_link = weights.embed_link,
         });
         return id;
     }
@@ -759,7 +774,8 @@ pub const Model = struct {
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
         image_rows: usize = image_rows_default, // " image_tokens=N", only when not the default
         shared_fuse: bool = false, // TF_DS_SHARED_FUSE (weights.fuse_shared): " shared_fuse=1", only when on
-        r9700: bool = false, // TF_DS_R9700=shared (r9700.shared): " r9700=shared" last, only when on
+        r9700: bool = false, // TF_DS_R9700=shared (r9700.shared): " r9700=shared", only when on
+        embed_link: bool = false, // TF_DS_EMBED_LINK (weights.embed_link): " embed_link=1" last, only when on
     };
 
     /// The handshake's plan text (identity), in `buf`.
@@ -768,7 +784,7 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -776,6 +792,7 @@ pub const Model = struct {
             img,
             if (p.shared_fuse) " shared_fuse=1" else "",
             if (p.r9700) " r9700=shared" else "",
+            if (p.embed_link) " embed_link=1" else "",
         });
     }
 

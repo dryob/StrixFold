@@ -103,6 +103,11 @@ pub const Layer = struct {
 /// is loaded into the routed experts' table as well (Layer.shared_fused).
 pub var fuse_shared: bool = false;
 
+/// TF_DS_EMBED_LINK=1 (every rank alike; model.zig sets it before the weights load): only rank 0 loads the token
+/// embedding table (embed.weight, [V, d] bf16); the other rank's `embed` stays 0 and each launch's rows reach it over
+/// the collective (prompt.Engine.embed).
+pub var embed_link: bool = false;
+
 pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64 };
 
 /// A device tensor by the Python engine's dotted name.
@@ -598,7 +603,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     errdefer w.deinit();
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits };
     defer L.deinit();
-    w.embed = try L.plain("embed.weight", null);
+    if (!(embed_link and s.rank != 0)) w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);
     w.head = try L.linear("head", vr, null);

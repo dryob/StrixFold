@@ -517,7 +517,7 @@ pub const Drafter = struct {
         const R = N * n;
         const d = c.hidden;
         // the streams: every row's token embedding in each stream, pre (1, 0, 0, 0)
-        try tri_basic.embedInit(t, e.w.embed, dr.row(0), dr.h, dr.pre, R, d, c.hc);
+        try e.embed(dr.row(0), dr.h, dr.pre, R, ch.invalid, .at(.draft_embed, 0));
         // _stages_fused
         var h = dr.h;
         var spare = dr.h_alt;
