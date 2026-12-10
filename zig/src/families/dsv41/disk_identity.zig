@@ -74,9 +74,10 @@ pub fn seedText(a: std.mem.Allocator, parts: Parts) ![]u8 {
 }
 
 /// Plan tokens that change no kept state's bytes, so a pair that turns them on or off keeps its states on disk:
-/// embed_link (the same embedding rows by another way) and keep_grain (the disk's states are chunk ends either way).
+/// embed_link (the same embedding rows by another way), keep_grain (the disk's states are chunk ends either way) and
+/// draft_experts (where the drafter's experts run: drafts are proposals, a kept state holds nothing of the drafter).
 fn noStateBytes(tok: []const u8) bool {
-    return std.mem.startsWith(u8, tok, "embed_link=") or std.mem.startsWith(u8, tok, "keep_grain=");
+    return std.mem.startsWith(u8, tok, "embed_link=") or std.mem.startsWith(u8, tok, "keep_grain=") or std.mem.startsWith(u8, tok, "draft_experts=");
 }
 
 pub const Parts = struct {

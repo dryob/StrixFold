@@ -308,7 +308,7 @@ const Coverage = struct {
             c.dense(sh.w3, prompt);
             c.dense(sh.w2, prompt); // an edited block's EXL3 down (a dense one returns at once)
         }
-        c.experts(lay.experts);
+        if (!lay.no_experts) c.experts(lay.experts); // (TF_DS_DRAFT_EXPERTS=r9700: a drafter block's tables are not here)
     }
 };
 

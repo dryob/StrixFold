@@ -314,6 +314,20 @@ pub const Model = struct {
         weights.fuse_shared = if (std.c.getenv("TF_DS_SHARED_FUSE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
         weights.embed_link = if (std.c.getenv("TF_DS_EMBED_LINK")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
         if (weights.embed_link and (o.world != 2 or gpu.backend != .hip)) return error.BadSetting;
+        // TF_DS_DRAFT_EXPERTS=r9700 (every rank alike): the drafter blocks' expert tables are not loaded and rank 0 sends
+        // each block's MoE rows to the R9700 helper (draft.zig moeRemote). Unset or empty: off, the drafter as before
+        weights.draft_experts_r9700 = false;
+        if (std.c.getenv("TF_DS_DRAFT_EXPERTS")) |v| if (std.mem.span(v).len > 0) {
+            if (!std.mem.eql(u8, std.mem.span(v), "r9700")) {
+                std.log.err("dsv41: TF_DS_DRAFT_EXPERTS={s}: the one value is r9700 (unset or empty: off)", .{std.mem.span(v)});
+                return error.BadSetting;
+            }
+            if (!o.drafts or !r9700.shared or gpu.backend != .hip or o.world != 2) {
+                std.log.err("dsv41: TF_DS_DRAFT_EXPERTS=r9700 needs drafts on, TF_DS_R9700=shared, the HIP backend and two ranks (here: drafts {}, TF_DS_R9700=shared {}, backend {s}, {d} ranks)", .{ o.drafts, r9700.shared, @tagName(gpu.backend), o.world });
+                return error.BadSetting;
+            }
+            weights.draft_experts_r9700 = true;
+        };
         keep_grain = chunk_rows;
         if (std.c.getenv("TF_DS_KEEP_GRAIN")) |v| if (std.mem.span(v).len > 0) {
             const g = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting;
@@ -425,6 +439,10 @@ pub const Model = struct {
         m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
+        if (weights.draft_experts_r9700) {
+            const ds = m.w.dspark.?;
+            std.log.info("dsv41: TF_DS_DRAFT_EXPERTS=r9700: the expert tables of the drafter's {d} blocks ({d} routed experts and the shared one each) are not loaded on this rank ({d:.2} GiB of its rank cache left out); rank 0 sends each block's MoE rows to the R9700 helper, and no drafts are asked while the helper is not usable", .{ ds.blocks.len, c.draft_experts, @as(f64, @floatFromInt(m.w.left_out)) / (1 << 30) });
+        }
 
         // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
         // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
@@ -786,6 +804,7 @@ pub const Model = struct {
             .shared_fuse = weights.fuse_shared,
             .r9700 = r9700.shared,
             .embed_link = weights.embed_link,
+            .draft_experts = weights.draft_experts_r9700,
             .keep_grain = keep_grain,
         });
         return id;
@@ -820,6 +839,7 @@ pub const Model = struct {
         shared_fuse: bool = false, // TF_DS_SHARED_FUSE (weights.fuse_shared): " shared_fuse=1", only when on
         r9700: bool = false, // TF_DS_R9700=shared (r9700.shared): " r9700=shared", only when on
         embed_link: bool = false, // TF_DS_EMBED_LINK (weights.embed_link): " embed_link=1", only when on
+        draft_experts: bool = false, // TF_DS_DRAFT_EXPERTS=r9700 (weights.draft_experts_r9700): " draft_experts=r9700", only when on
         keep_grain: usize = chunk_rows, // TF_DS_KEEP_GRAIN: " keep_grain=N" last, only when not the chunk
     };
 
@@ -831,7 +851,7 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -840,6 +860,7 @@ pub const Model = struct {
             if (p.shared_fuse) " shared_fuse=1" else "",
             if (p.r9700) " r9700=shared" else "",
             if (p.embed_link) " embed_link=1" else "",
+            if (p.draft_experts) " draft_experts=r9700" else "",
             grain,
         });
     }

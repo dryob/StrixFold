@@ -25,6 +25,7 @@ const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
+const r9700 = @import("r9700.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 
 const Engine = prompt.Engine;
@@ -301,20 +302,27 @@ pub const Drafter = struct {
         dr.pa = try a.take(R * d * 4);
         dr.ga = try a.take(e.world * R * d * 4);
         const ne: usize = b0.experts.count - 1;
-        dr.gl = try a.take(@max(16 * (d / 256), R) * ne * 4);
-        dr.xf = try a.take(R * d * 4);
+        // TF_DS_DRAFT_EXPERTS=r9700 (weights.Layer.no_experts, every block alike): the gate, the routing and the experts
+        // run on the R9700 helper (moeRemote), so the buffers only they use are not taken
+        const remote = b0.no_experts;
+        for (ds.blocks) |lay| if (lay.no_experts != remote) return error.DrafterTooLarge;
+        dr.gl = if (remote) 0 else try a.take(@max(16 * (d / 256), R) * ne * 4);
+        dr.xf = if (remote) 0 else try a.take(R * d * 4);
         dr.gate_f = @splat(0);
-        for (ds.blocks, 0..) |lay, j| {
+        if (!remote) for (ds.blocks, 0..) |lay, j| {
             dr.gate_f[j] = try a.take(ne * d * 4);
             try e.ops.f16ToF32(e.s, lay.gate_w, dr.gate_f[j], ne * d);
-        }
-        dr.pick = try a.take(R * dr.slots_moe * 4);
-        dr.mw = try a.take(R * dr.slots_moe * 4);
+        };
+        dr.pick = if (remote) 0 else try a.take(R * dr.slots_moe * 4);
+        dr.mw = if (remote) 0 else try a.take(R * dr.slots_moe * 4);
         dr.pm = try a.take(R * d * 4);
         dr.gm = try a.take(e.world * R * d * 4);
         // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
-        dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
-        {
+        if (remote) {
+            dr.xsd = std.mem.zeroes(exl3_experts.DecodeScratch);
+            dr.xs = std.mem.zeroes(exl3_experts.Scratch);
+        } else {
+            dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
             const ex = b0.experts;
             const sz = exl3_experts.Scratch.sizes(R, dr.slots_moe, ex.dims, ex.width, ex.count);
             dr.xs.rows = R;
@@ -647,12 +655,36 @@ pub const Drafter = struct {
         try prompt.groupedRotated(e, ch, R, &cb);
     }
 
+    /// TF_DS_DRAFT_EXPERTS=r9700: stage j's MoE on the R9700 helper. No rank runs the gate, the routing or an expert:
+    /// each writes zeros to its part of the MoE gather (the block moe() writes), and rank 0 (the rank with the offload,
+    /// Engine.r9) then sends the stage's input rows x (bf16 [R, D], as moe() reads them) to the helper, at most
+    /// r9700.rows_max a request (rank 0's TF_DS_R9700_ROWS when lower), as layer layers + j, and adds each reply to its part: the helper's rows are the whole
+    /// MoE output (every slot, both ranks' halves; fp32 [n, D]), so the gather's rank-ordered sum is the helper's rows
+    /// + 0. The same two kernels as a round's shared-expert offload (round.zig moe), on the pass's stream and in its
+    /// graphs. A request the helper misses or refuses adds nothing (its rows stay zeros) and sets the offload's sticky
+    /// failure, after which the pass's later requests do nothing either: the pass ends as any other on both ranks,
+    /// its drafts are proposals whatever they are, and the caller reads the failure after it (Model.draftOffloadFailed).
+    fn moeRemote(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
+        const d = e.c.hidden;
+        const part = e.sendOf(dr.pm, dr.gm, R * d * 4);
+        try prompt.fill(e, part, 0, R * d * 4);
+        const r9 = e.r9 orelse return; // rank 1, or rank 0 without a helper at start (no pass is asked then: lanes.zig)
+        const most = @min(r9700.rows_max, r9700.rows_cap);
+        var r0: usize = 0;
+        while (r0 < R) : (r0 += most) {
+            const n = @min(most, R - r0);
+            try r9.sendX(e.s, dr.x + r0 * d * 2, n, e.c.layers + j);
+            try r9.awaitAdd(e.s, part + r0 * d * 4, n);
+        }
+    }
+
     /// Model.moe(lay, x, topk) of a pass's rows: the gate's chunk sums (rowmm_gate; past decode_rows rows the gate's fp32
     /// matmul), the routing at the stages' top-k with the shared expert in every row's last slot, the routed experts'
     /// decode path on the stages' own scratch.
     fn moe(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
         const c = e.c;
         const lay = dr.ds.blocks[j];
+        if (lay.no_experts) return dr.moeRemote(e, j, R);
         const ne: usize = lay.experts.count - 1;
         var kc: usize = 0;
         if (R <= tri.decode_rows) {

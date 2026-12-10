@@ -95,6 +95,9 @@ pub const Layer = struct {
     // as in a block that is not edited) and a decode round runs it there, its edit after; `shared` stays for the
     // prompt chunks
     shared_fused: bool = false,
+    // TF_DS_DRAFT_EXPERTS=r9700 on a drafter block: its expert tables are not on this rank (`experts` holds their shape
+    // alone, every pointer 0, `shared` null): the R9700 helper runs the block's MoE (draft.zig moeRemote)
+    no_experts: bool = false,
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
 };
@@ -107,6 +110,11 @@ pub var fuse_shared: bool = false;
 /// embedding table (embed.weight, [V, d] bf16); the other rank's `embed` stays 0 and each launch's rows reach it over
 /// the collective (prompt.Engine.embed).
 pub var embed_link: bool = false;
+
+/// TF_DS_DRAFT_EXPERTS=r9700 (every rank alike; model.zig sets it before the weights load, after checking that the
+/// drafter, TF_DS_R9700=shared, HIP and two ranks are there): no rank loads the drafter blocks' expert tables
+/// (mtp.N.ffn.experts.* and mtp.N.ffn.shared_experts.*; Layer.no_experts); the rest of the drafter loads as before.
+pub var draft_experts_r9700: bool = false;
 
 pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64 };
 
@@ -125,6 +133,7 @@ pub const Weights = struct {
     buffers: std.ArrayList(gpu.DeviceBuffer) = .empty,
     named: std.ArrayList(Named) = .empty,
     bytes: u64 = 0,
+    left_out: u64 = 0, // draft_experts_r9700: the bytes of the rank cache's entries this load left out
 
     pub fn deinit(w: *Weights) void {
         for (w.buffers.items) |*b| b.free();
@@ -196,6 +205,7 @@ const Loader = struct {
     direct: ?dio.File = null, // the cache reopened for direct reads (no page cache to fill and then reclaim)
     span_bytes: u64 = 0, // bytes read as spans and the time they took, for the load's log line
     span_ns: u64 = 0,
+    skip_experts: bool = false, // the blocks loaded from here on keep no expert tables (draft_experts_r9700)
 
     fn deinit(L: *Loader) void {
         L.host.deinit(L.gpa);
@@ -489,6 +499,49 @@ const Loader = struct {
         return x;
     }
 
+    /// A block whose expert tables stay off this rank (draft_experts_r9700): the table's shape as experts() would give
+    /// it (the routed experts and the shared one counted, no device pointer), and, from a rank cache, the bytes of the
+    /// entries left out (Weights.left_out; an entry the cache does not hold counts nothing).
+    fn expertsLeftOut(L: *Loader, p: []const u8, n: usize, xp: plan.ExpertParts, d: usize) !Experts {
+        switch (L.src) {
+            .cache => |c| {
+                var kb: [256]u8 = undefined;
+                var pb: [256]u8 = undefined;
+                for (0..n + 1) |e| for ([_][]const u8{ "w1", "w3", "w2" }, 0..) |proj, j| {
+                    const prefix = if (e < n) try std.fmt.bufPrint(&pb, "{s}.ffn.experts.{d}.{s}", .{ p, e, proj }) else try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.{s}", .{ p, proj });
+                    const cols: ?[2]usize = if (j < 2) xp.gu else xp.dcols;
+                    const rows: ?[2]usize = if (j == 2) xp.half else null;
+                    for ([_][]const u8{ "tr", "suh", "svh" }) |part| {
+                        if (c.index.get(try plan.partKey(&kb, prefix, cols, rows, part))) |hit| L.w.left_out += hit.bytes;
+                    }
+                };
+            },
+            .shards => {},
+        }
+        return .{
+            .trellis = 0,
+            .gate_ptr = 0,
+            .up_ptr = 0,
+            .down_ptr = 0,
+            .gate_k2 = 0,
+            .up_k2 = 0,
+            .down_k2 = 0,
+            .suh_g = 0,
+            .suh_u = 0,
+            .svh_g = 0,
+            .svh_u = 0,
+            .suh_d = 0,
+            .svh_d = 0,
+            .count = @intCast(n + 1),
+            .dims = @intCast(d),
+            .width = @intCast(xp.gu[1] - xp.gu[0]),
+            .k2_gu = .{ 0, 0 },
+            .k2_d = .{ 0, 0 },
+            .down_k = @intCast(xp.half[1] - xp.half[0]),
+            .down_n = @intCast(if (xp.dcols) |dc| dc[1] - dc[0] else d),
+        };
+    }
+
     fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: usize) !Layer {
         var nb: [256]u8 = undefined;
         const gl = s.groups(c);
@@ -562,9 +615,13 @@ const Loader = struct {
         // an edited down runs apart from the table too, as its EXL3 linear, its output edited before it is added
         const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
         if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
-        const shared_alone = dense_w2 or w2_edit != null;
+        const shared_alone = !L.skip_experts and (dense_w2 or w2_edit != null);
         lay.shared_fused = fuse_shared and w2_edit != null;
-        lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone and !lay.shared_fused);
+        lay.no_experts = L.skip_experts;
+        lay.experts = if (L.skip_experts)
+            try L.expertsLeftOut(p, n_experts, xp, c.hidden)
+        else
+            try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone and !lay.shared_fused);
         if (shared_alone) {
             var pb: [256]u8 = undefined;
             lay.shared = .{
@@ -618,6 +675,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
         errdefer gpa.free(blocks);
         // DSpark stays TP2 inside the pair on a 2D node (weights.py _load_2d)
         const tp2: plan.Split = .{ .rank = s.rank, .world = s.world };
+        L.skip_experts = draft_experts_r9700; // (the drafter's blocks are the last ones loaded)
         for (0..c.draft_layers) |j| blocks[j] = try L.block(c, tp2, try std.fmt.bufPrint(&nb, "mtp.{d}", .{j}), c.layers + j, c.draft_experts);
         var lb: [64]u8 = undefined;
         const last = try std.fmt.bufPrint(&lb, "mtp.{d}", .{c.draft_layers - 1});
