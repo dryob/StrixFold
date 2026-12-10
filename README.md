@@ -1,3 +1,30 @@
+> **Fork notes (dryob/StrixFold).** This is a working fork of
+> [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold) kept for one two-box Strix Halo deployment.
+> Upstream's README follows unchanged. Nothing here is endorsed by upstream; the code is Apache-2.0 like upstream.
+>
+> **`main` is the deployed build:** upstream `main` (`89dd6b7`) + upstream PR #76 (`TF_LOG_TIME`) + **Tier S** + a
+> permanent-deployment kit. Tier S offloads each decode round's MoE shared expert to a discrete Radeon AI PRO R9700
+> (gfx1201, in a USB4 eGPU dock) through a shared-memory slab and a separate helper process. It is off unless
+> `TF_DS_R9700=shared` is set; a missing helper, a missed deadline or a non-finite reply makes rank 0 replay the round
+> without it, and the pair keeps serving at the plain speed. Measured on the pair this fork runs on (greedy, drafts on,
+> `L2_PREFETCH=1` in both arms of the comparison it was tuned in): code 69.6 -> 74.5 tok/s, prose 38.0 -> 43.3, prefill
+> unchanged. The kit (systemd units, guard, helper build, rules and rollback) is in `tools/dsv41-hip/tier-s/`; read its
+> README first, the eGPU path has hung hosts before.
+>
+> | branch | what it is |
+> |---|---|
+> | `main` (default) | the deployed build described above |
+> | `w61-safety` | the same engine code without the deployment kit (`0687c24`) |
+> | `r9700-tier-s`, `w61-tierh` | earlier Tier S step, and `w61-safety` plus a measurement-only hot-expert skip switch (default off) |
+> | `prod-log-time` | the previous production build: upstream plus PR #76 only (`0337c21`) |
+> | `feat/tbstream-transport` | experimental `tbstream` USB4 transport backend (HIP/TP2); not hardware-qualified |
+> | `ds41-prod` | superseded by `main`; kept as it was |
+>
+> Host-specific values (addresses, paths, model locations, the UPS host) live outside the repository: `my.conf`
+> (documented in `tools/dsv41-hip/serve.conf`) and `/etc/tier-s/tier-s.env` (example: `tools/dsv41-hip/tier-s/tier-s.env.example`).
+> The tree carries no machine names, addresses or keys. Hardware-test runbooks for the experimental branches are kept
+> privately, so `TBSTREAM-TEST.md` there is only an outline.
+
 # StrixFold
 
 [![Discord](https://img.shields.io/badge/Discord-StrixFold-5865F2?logo=discord&logoColor=white)](https://discord.gg/D4FgAJnKd9)
