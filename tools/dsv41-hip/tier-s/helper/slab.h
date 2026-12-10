@@ -1,0 +1,29 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+namespace tier_s {
+constexpr int D=5120, W=2304, R=16, L=40;
+constexpr uint64_t magic=0x5446523937303031ull;
+constexpr uint32_t abi=1;
+enum Status : uint32_t { ok=0, bad_request=1, hip_failure=2 };
+
+struct alignas(4096) Slab {
+    alignas(64) uint64_t magic;
+    alignas(64) uint32_t abi;
+    alignas(64) uint32_t epoch;
+    alignas(64) uint64_t req_seq;
+    alignas(64) uint64_t done_seq;
+    alignas(64) uint32_t layer;
+    alignas(64) uint32_t rows;
+    alignas(64) uint32_t status;
+    alignas(64) uint64_t heartbeat_ns;
+    alignas(4096) uint16_t x[R*D];
+    alignas(4096) float y[R*D];
+};
+static_assert(offsetof(Slab, magic)==0 && offsetof(Slab, abi)==64 && offsetof(Slab, epoch)==128);
+static_assert(offsetof(Slab, req_seq)==192 && offsetof(Slab, done_seq)==256);
+static_assert(offsetof(Slab, layer)==320 && offsetof(Slab, rows)==384 && offsetof(Slab, status)==448);
+static_assert(offsetof(Slab, heartbeat_ns)==512 && offsetof(Slab, x)==4096 && offsetof(Slab, y)==167936);
+static_assert(sizeof(Slab)==495616);
+}

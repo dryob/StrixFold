@@ -1,0 +1,65 @@
+# Tier S on a USB4 eGPU (R9700) — permanent deployment kit
+
+Tier S (`TF_DS_R9700=shared`) moves the shared expert of every DS41 block off the TP pair and onto a second GPU (an AMD Radeon AI PRO R9700 in a USB4/Thunderbolt dock): rank 0 sends each decode layer's rows to a **helper** process that owns the card, and adds the helper's result back. The engine side is `zig/src/families/dsv41/r9700.zig` and `zig/kernels/hip/dsv41/r9700.hip`; this directory is everything around it that makes it run permanently on a Linux host: boot-time attach, systemd units, a guard, rollback.
+
+Measured on two Strix Halo nodes (gfx1151) with the card on rank 0's host, `L2_PREFETCH=1` on both ranks, same day, same boot, drafts as in production:
+
+| | without the card | with Tier S |
+|---|---|---|
+| code (400 tokens, one stream) | 69.6 tok/s | 74.5 tok/s |
+| prose | 38.0 | 43.3 |
+| 4 streams, drafts on | — | 79.2 |
+| prefill (unique prompts, 3k–22k tokens) | ~1300 tok/s | 1116–1304 tok/s (no change) |
+
+`L2_PREFETCH=1` alone gave +3.5% (code/prose pooled); Tier S on top of it +7.5…8.4%. Tier S changes the summation order of the shared expert, so its replies are deterministic but **not byte-identical to the plain path**; a sample of replies matches between runs and between restarts.
+
+## What stays untested
+
+- Hang risk beyond a 2-hour soak plus a day of windows. The known failure class (drm/amd #5100, #5909; the MES hang when a non-isolated rank sits beside an attached card) is mitigated, not fixed: see "Rules".
+- The "settle" explanation below is a correlation (one failure, six successes), not a proven mechanism.
+- Behaviour on firmware other than the one in `TIER_S_MES_EXPECT`.
+
+## Files
+
+| file | where it runs | what it does |
+|---|---|---|
+| `tier-s.env.example` | — | the local settings (copy to `/etc/tier-s/tier-s.env`; **never commit it**) |
+| `install.sh` | root, rank 0 host | `render DIR` (write the units into DIR), `stage` (copy scripts, write the units), `enable`, `disable` |
+| `tier-s.sh` | root, rank 0 host | `boot`, `guard`, `recycle`, `status`, `on`, `off` (and the unit helpers `helper-pre`, `rank0-pre`, `rank0-stop`) |
+| `r9-pin.sh` | root | pins the card at `profile_peak` and keeps its PCIe path out of runtime PM |
+| `ups.py` | root | read-only NUT query (optional) |
+| `rank.sh` | the ranks' containers | launches one rank with the safety build, mode `r9` |
+| `rank1-drop-in.conf`, `rank1-stop.sh` | rank 1 host (user unit) | makes the unit that starts rank 1 run `rank.sh 1 r9` |
+| `helper/` | build once | `helper.hip`, `slab.h`, `build.sh` (builds the helper and its `.hsaco` kernels from this repo's kernel sources) |
+
+The scripts contain no host name, address or path: everything comes from the env file. `install.sh render /tmp/units` shows the exact units without touching the system.
+
+## Setup (once)
+
+1. Build the engine (`tools/dsv41-hip/zig_build.sh native-hip …`) for **both** ranks and put the result in `$TIER_S_DIR/bin` (`tf-dsv41-lanes`, `tensorfold-native`) and `$TIER_S_DIR/kit` (the kernel kit), on both hosts. Both ranks must carry the same build: the handshake compares the kit manifest.
+2. Build the helper: `helper/build.sh OUTDIR` inside the container the ranks run in; copy `OUTDIR/helper` and the `*.hsaco` to `$TIER_S_DIR/run/` on the rank 0 host. Prepare `weights.bin` (the shared experts) in `$TIER_S_WEIGHTS_DIR`.
+3. Rank 0 host, as root: copy `tier-s.env.example` to `/etc/tier-s/tier-s.env`, fill it in; copy `rank.sh`, `install.sh`, `tier-s.sh`, `r9-pin.sh`, `ups.py` to `$TIER_S_DIR/ops/` (`rank.sh` also to `$TIER_S_DIR/`); `install.sh stage`; `install.sh enable`; reboot (or `systemctl start tier-s-boot tier-s-rank0`).
+4. Rank 1 host: copy `rank.sh`, `rank1-stop.sh` to `$TIER_S_DIR/`; install `rank1-drop-in.conf` as `~/.config/systemd/user/<rank1 unit>.service.d/50-tier-s.conf`; `systemctl --user daemon-reload`; restart the unit.
+5. `tier-s.sh status` on the rank 0 host.
+
+You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9700-attach.sh`): a fail-closed script that authorizes the dock, resizes BAR0 to 32 GiB and probes amdgpu, refusing while a non-isolated GPU process exists. It is host-specific (dock UUID) and not part of this directory.
+
+## What it does
+
+- **Boot** (`tier-s-boot`, before rank 0): attach the card, pin `profile_peak` and `power/control=on` on the whole PCIe path, check ASPM is off on the path, the MES firmware is the tested one, no driver alert is in the kernel log, then start the isolated helper unit and wait for `READY`. Any failure: no helper, rank 0 still starts and serves **plain** (the same build with the offload off: production's bytes).
+- **Settle rule**: a card that Linux used less than `TIER_S_SETTLE` (13 min) ago is not attached at boot: an attach 30 s after a restart left the card without a driver (MES `SET_HW_RSRC` failed), while every attach after 13+ min idle worked. The boot then starts plain; the guard attaches by itself once the card has settled (stops rank 0, attach, helper, starts rank 0: one pair restart), at most twice. A failed attach is not retried in place.
+- **Guard** (`tier-s-guard`, every 20 s): writes `profile_peak` again if it ever changes; on a kernel driver alert, a missing helper or an UPS not on line power (two polls) it **degrades**: the helper is stopped, rank 0 replays the round and serves plain, nothing restarts, the card stays untouched. Telemetry every 60 s.
+- **In the engine** (`TF_DS_R9700_*`): per-round deadline (5 ms) with a replay without the offload, a non-finite reply refuses the round, a sticky breaker that re-arms after `TF_DS_R9700_REARM_S` (30 s, at most 20 times), a helper heartbeat (`TF_DS_R9700_STALE_MS`), rounds above `TF_DS_R9700_ROWS` rows (16) run plain.
+- **Idle helper**: the helper spins for 30 ms after the last request, then sleeps 200 µs per poll (`TF_P5_IDLE_SPIN_US`, `TF_P5_IDLE_SLEEP_US`; 0 = always spin): −3.5 W package power idle, helper CPU 99.8% → 0.3%, speed unchanged.
+
+## Rules (each one is there because of a failure)
+
+1. **No GPU process outside the two isolated units may exist while the card is attached.** A rank 0 that was not device-cgroup isolated (`DevicePolicy=closed`) beside an attached card hung the MES twice. This includes any watcher or fallback service that can start a GPU process (a drop-in on such a unit with `ConditionPathExists=!/run/tier-s/attached` is what `install.sh enable` writes for an optional `fn-halogen`-style unit).
+2. **Detach = restart the host.** Never de-authorize the dock, unbind the driver or reset the card while anything uses the GPUs.
+3. `profile_peak`, ASPM off and `power/control=on` on the path stay. The card draws 126–148 W at that level, idle or busy; lowering the clock was not tried (reports of hangs when work starts at low clocks).
+4. Packaged firmware only (the guard refuses another MES version).
+5. Never `amdgpu.cg_mask=0`.
+
+## Rollback (no card)
+
+`install.sh disable` on the rank 0 host (turns the units off, re-enables the old user units), remove the rank 1 drop-in, restart the rank 0 host (the card leaves the bus), start the old rank units. The engine and the conf (`serve.conf`) were never changed by this kit.

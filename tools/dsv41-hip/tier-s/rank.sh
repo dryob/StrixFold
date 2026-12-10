@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# tier-s/rank.sh RANK MODE: the permanent DS41 pair (Tier S): one rank in a fresh container of the strixfold image, the safety
+# build (w61-safety 0687c24) from this directory. Copy of probe/rank.sh (the soak and the A/B windows ran it) with here=${TIER_S_DIR:-$HOME/tier-s}.
+# Units pass R9_PROD=1 (production host and port), R9_L2=1 (L2_PREFETCH on both ranks), R9_DEADLINE_US=5000.
+set -euo pipefail
+umask 077
+RANK=$1
+MODE=${2:-plain}
+here=$HOME/tier-s
+cd "$HOME/tfp/deploy/current/tools/dsv41-hip"
+export TF_SERVE_CONF=$HOME/tfp/run/conf/my.conf
+source ./serve_lib.sh
+serve_load "$RANK"
+# R9_L2 (0 | 1, the SAME on both ranks): this start's L2_PREFETCH instead of the conf's (production's conf has 0).
+# serve_env / serve_cmd below turn it into TF_DS_L2_PREFETCH + DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1 (rank 0) and
+# --prefetch (rank 1), exactly as the conf's own value would.
+case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; esac
+pd=$here/prefix-$MODE${R9_L2:+-l2$R9_L2}
+serve_env
+serve_cmd
+extra=(TF_DS_R9700_PROBE="$here/skip" TF_DS_PROMPT_DISK_DIR="$pd")
+[ "$MODE" = fuse ] && extra+=(TF_DS_SHARED_FUSE=1)
+# the probe build's own kit (r9700.hip's kernels), both ranks alike: the handshake compares its manifest
+kit=$here/kit/gfx1151/dsv41
+if [ "$MODE" = r9 ]; then
+  extra+=(TF_DS_R9700=shared TF_DS_R9700_SLAB=/dev/shm/tf-r9700-slab-w61 TF_DS_R9700_DEADLINE_US="${R9_DEADLINE_US:-300}")
+fi
+# twice: every decode round's forward runs twice (TF_DS_ROUND_TWICE, both ranks): the replies must be the plain ones
+[ "$MODE" = twice ] && extra+=(TF_DS_ROUND_TWICE=1)
+# twice2: every round runs once with every shared expert left out (results dropped), then again as it should
+[ "$MODE" = twice2 ] && extra+=(TF_DS_ROUND_TWICE=2)
+if [ "$MODE" = r9 ] || [ "$MODE" = newkit ] || [ "$MODE" = twice ] || [ "$MODE" = twice2 ]; then
+  extra+=(TENSORFOLD_HIP_KERNELS="$kit")
+  for ((i=0;i<${#SERVE_CMD[@]}-1;i++)); do
+    if [[ ${SERVE_CMD[i]} == --hip-kit ]]; then SERVE_CMD[i+1]=$kit; fi
+  done
+fi
+if [ "$RANK" = 0 ]; then
+  SERVE_CMD[0]=$here/bin/tensorfold-native
+  for ((i=0;i<${#SERVE_CMD[@]}-1;i++)); do
+    # (R9_PROD=1: the production host and port stay, the pair serves the real callers: the soak)
+    if [[ -z ${R9_PROD:-} && ${SERVE_CMD[i]} == --host ]]; then SERVE_CMD[i+1]=127.0.0.1; fi
+    if [[ -z ${R9_PROD:-} && ${SERVE_CMD[i]} == --port ]]; then SERVE_CMD[i+1]=18870; fi
+  done
+  extra+=(ROCR_VISIBLE_DEVICES=0)
+else
+  SERVE_CMD[0]=$here/bin/tf-dsv41-lanes
+fi
+mkdir -p "$pd"; rm -f "$here/skip" "$here/skip.t" "$here/skip.e"
+cd "$here"
+ulimit -c 0
+[ -n "${R9_SLAB:-}" ] && extra+=(TF_DS_R9700_SLAB="$R9_SLAB")
+# the safety branch's settings, when the caller passes them (rank 0)
+for v in TF_DS_R9700_ROWS TF_DS_R9700_REARM_S TF_DS_R9700_REARM_MAX TF_DS_R9700_STALE_MS; do [ -n "${!v:-}" ] && extra+=("$v=${!v}"); done
+# Tier H's ceiling probe (the w61-tierh build, every rank alike): R9_HOTSKIP = a placement file's name in this directory
+[ -n "${R9_HOTSKIP:-}" ] && extra+=(TF_DS_R9700_HOTSKIP="$here/$R9_HOTSKIP")
+exec flock -n /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"
