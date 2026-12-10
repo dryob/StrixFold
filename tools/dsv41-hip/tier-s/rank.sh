@@ -55,6 +55,9 @@ for v in TF_DS_R9700_ROWS TF_DS_R9700_REARM_S TF_DS_R9700_REARM_MAX TF_DS_R9700_
 # the graph cache's bound (TF_DS_GRAPHS_MAX, each rank its own): the number in $here/graphs-max when that file exists
 # (builds without the setting ignore it; no file = unbounded, as before)
 if [ -s "$here/graphs-max" ]; then gm=$(tr -cd 0-9 < "$here/graphs-max" | head -c 9); [ -n "$gm" ] && extra+=(TF_DS_GRAPHS_MAX="$gm"); fi
+# the embed link (TF_DS_EMBED_LINK=1, EVERY rank alike: the file must exist on both hosts or on neither; the handshake
+# refuses a pair that differs): only rank 0 keeps the token embedding table, the other rank gets the rows over the link
+[ -e "$here/embed-link" ] && extra+=(TF_DS_EMBED_LINK=1)
 # Tier H's ceiling probe (the w61-tierh build, every rank alike): R9_HOTSKIP = a placement file's name in this directory
 [ -n "${R9_HOTSKIP:-}" ] && extra+=(TF_DS_R9700_HOTSKIP="$here/$R9_HOTSKIP")
 exec flock -n /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"
