@@ -43,6 +43,9 @@ say() { echo "$(date '+%F %T') $*" | tee -a "$LOG/tier-s.log"; }
 asuser() { runuser -u "$u" -- env HOME="$h" XDG_RUNTIME_DIR=/run/user/$uid "$@"; }
 gpu() { lspci -D -d "$GPUID" | awk 'NR==1{print $1}'; }
 mode() { cat "$ETC/mode" 2>/dev/null || echo off; }
+# power: "auto" = the card's own power management (default DPM, runtime PM; idle 7 W, measured 12-10); "peak" = profile_peak + power/control=on on the
+# path (idle 130-145 W, the setting of every window before 12-10 14:42). /etc/tier-s/power; anything but "auto" means peak.
+power() { local p; p=$(cat "$ETC/power" 2>/dev/null); [ "$p" = auto ] && echo auto || echo peak; }
 level() { local g; g=$(gpu); [ -n "$g" ] && cat "/sys/bus/pci/devices/$g/power_dpm_force_performance_level" 2>/dev/null; }
 helper_ready() { [ "$(systemctl is-active "$hu" 2>/dev/null)" = active ] && journalctl -b -u "$hu" --no-pager -o cat 2>/dev/null | grep -q '^READY '; }
 ups_bad() { [ -n "${TIER_S_NUT:-}" ] || return 1   # no UPS configured: never degrades
@@ -78,10 +81,13 @@ attach_all() { # the attach sequence: dock, pin, checks, helper. 0 = helper READ
   say "attach: starting"
   ${TIER_S_ATTACH:-/usr/local/sbin/r9700-attach.sh} now >> "$LOG/tier-s.log" 2>&1 || { WHY="no-card: r9700-attach.sh failed (see the log; the card may need a restart of the host and some minutes)"; say "attach: $WHY"; return 1; }
   mark_use
-  /usr/bin/bash "$D/r9-pin.sh" >> "$LOG/tier-s.log" 2>&1 || { WHY="no-helper: profile_peak not confirmed"; say "attach: $WHY"; return 1; }
-  local pin g mes; pin=$(/usr/bin/bash "$D/r9-pin.sh" show 2>&1)
-  if grep -E '^ +0000:[0-9a-f:.]+ control=' <<<"$pin" | grep -v -q 'control=on '; then WHY="no-helper: a path device is not power/control=on"; say "attach: $WHY"; return 1; fi
-  if grep -q -E 'aspm=ASPM [A-Za-z0-9 ]*Enabled' <<<"$pin"; then WHY="no-helper: ASPM is enabled on the path"; say "attach: $WHY"; return 1; fi
+  local pin g mes
+  if [ "$(power)" = peak ]; then
+    /usr/bin/bash "$D/r9-pin.sh" >> "$LOG/tier-s.log" 2>&1 || { WHY="no-helper: profile_peak not confirmed"; say "attach: $WHY"; return 1; }
+  fi
+  pin=$(/usr/bin/bash "$D/r9-pin.sh" show 2>&1 || true)
+  if [ "$(power)" = peak ] && grep -E '^ +0000:[0-9a-f:.]+ control=' <<<"$pin" | grep -v -q 'control=on '; then WHY="no-helper: a path device is not power/control=on"; say "attach: $WHY"; return 1; fi
+  if [ "$(power)" = peak ] && grep -q -E 'aspm=ASPM [A-Za-z0-9 ]*Enabled' <<<"$pin"; then WHY="no-helper: ASPM is enabled on the path"; say "attach: $WHY"; return 1; fi
   g=$(gpu); mes=$(mes_of "$g")
   say "attach: attached $g level=$(level) MES=${mes:-unread} (expected $MES_EXPECT)"
   [ -n "$mes" ] && [ "$mes" = "$MES_EXPECT" ] || { WHY="no-helper: MES ${mes:-unread} is not the checked version"; say "attach: $WHY"; return 1; }
@@ -103,6 +109,8 @@ late_attach() { # the guard's: rank 0 has been serving plain since boot; stop it
 case "${1:-status}" in
   on|off)
     mkdir -p "$ETC"; echo "$1" > "$ETC/mode"; say "mode file: $1 (read at the next boot)";;
+  power-auto|power-peak)   # the card's power setting for the NEXT attach (a running card is changed by hand, see NOTES)
+    mkdir -p "$ETC"; echo "${1#power-}" > "$ETC/power"; say "power file: ${1#power-} (read at the next attach)";;
 
   boot)
     rm -f "$RUN/degraded" "$RUN/attached" "$RUN/late-tries"
@@ -148,8 +156,9 @@ case "${1:-status}" in
       if [ -n "$g" ]; then
         f=/sys/bus/pci/devices/$g/power_dpm_force_performance_level
         l=$(cat "$f" 2>/dev/null)
+        # (power=auto, or a power-save test flag /run/tier-s/powersave-test: the level is left alone)
         [ -n "$l" ] && mark_use
-        if [ -n "$l" ] && [ "$l" != profile_peak ]; then echo profile_peak > "$f"; say "guard: LEVEL was '$l', written again -> $(cat "$f" 2>/dev/null)"; fi
+        if [ -n "$l" ] && [ "$l" != profile_peak ] && [ ! -e "$RUN/powersave-test" ] && [ "$(power)" = peak ]; then echo profile_peak > "$f"; say "guard: LEVEL was '$l', written again -> $(cat "$f" 2>/dev/null)"; fi
         hit=$(journalctl -k -b --no-pager --since="@$since" 2>/dev/null | grep -E -i "$alert" | tail -1)
         if [ -n "$hit" ]; then echo "$(date '+%F %T') $hit" >> "$LOG/KERNEL-ALERT"; degrade "kernel: ${hit:0:160}"; fi
         if [ -e "$RUN/attached" ] && [ ! -e "$RUN/degraded" ] && grep -q '^ready' "$RUN/boot.txt" 2>/dev/null && [ "$(systemctl is-active "$hu")" != active ]; then
@@ -185,14 +194,14 @@ case "${1:-status}" in
     rm -f "$RUN/degraded" "$slab"
     if [ -z "$(gpu)" ]; then say "recycle: no card on the bus: only a boot (or the guard's late attach) attaches"; systemctl start "$ru"; exit 3; fi
     if [ "$(basename "$(readlink -f /sys/bus/pci/devices/$(gpu)/driver 2>/dev/null)")" != amdgpu ]; then say "recycle: the card has no amdgpu: not touching it"; systemctl start "$ru"; exit 4; fi
-    /usr/bin/bash "$D/r9-pin.sh" >> "$LOG/tier-s.log" 2>&1 || { say "recycle: profile_peak not confirmed; rank 0 starts plain"; systemctl start "$ru"; exit 4; }
+    if [ "$(power)" = peak ]; then /usr/bin/bash "$D/r9-pin.sh" >> "$LOG/tier-s.log" 2>&1 || { say "recycle: profile_peak not confirmed; rank 0 starts plain"; systemctl start "$ru"; exit 4; }; fi
     systemctl start "$hu" && for _ in $(seq 180); do helper_ready && break; sleep 0.5; done
     if helper_ready; then say "recycle: helper READY"; echo "ready" >> "$RUN/boot.txt"; else systemctl stop "$hu"; say "recycle: helper not READY; rank 0 starts plain"; fi
     systemctl start "$ru"; say "recycle: rank 0 started";;
 
   status)
     g=$(gpu)
-    echo "mode=$(mode) card=${g:-none} level=$(level) dock_authorized=$(cat "${TIER_S_DOCK_AUTH:-/nonexistent}" 2>/dev/null)"
+    echo "mode=$(mode) power=$(power) card=${g:-none} level=$(level) dock_authorized=$(cat "${TIER_S_DOCK_AUTH:-/nonexistent}" 2>/dev/null)"
     echo "boot: $(cat "$RUN/boot.txt" 2>/dev/null | tr '\n' ' ')"
     echo "units: boot=$(systemctl is-active tier-s-boot.service 2>/dev/null) helper=$(systemctl is-active "$hu" 2>/dev/null) rank0=$(systemctl is-active "$ru" 2>/dev/null) guard=$(systemctl is-active tier-s-guard.service 2>/dev/null)   degraded: $(cat "$RUN/degraded" 2>/dev/null || echo no)"
     echo "kfd: $(for p in /sys/class/kfd/kfd/proc/[0-9]*; do [ -e "$p" ] || continue; q=${p##*/}; printf '%s(%s)[%s] ' "$q" "$(cat /proc/$q/comm 2>/dev/null)" "$(find "$p/" -maxdepth 1 -printf '%f\n' | grep -E '^(vram|stats)_[0-9]+$' | cut -d_ -f2 | sort -u | xargs)"; done)"
