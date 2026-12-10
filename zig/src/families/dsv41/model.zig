@@ -646,8 +646,20 @@ pub const Model = struct {
                 mult[l][k] = v;
             };
             m.tables = try engram_io.Tables.open(gpa, io, edir);
-            m.epool = try engram_io.Pool.init(gpa, io, 64);
+            // TF_DS_ENGRAM_READERS=N (this rank's own; 64 without it): the pool's threads, one pread each
+            var readers: usize = 64;
+            if (std.c.getenv("TF_DS_ENGRAM_READERS")) |v| if (std.mem.span(v).len > 0) {
+                readers = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting;
+                if (readers < 1 or readers > 512) return error.BadSetting;
+            };
+            m.epool = try engram_io.Pool.init(gpa, io, readers);
             m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
+            // TF_DS_ENGRAM_EARLY=1 (this rank's own; off without it): a second read-ahead set, so the next chunk's rows
+            // are read from this chunk's first Engram layer on instead of its last (the same rows, earlier)
+            if (std.c.getenv("TF_DS_ENGRAM_EARLY")) |v| if (std.mem.span(v).len > 0 and !std.mem.eql(u8, std.mem.span(v), "0")) {
+                try m.eh.?.enableEarly(a, c, chunk_rows);
+            };
+            if (readers != 64 or m.eh.?.early) std.log.info("dsv41: Engram host: {d} readers, read-ahead {s}", .{ readers, if (m.eh.?.early) "early (TF_DS_ENGRAM_EARLY: the next chunk's rows from this chunk's first Engram layer on)" else "as before" });
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
@@ -919,7 +931,8 @@ pub const Model = struct {
     /// its first Engram layer's rows a layer early, which moves that layer's gathers). Rank 0 sends it with the chunk:
     /// a rank's own plan is reset by the frames it gets between chunks and would order the gathers differently.
     pub fn preRead(m: *const Model, start: usize, n: usize) bool {
-        return m.ahead_planned and m.eh != null and m.eh.?.ahead_start == start and m.eh.?.ahead_n == n;
+        const eh = if (m.eh) |*x| x else return false;
+        return m.ahead_planned and eh.sets[eh.planned].start == start and eh.sets[eh.planned].n == n;
     }
 
     /// A kept prompt state's own bytes (the prompt cache's snapshots; the compressed plane stays in the stream's
@@ -1104,16 +1117,18 @@ pub const Model = struct {
         m.ahead_planned = false;
         defer if (ahead) |th| th.join();
         if (m.eh) |*eh| {
-            if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
+            if (ahead != null and (eh.sets[eh.planned].start != start or eh.sets[eh.planned].n != n)) {
                 ahead.?.join();
                 ahead = null;
             }
+            if (ahead != null) eh.cur = eh.planned; // the set the chunk before read this chunk's rows into
             if (ahead == null) {
-                eh.ahead_start = start;
-                eh.ahead_n = n;
-                eh.ahead_ready = .{ false, false };
-                eh.ahead_err = null;
-                ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
+                const st = &eh.sets[eh.cur];
+                st.start = start;
+                st.n = n;
+                st.ready = .{ false, false };
+                st.err = null;
+                ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0), eh.cur }) catch null;
             }
         }
         for (0..c.layers) |li| {
@@ -1136,22 +1151,18 @@ pub const Model = struct {
                     th.join();
                     ahead = null;
                 }
-                if (eh.ahead_err) |err| return err;
+                if (eh.sets[eh.cur].err) |err| return err;
                 try prompt.engramApply(e, ch, eh, li, seq);
                 const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
                 const ne = @min(2, c.engram_layers.slice().len);
+                const more = m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr;
                 if (j + 1 < ne) {
-                    if (!eh.ahead_ready[j + 1])
-                        ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
-                } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
+                    if (!eh.sets[eh.cur].ready[j + 1]) {
+                        ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1, eh.cur }) catch null;
+                    } else if (eh.early and more and !m.ahead_planned) m.planNext(eh, start, n); // (this chunk's rows are all in hand)
+                } else if (more and !m.ahead_planned) {
                     // the next chunk's rows while this one's layers run
-                    const nn = chunkLen(start + n, m.fill_seq.len, m.fill_replay);
-                    eh.ahead_start = start + n;
-                    eh.ahead_n = nn;
-                    eh.ahead_ready = .{ false, false };
-                    eh.ahead_err = null;
-                    m.ahead_planned = true;
-                    m.ahead = std.Thread.spawn(.{}, prompt.engramReadAheadAll, .{ eh, c, m.fill_seq[0 .. start + n + nn], start + n, nn }) catch null;
+                    m.planNext(eh, start, n);
                 }
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
@@ -1200,18 +1211,28 @@ pub const Model = struct {
         const eh = &m.eh.?;
         const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
         const ne = @min(2, c.engram_layers.slice().len);
+        const more = m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr;
         if (j + 1 < ne) {
-            if (!eh.ahead_ready[j + 1])
-                ahead.* = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
-        } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
-            const nn = chunkLen(start + n, m.fill_seq.len, m.fill_replay);
-            eh.ahead_start = start + n;
-            eh.ahead_n = nn;
-            eh.ahead_ready = .{ false, false };
-            eh.ahead_err = null;
-            m.ahead_planned = true;
-            m.ahead = std.Thread.spawn(.{}, prompt.engramReadAheadAll, .{ eh, c, m.fill_seq[0 .. start + n + nn], start + n, nn }) catch null;
-        }
+            if (!eh.sets[eh.cur].ready[j + 1]) {
+                ahead.* = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1, eh.cur }) catch null;
+            } else if (eh.early and more and !m.ahead_planned) m.planNext(eh, start, n); // (this chunk's rows are all in hand)
+        } else if (more and !m.ahead_planned) m.planNext(eh, start, n);
+    }
+
+    /// The next chunk's rows of both Engram layers, read on a thread while this chunk's layers run: into the set in
+    /// hand, which this chunk is done with (its last Engram layer has its rows), or with TF_DS_ENGRAM_EARLY into the
+    /// other one. No reader of this chunk's runs then (the callers joined it), so the pool has one gather at a time.
+    fn planNext(m: *Model, eh: *prompt.EngramHost, start: usize, n: usize) void {
+        const nn = chunkLen(start + n, m.fill_seq.len, m.fill_replay);
+        const si = if (eh.early) 1 - eh.cur else eh.cur;
+        const st = &eh.sets[si];
+        st.start = start + n;
+        st.n = nn;
+        st.ready = .{ false, false };
+        st.err = null;
+        eh.planned = si;
+        m.ahead_planned = true;
+        m.ahead = std.Thread.spawn(.{}, prompt.engramReadAheadAll, .{ eh, m.eng.c, m.fill_seq[0 .. start + n + nn], start + n, nn, si }) catch null;
     }
 
     /// A chunk as two halves zipped layer by layer (TF_DS_PREFILL_SPLIT): rows [start, start + s) in m.ch, always
@@ -1241,16 +1262,18 @@ pub const Model = struct {
         m.ahead = null;
         defer if (ahead) |th| th.join();
         if (m.eh) |*eh| {
-            if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
+            if (ahead != null and (eh.sets[eh.planned].start != start or eh.sets[eh.planned].n != n)) {
                 ahead.?.join();
                 ahead = null;
             }
+            if (ahead != null) eh.cur = eh.planned; // the set the chunk before read this chunk's rows into
             if (ahead == null) {
-                eh.ahead_start = start;
-                eh.ahead_n = n;
-                eh.ahead_ready = .{ false, false };
-                eh.ahead_err = null;
-                ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
+                const st = &eh.sets[eh.cur];
+                st.start = start;
+                st.n = n;
+                st.ready = .{ false, false };
+                st.err = null;
+                ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0), eh.cur }) catch null;
             }
         }
         // the one begun gather: the half queued last's
@@ -1274,7 +1297,7 @@ pub const Model = struct {
                     th.join();
                     ahead_.* = null;
                 }
-                if (eh.ahead_err) |err| return err;
+                if (eh.sets[eh.cur].err) |err| return err;
                 t.* = try prompt.engramRows(en, ch, eh, li, sq, true, false);
                 const x = prompt.engramXchg(en, ch, li, 0);
                 try Zip.next(en, p, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
@@ -1297,7 +1320,7 @@ pub const Model = struct {
                         th.join();
                         ahead = null;
                     }
-                    if (eh.ahead_err) |err| return err;
+                    if (eh.sets[eh.cur].err) |err| return err;
                     for (hs, &tq) |ch, *t| {
                         t.* = try prompt.engramRows(e, ch, eh, li, seq, halves, true);
                         if (halves) {
