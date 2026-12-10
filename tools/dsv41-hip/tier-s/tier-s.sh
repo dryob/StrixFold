@@ -47,7 +47,8 @@ mode() { cat "$ETC/mode" 2>/dev/null || echo off; }
 # path (idle 130-145 W, the setting of every window before 12-10 14:42). /etc/tier-s/power; anything but "auto" means peak.
 power() { local p; p=$(cat "$ETC/power" 2>/dev/null); [ "$p" = auto ] && echo auto || echo peak; }
 level() { local g; g=$(gpu); [ -n "$g" ] && cat "/sys/bus/pci/devices/$g/power_dpm_force_performance_level" 2>/dev/null; }
-helper_ready() { [ "$(systemctl is-active "$hu" 2>/dev/null)" = active ] && journalctl -b -u "$hu" --no-pager -o cat 2>/dev/null | grep -q '^READY '; }
+# (the READY line of THIS start of the unit: an earlier start's line in the boot's journal let rank 0 start before a helper that loads for a while)
+helper_ready() { [ "$(systemctl is-active "$hu" 2>/dev/null)" = active ] && journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value "$hu" 2>/dev/null)" --no-pager -o cat 2>/dev/null | grep -q '^READY '; }
 ups_bad() { [ -n "${TIER_S_NUT:-}" ] || return 1   # no UPS configured: never degrades
   # 0 = on battery / low / overloaded; 1 = fine or unknown (an unreachable UPS never degrades)
   local st; st=$(timeout 10 python3 "$D/ups.py" line 2>/dev/null | cut -d'|' -f1)
@@ -137,7 +138,7 @@ case "${1:-status}" in
       for p in /sys/class/kfd/kfd/proc/[0-9]*; do
         [ -e "$p" ] || continue; p=${p##*/}
         cg=$(cat "/proc/$p/cgroup" 2>/dev/null)
-        case "$cg" in *"/$hu"*|*"/$ru"*) ;; *) say "rank0-pre: REFUSED: GPU process $p outside the isolated units ($cg) beside the attached R9700"; exit 1;; esac
+        case "$cg" in *"/$hu"*|*"/$ru"*|*"/yui-tts"*) ;; *) say "rank0-pre: REFUSED: GPU process $p outside the isolated units ($cg) beside the attached R9700"; exit 1;; esac
       done
     fi
     asuser podman rm -f -i "$rc" >/dev/null 2>&1 || :
