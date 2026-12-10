@@ -11,6 +11,9 @@ cd "$HOME/tfp/deploy/current/tools/dsv41-hip"
 export TF_SERVE_CONF=$HOME/tfp/run/conf/my.conf
 source ./serve_lib.sh
 serve_load "$RANK"
+# this host's Engram tables elsewhere (a faster disk the container mounts): the directory's path in $here/engram-dir. Keep the
+# directory's NAME (the sf-disk identity has it): a symlink of the same name does.
+[ -s "$here/engram-dir" ] && ENGRAM_DIR=$(head -n 1 "$here/engram-dir")
 # R9_L2 (0 | 1, the SAME on both ranks): this start's L2_PREFETCH instead of the conf's (production's conf has 0).
 # serve_env / serve_cmd below turn it into TF_DS_L2_PREFETCH + DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1 (rank 0) and
 # --prefetch (rank 1), exactly as the conf's own value would.
@@ -63,6 +66,12 @@ if [ -s "$here/graphs-max" ]; then gm=$(tr -cd 0-9 < "$here/graphs-max" | head -
 # the keep grain (TF_DS_KEEP_GRAIN=N, EVERY rank alike: the same file on both hosts or on neither): a prompt pass keeps its
 # last state at a multiple of N rows instead of the 2048-row chunk end (a conversation's next turn runs less again)
 if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -c 5); [ -n "$kg" ] && extra+=(TF_DS_KEEP_GRAIN="$kg"); fi
+# Engram host settings, each rank its own: the reader threads (TF_DS_ENGRAM_READERS=N; 64 without the file) and the earlier
+# read-ahead (TF_DS_ENGRAM_EARLY=1: the next chunk's rows are read from this chunk's first Engram layer on)
+if [ -s "$here/engram-readers" ]; then er=$(tr -cd 0-9 < "$here/engram-readers" | head -c 4); [ -n "$er" ] && extra+=(TF_DS_ENGRAM_READERS="$er"); fi
+[ -e "$here/engram-early" ] && extra+=(TF_DS_ENGRAM_EARLY=1)
+# a measurement (rank 0): the host wall time in each collective call, in the log
+[ "$RANK" = 0 ] && [ -e "$here/coll-time" ] && extra+=(TF_DS_COLL_TIME=1)
 # a test's gate (rank 0): each prompt's logits' sha256 in the log
 [ "$RANK" = 0 ] && [ -e "$here/logits-sha" ] && extra+=(TF_DS_LOGITS_SHA=1)
 # Tier H's ceiling probe (the w61-tierh build, every rank alike): R9_HOTSKIP = a placement file's name in this directory

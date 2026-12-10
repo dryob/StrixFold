@@ -60,6 +60,22 @@ You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9
 3. **Power setting** (`/etc/tier-s/power`, `tier-s.sh power-auto|power-peak`, read at every attach). `peak` (the default and the known-good setting): `profile_peak`, ASPM off and `power/control=on` on the path; the card draws 126–148 W idle or busy. `auto`: the card's own power management (default DPM, runtime PM, ASPM policy untouched): idle 7 W, 25–30 W under light load, decode 2–3% slower than `peak` (code 72.2 vs 74.5 tok/s), replies and prefill unchanged, no trips. `auto` ran 1.7 h with idle-to-load transitions (LINE traffic plus probes) without any driver alert, hang or trip; drm/amd #5100/#5909 report hangs in this state on a non-isolated setup, so keep a watchdog that can power-cycle the host and flips the setting back to `peak` after a hang. A power cap does not help: this card's `power1_cap` range is 210–300 W.
 4. Packaged firmware only (the guard refuses another MES version).
 5. Never `amdgpu.cg_mask=0`.
+6. **Never start a rank with an empty or new prompt-cache directory in production** (`TF_DS_PROMPT_DISK_DIR`; `rank.sh` takes its parent from a `prefix-root` file). At start the two ranks reconcile their kept prompt states and each drops what the other does not have: one rank started on a fresh directory (for a test arm) made the other drop all of its states, and the next start with the real directory dropped that side's too (74 states gone; every conversation ran from 0 once). To move the directory, stop the pair and move the files; for a test that needs prompts to run from 0, use prompts never sent before.
+7. **`TF_DS_COLL_TIME` needs eager rounds**: the production build with graphs refuses to load with it (`CollTimeNeedsEagerRounds`) and the unit restart-loops. Measure collectives on a pair started without graphs, never on the serving one.
+8. **Build every engine for the pair in the same directory.** The kit manifest's sha is part of the prompt cache's identity and the hand-written kernel objects' bytes depend on the build directory's path: the same commit built in two directories gives two kits, hence an empty prompt cache after the swap.
+9. **Check the host's free memory before a compile on the rank 0 host.** A full engine compile takes about 4 GiB beside a model that leaves a few; a memory cap on the build container limits the build, not the dip.
+
+## Settings `rank.sh` reads from files in `$TIER_S_DIR` (none = the build's defaults)
+
+| file | rank | setting |
+|---|---|---|
+| `keep-grain` (a number) | both, the same | `TF_DS_KEEP_GRAIN`: a prompt pass also keeps a state at a multiple of N rows (256 measured: the next turn of a 50K-token conversation 1.6–2.5 s → 1.4–1.6 s, prefill unchanged; 128 and 64 gave no more) |
+| `embed-link` | both, the same | `TF_DS_EMBED_LINK=1` (only rank 0 keeps the embedding table) |
+| `graphs-max` (a number) | each its own | `TF_DS_GRAPHS_MAX` |
+| `prefix-root` (a path) | each its own | the parent of the prompt-cache directory (see rule 6) |
+| `engram-dir` (a path) | each its own | the Engram tables elsewhere; keep the directory's name (a symlink of the same name does), the prompt cache's identity has it |
+| `engram-readers` (a number), `engram-early` | each its own | `TF_DS_ENGRAM_READERS`, `TF_DS_ENGRAM_EARLY=1` (measured: no gain on never-seen 11K / 22K / 50K-token prompts, bytes identical; off) |
+| `logits-sha`, `coll-time` | rank 0 | test gates (`TF_DS_LOGITS_SHA=1`; `TF_DS_COLL_TIME=1`, see rule 7) |
 
 ## Rollback (no card)
 
