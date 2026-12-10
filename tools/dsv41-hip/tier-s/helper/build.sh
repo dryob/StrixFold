@@ -1,5 +1,5 @@
 #!/bin/bash
-# helper/build.sh [OUTDIR]: builds the Tier S helper (helper.hip) and the kernels it loads (subset-*.hsaco, dense-*.hsaco) for
+# helper/build.sh [OUTDIR]: builds the Tier S helper (helper.hip) and the kernels it loads (subset-*.hsaco, dense-*.hsaco, drx-*.hsaco: the drafter stages' experts) for
 # gfx1151 and gfx1201 from this repository's kernel sources. Needs hipcc (run it inside the container the ranks run in).
 # The result: OUTDIR/helper + OUTDIR/*.hsaco; put them in ~/tier-s/run/ (the helper looks for the .hsaco next to itself).
 set -euo pipefail
@@ -24,15 +24,20 @@ ranges=[(0,ix('__device__ __forceinline__ f32x8 wmma(')),
         (ix('// ---- exl3.experts.grouped_cp:'),ix('#define TF_DS_EXL3_GROUPED(LO_, HI_)'))]
 out='\n'.join(s[a:b] for a,b in ranges)
 a=s.index('    extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_experts_grouped_cp_lo')
-out+= '#define TF_DS_EXL3_GROUPED(LO_, HI_) '+chr(92)+'\n'+s[a:ix('TF_DS_EXL3_GROUPED(8, 8)')]+'TF_DS_EXL3_GROUPED(2, 10)\n'
-Path('subset.hip').write_text(out)
+grouped='#define TF_DS_EXL3_GROUPED(LO_, HI_) '+chr(92)+'\n'+s[a:ix('TF_DS_EXL3_GROUPED(8, 8)')]
+Path('subset.hip').write_text(out+grouped+'TF_DS_EXL3_GROUPED(2, 10)\n')
+# The drafter stages' routed experts (layers 40-42, only with TF_P5_DRAFTER_PACK): the same cut instantiating only the
+# engine's MTP set (2, 16) (routed K2 8, the shared expert's K2 12), in a module of its own so that subset.hip and the
+# kernels of layers 0-39 stay byte for byte as before.
+assert s.count('TF_DS_EXL3_GROUPED(2, 16)')==1
+Path('drx.hip').write_text(out+grouped+'TF_DS_EXL3_GROUPED(2, 16)\n')
 PY
 flags=(-O3 -std=c++20 -fno-gpu-rdc -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -Isrc)
 for arch in gfx1151 gfx1201; do
-  for kind in subset dense; do
+  for kind in subset dense drx; do
     source=$kind.hip; [[ $kind != dense ]] || source=src/dense.hip
     hipcc "${flags[@]}" -DEXL3_WIDE=0 --offload-arch="$arch" --offload-device-only --no-gpu-bundle-output "$source" -o "$kind-$arch.hsaco"
   done
 done
 hipcc "${flags[@]}" --offload-arch=gfx1151 --offload-arch=gfx1201 helper.hip -o helper
-sha256sum subset.hip *.hsaco helper
+sha256sum subset.hip drx.hip *.hsaco helper
