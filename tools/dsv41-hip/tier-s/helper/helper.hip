@@ -72,19 +72,21 @@ __global__ void reply(Slab* slab,const float4* y,int count,const U64* seq){
         gpu_release(&slab->done_seq,*seq);
     }
 }
-// The drafter graphs' copies: receive / reply as above plus GPU wall-clock stamps into a host-mapped Stamps (the helper's
-// counters read them after the graph; 2-3 posted 8-byte writes a request). Layers 0..39 keep receive / reply.
-// Stamps: 0 the input copy starts, 1 the gate starts, 2 the gate is done (the routing starts), 3 the experts are done
-// (the reply starts), 4 the reply is written and fenced, just before the publication.
-__global__ void drx_receive(Slab* slab,uint4* x,int count,U64* seq,U64* st){
-    if(!threadIdx.x)st[0]=wall_clock64();
-    const U64 n=gpu_acquire(&slab->req_seq);
-    if(!threadIdx.x)*seq=n;
-    const auto* src=reinterpret_cast<const uint4*>(slab->x);
-    for(int i=threadIdx.x;i<count;i+=blockDim.x)x[i]=src[i];
-}
-__global__ void drx_reply(Slab* slab,const float4* y,int count,const U64* seq,U64* st){
-    if(!threadIdx.x)st[3]=wall_clock64();
+// The drafter graphs' publication (drx_front below takes the request's rows and sequence): copies `count` float4 of the
+// reply into the slab (0 with the default direct reply: grouped_cp epi2's combine wrote the rows there itself), then
+// fences and publishes as reply() does. GPU wall-clock stamps go to a host-mapped Stamps line (Engine::stamps): 0 the
+// front kernel starts, 1 its routing starts (the gate's chunk sums are all there), 2 the routing is done, 3 the
+// experts are done (this kernel starts), 4 the reply is fenced, just before its publication (DRX_SEG names the four).
+// st[5]: the trellis bytes the stage's experts read (each distinct expert's gate, up and down: D I (K2 sum) / 16),
+// st[6]: the distinct experts (decode_prep's places): the stats' effective bandwidth of the experts segment.
+__global__ void drx_reply(Slab* slab,const float4* y,int count,const U64* seq,U64* st,const int32_t* uids,const int32_t* ucount,
+                          const int32_t* k2g,const int32_t* k2u,const int32_t* k2d){
+    if(!threadIdx.x){
+        st[3]=wall_clock64();
+        const int n=*ucount;U64 k2=0;
+        for(int u=0;u<n;++u){const int e=uids[u];k2+=U64(k2g[e]+k2u[e]+k2d[e]);}
+        st[5]=k2*U64(D)*U64(tier_s::W)/16;st[6]=U64(n);
+    }
     auto* dst=reinterpret_cast<float4*>(slab->y);
     for(int i=threadIdx.x;i<count;i+=blockDim.x)dst[i]=y[i];
     __threadfence_system();
@@ -95,7 +97,7 @@ __global__ void drx_reply(Slab* slab,const float4* y,int count,const U64* seq,U6
         gpu_release(&slab->done_seq,*seq);
     }
 }
-static const char* const DRX_SEG[4]={"in","gate","route+experts","out"};
+static const char* const DRX_SEG[4]={"in+gate","route","experts","publish"};
 struct Result {U64 ticks; uint32_t code; U64 publish_ticks;};
 // One budget for arming, copy/publication and reply; readiness is never bypassed.
 __global__ void request(Slab* slab,const uint4* x,uint32_t layer,uint32_t rows,uint32_t epoch,U64 seq,U64 budget,Result* m){
@@ -160,17 +162,40 @@ template<class T>T* ptr(U64 p){return reinterpret_cast<T*>(p);}
 constexpr int DS=3, NE=128, DE=NE+1, DK=3, DSL=DK+1, DI=tier_s::W;   // stages, routed, table (shared last), top-k, slots
 constexpr int SKG=4;   // exl3_experts.config(D, I, true)[2]: gate / up's K splits (cands {8,4,4,1}: 5120 % 256 == 0)
 __device__ __forceinline__ float bf16f(uint16_t b){return __uint_as_float(uint32_t(b)<<16);}
-// x bf16 [rows, D] @ gate_w fp16 [NE, D]^T -> lg fp32 [rows, NE]; a wave an expert, the weight row read once for all rows
-__global__ void __launch_bounds__(32) drx_gate(const uint16_t* x,const __half* w,float* lg,int rows,U64* st){
-    const int e=blockIdx.x,lane=threadIdx.x;
-    if(st&&!e&&!lane)st[1]=wall_clock64();
-    float acc[R];
+// _sqrt_softplus: F.softplus (threshold 20) then sqrt; below -16 exp(lg / 2) directly
+__device__ __forceinline__ float drx_score(float lg){return lg<-16.f?expf(0.5f*lg):sqrtf(lg>20.f?lg:log1pf(expf(lg)));}
+__device__ __forceinline__ float ld_agent(const float* p){return __hip_atomic_load(p,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT);}
+__device__ __forceinline__ float pick4(const float (&v)[4],int q){return q==0?v[0]:q==1?v[1]:q==2?v[2]:v[3];}
+// A drafter stage's first launch: the request's rows in, the gate, the routing (one launch for what were three).
+// Block c (KC = D / 256 blocks, FT threads) takes the 256-wide chunk c of K: it reads the rows' chunk from `src` (the
+// slab: one round trip over the bus for the whole x, the blocks in parallel) into LDS and, with xdst, into the
+// device rows decode_prep reads; then wave w computes experts 4 w .. 4 w + 3 of that chunk for every row (a lane 8
+// consecutive k: an fma chain, then the wave's xor-shuffle sum; rowmm_parts' S [rows, KC, NE]) into `part`. The block
+// that completes the last chunk (cnt, left zero) routes: wave i row i, the logits the chunk sums added from zero in
+// chunk order (_route_parts), then _route_row (score sqrt(softplus), choice by score + bias, top DK by the lowest
+// index among ties, weights score / (sum + 1e-20) * routed_scaling, the shared expert NE last at weight 1).
+// The arithmetic of every logit, score and weight is the one of the earlier drx_gate / drx_route pair.
+constexpr int KC=D/256, FT=1024, FW=FT/32;
+static_assert(NE==4*FW && R<=FW && D%256==0, "drx_front: 4 experts a wave, a wave a row");
+__global__ void __launch_bounds__(FT) drx_front(const uint4* src,uint4* xdst,const __half* w,float* part,const float* bias,
+                                                int32_t* pick,float* wts,float scale,int rows,int* cnt,Slab* slab,U64* seq,U64* st){
+    __shared__ __attribute__((aligned(16))) uint32_t xs_raw[R*32*4];
+    __shared__ int last;
+    uint4 (*xs)[32]=reinterpret_cast<uint4 (*)[32]>(xs_raw);
+    const int c=blockIdx.x,t=threadIdx.x,wave=t>>5,lane=t&31;
+    if(st&&!c&&!t)st[0]=wall_clock64();
+    if(t<rows*32){   // wave i reads row i's chunk, each lane after its acquire of the request (system scope), as receive()
+        if(slab){const U64 n=gpu_acquire(&slab->req_seq);if(!c&&!t)*seq=n;}
+        const size_t at=size_t(wave)*(D/8)+c*32+lane;
+        const uint4 v=src[at];
+        xs[wave][lane]=v;
+        if(xdst)xdst[at]=v;
+    }
+    __syncthreads();
 #pragma unroll
-    for(int i=0;i<R;++i)acc[i]=0.f;
-    const __half* we=w+size_t(e)*D;
-    for(int c=0;c<D/256;++c){
-        const int k=c*256+8*lane;
-        const uint4 wv=*reinterpret_cast<const uint4*>(we+k);
+    for(int a=0;a<4;++a){
+        const int e=4*wave+a;
+        const uint4 wv=*reinterpret_cast<const uint4*>(w+size_t(e)*D+c*256+8*lane);
         const __half* wh=reinterpret_cast<const __half*>(&wv);
         float wf[8];
 #pragma unroll
@@ -178,41 +203,60 @@ __global__ void __launch_bounds__(32) drx_gate(const uint16_t* x,const __half* w
 #pragma unroll
         for(int i=0;i<R;++i){
             if(i<rows){
-                const uint4 xv=*reinterpret_cast<const uint4*>(x+size_t(i)*D+k);
+                const uint4 xv=xs[i][lane];
                 const uint16_t* xh=reinterpret_cast<const uint16_t*>(&xv);
                 float s=0.f;
 #pragma unroll
                 for(int j=0;j<8;++j)s=fmaf(wf[j],bf16f(xh[j]),s);
 #pragma unroll
                 for(int o=16;o;o>>=1)s+=__shfl_xor(s,o,32);
-                acc[i]+=s;   // the chunk sums from zero in chunk order
+                if(!lane)part[(size_t(i)*KC+c)*NE+e]=s;
             }
         }
     }
-    if(!lane)
-#pragma unroll
-        for(int i=0;i<R;++i)if(i<rows)lg[i*NE+e]=acc[i];
-}
-// _sqrt_softplus: F.softplus (threshold 20) then sqrt; below -16 exp(lg / 2) directly
-__device__ __forceinline__ float drx_score(float lg){return lg<-16.f?expf(0.5f*lg):sqrtf(lg>20.f?lg:log1pf(expf(lg)));}
-// a block a row: pick int32 / wts fp32 [rows, DSL]
-__global__ void __launch_bounds__(NE) drx_route(const float* lg,const float* bias,int32_t* pick,float* wts,float scale,U64* st){
-    __shared__ float sc[NE],sel[NE];
-    const int r=blockIdx.x,e=threadIdx.x;
-    if(st&&!r&&!e)st[2]=wall_clock64();
-    const float s=drx_score(lg[r*NE+e]);
-    sc[e]=s;sel[e]=s+bias[e];
+    __threadfence();
     __syncthreads();
-    if(e)return;
-    int id[DK];float v[DK],tot=0.f;
-    for(int k=0;k<DK;++k){
-        int best=-1;
-        for(int i=0;i<NE;++i)if(sel[i]!=-INFINITY&&(best<0||sel[i]>sel[best]))best=i;   // the lowest index among ties
-        if(best<0)best=0;
-        id[k]=best;v[k]=sc[best];tot+=v[k];sel[best]=-INFINITY;
+    if(!t){last=atomicAdd(cnt,1)==KC-1;if(last)*cnt=0;}
+    __syncthreads();
+    if(!last)return;
+    __threadfence();
+    if(st&&!t)st[1]=wall_clock64();
+    if(wave<rows){
+        const int i=wave;
+        float sc[4],sel[4];
+#pragma unroll
+        for(int q=0;q<4;++q){
+            const int e=lane+32*q;
+            float lg=0.f;
+            for(int k=0;k<KC;++k)lg+=ld_agent(part+(size_t(i)*KC+k)*NE+e);
+            sc[q]=drx_score(lg);sel[q]=sc[q]+bias[e];
+        }
+        int id[DK];float v[DK],tot=0.f;
+#pragma unroll
+        for(int k=0;k<DK;++k){
+            float bv=-INFINITY;int bi=NE;
+#pragma unroll
+            for(int q=0;q<4;++q)if(sel[q]>bv){bv=sel[q];bi=lane+32*q;}   // a lane's lowest index among its ties
+#pragma unroll
+            for(int o=16;o;o>>=1){
+                const float ov=__shfl_xor(bv,o,32);const int oi=__shfl_xor(bi,o,32);
+                if(ov>bv||(ov==bv&&oi<bi)){bv=ov;bi=oi;}
+            }
+            if(bi>=NE)bi=0;
+            const float vv=__shfl(pick4(sc,bi>>5),bi&31,32);
+            id[k]=bi;v[k]=vv;tot+=vv;
+            if(lane==(bi&31)){
+#pragma unroll
+                for(int q=0;q<4;++q)if(q==(bi>>5))sel[q]=-INFINITY;
+            }
+        }
+        if(!lane){
+            for(int k=0;k<DK;++k){pick[i*DSL+k]=id[k];wts[i*DSL+k]=v[k]/(tot+1e-20f)*scale;}
+            pick[i*DSL+DK]=NE;wts[i*DSL+DK]=1.f;
+        }
     }
-    for(int k=0;k<DK;++k){pick[r*DSL+k]=id[k];wts[r*DSL+k]=v[k]/(tot+1e-20f)*scale;}
-    pick[r*DSL+DK]=NE;wts[r*DSL+DK]=1.f;
+    __syncthreads();
+    if(st&&!t)st[2]=wall_clock64();
 }
 
 struct Engine {
@@ -227,16 +271,19 @@ struct Engine {
     std::array<Layer,L> layers{};
     std::array<Stage,DS> stages{};
     bool drafter=false;float dscale=0,dlimit=0;
+    // TF_P5_DRX_REPLY=copy: the drafter graphs' combine writes device rows and a kernel copies them into the slab (the
+    // first version's path); unset / "direct": epi2's combine writes the reply rows into the slab itself.
+    bool drx_direct=true;
     std::vector<void*> memory;
     U64 x,y,xg,xu,xd,z,ids,count,members,epoch,ready,readycnt,gucnt,dcnt,pick;
     U64 g,u,h,raw,counters[3];
     // the drafter's decode scratch (exl3_experts.DecodeScratch at R rows of DSL slots), logits, picks and weights
-    U64 dlg,dpick,dmw,dxg,dxu,dxd,dz,dy,dcnt_gu,dcnt_d,depoch,dready,dready_cnt,dids,dcount,dmembers;
+    U64 dpart,dfcnt,dpick,dmw,dxg,dxu,dxd,dz,dy,dcnt_gu,dcnt_d,depoch,dready,dready_cnt,dids,dcount,dmembers;
     hipGraphExec_t graphs[L][R]{};
     hipGraphExec_t dgraphs[DS][R]{};
     Slab* slab;
     U64 request_seq;
-    // the drafter graphs' GPU stamps (drx_receive): host-mapped, coherent; the server reads them after each graph
+    // the drafter graphs' GPU stamps (drx_front, drx_reply): host-mapped, coherent; the server reads them after each graph
     volatile U64* stamps=nullptr;U64* stamps_dev=nullptr;
     int W=tier_s::W;
     U64 alloc(size_t n,const void* p=nullptr){
@@ -281,6 +328,8 @@ struct Engine {
         g=alloc(4*R*W);u=alloc(4*R*W);h=alloc(2*R*W);raw=alloc(4*R*D);
         for(auto& c:counters)c=alloc(4*(D/128));
         if(drafter_pack&&*drafter_pack)load_drafter(arch,drafter_pack,kit);
+        {const char* rm=getenv("TF_P5_DRX_REPLY");drx_direct=!rm||!*rm||!strcmp(rm,"direct");
+         require(drx_direct||!strcmp(rm,"copy"),"TF_P5_DRX_REPLY: direct or copy");}
         {void* sp;HIP(hipHostMalloc(&sp,4096,hipHostMallocMapped|hipHostMallocCoherent));memset(sp,0,4096);
          stamps=static_cast<volatile U64*>(sp);HIP(hipHostGetDevicePointer(reinterpret_cast<void**>(&stamps_dev),sp,0));}
         // Host->VRAM copies are synchronous; also complete HIP initialization before readiness.
@@ -334,7 +383,7 @@ struct Engine {
         require(f.peek()==std::char_traits<char>::eof()&&!f.bad(),"trailing drafter pack data");
         // DecodeScratch.sizes(R, DSL, D, I, DE): p = R DSL member rows, maxu = min(p, DE) expert places
         constexpr int P=R*DSL, MAXU=P<DE?P:DE;
-        dlg=alloc(4*size_t(R)*NE);dpick=alloc(4*P);dmw=alloc(4*P);
+        dpart=alloc(4*size_t(R)*KC*NE);dfcnt=alloc(4);dpick=alloc(4*P);dmw=alloc(4*P);
         dxg=alloc(2*size_t(P)*D);dxu=alloc(2*size_t(P)*D);dxd=alloc(2*size_t(P)*DI);
         dz=alloc(4*size_t(std::max(2*SKG*DI,D))*P);dy=alloc(4*size_t(P)*D);
         dcnt_gu=alloc(4*MAXU*(DI/128));dcnt_d=alloc(4*R*(D/128));depoch=alloc(4);
@@ -350,21 +399,25 @@ struct Engine {
         if(drx)hipModuleUnload(drx);
         hipModuleUnload(dense);hipModuleUnload(ex);hipStreamDestroy(stream);
     }
-    // Drafter.moe of stage j for r rows (r < exact_rows: exl3_experts.decode): y = each row's slots weighted, summed.
-    void moe(int j,int r,U64* st=nullptr){
+    // Drafter.moe of stage j for r rows (r < exact_rows: exl3_experts.decode): out = each row's slots weighted, summed.
+    // Four launches: drx_front (rows in, gate, routing), then exl3_experts.decode's three (decode_prep, grouped_cp
+    // epi1 for gate / up, grouped_cp epi2 for down and the slots' combine into out). src: the rows (the slab's in a
+    // graph, x eagerly); xdst: where decode_prep reads them (x, or null when src is x); out: y, or the slab's y.
+    void moe(int j,int r,const void* src,U64 xdst,U64 out,Slab* sl=nullptr,U64* st=nullptr){
         const auto& s=stages[j];
         const int p=r*DSL, maxu=std::min(p,DE), mt=(r+15)/16;
-        hipLaunchKernelGGL(drx_gate,dim3(NE),dim3(32),0,stream,ptr<const uint16_t>(x),ptr<const __half>(s.gate_w),ptr<float>(dlg),r,st);
-        hipLaunchKernelGGL(drx_route,dim3(r),dim3(NE),0,stream,ptr<const float>(dlg),ptr<const float>(s.gate_b),ptr<int32_t>(dpick),ptr<float>(dmw),dscale,st);
+        hipLaunchKernelGGL(drx_front,dim3(KC),dim3(FT),0,stream,static_cast<const uint4*>(src),ptr<uint4>(xdst),
+                           ptr<const __half>(s.gate_w),ptr<float>(dpart),ptr<const float>(s.gate_b),ptr<int32_t>(dpick),
+                           ptr<float>(dmw),dscale,r,ptr<int>(dfcnt),sl,ptr<U64>(request_seq),st);
         // decode_prep: groups the picks, rotates gate / up's input rows; its combine of unrouted rows never runs (every
         // row routes DSL slots)
-        Prep pp={x,D,dpick,s.suh_g,s.suh_u,dxg,dxu,D,DSL,DE,r,dids,dcount,dmembers,r,dmw,dy,0,y,D,1,depoch};
+        Prep pp={x,D,dpick,s.suh_g,s.suh_u,dxg,dxu,D,DSL,DE,r,dids,dcount,dmembers,r,dmw,dy,0,out,D,1,depoch};
         Group v={dxg,dxu,s.tp[0],s.tp[1],s.k2[0],s.k2[1],dids,dcount,dmembers,dz,D,DI,p,SKG,r,DSL,{}};
         v.ep.pick=dpick;v.ep.E=DE;v.ep.svh_g=s.svh_g;v.ep.svh_u=s.svh_u;v.ep.suh_d=s.suh_d;v.ep.xd=dxd;v.ep.limit=dlimit;
         v.ep.act_mode=1;v.ep.store_y=1;v.ep.cnt=dcnt_gu;v.ep.ready=dready;v.ep.ready_cnt=dready_cnt;v.ep.epoch=depoch;
         v.ep.discard=8*SKG<=32;
         Group d={dxd,dxd,s.tp[2],s.tp[2],s.k2[2],s.k2[2],dids,dcount,dmembers,dz,DI,D,p,1,r,DSL,{}};
-        d.ep.pick=dpick;d.ep.E=DE;d.ep.svh_d=s.svh_d;d.ep.y=dy;d.ep.wts=dmw;d.ep.out=y;d.ep.act_mode=1;d.ep.store_y=1;
+        d.ep.pick=dpick;d.ep.E=DE;d.ep.svh_d=s.svh_d;d.ep.y=dy;d.ep.wts=dmw;d.ep.out=out;d.ep.act_mode=1;d.ep.store_y=1;
         d.ep.cnt=dcnt_d;d.ep.ready=dready;d.ep.ready_cnt=dready_cnt;d.ep.epoch=depoch;d.ep.discard=4*DSL<=32;
         launch(dprep,dim3(1+(p*(D/128)*2+7)/8),256,2*p*4,stream,pp);
         launch(dgu,dim3(maxu,DI/128,2*SKG*mt),128,0,stream,v);
@@ -408,14 +461,16 @@ struct Engine {
         launch(edit,dim3(r),256,0,stream,Edit{a.r,a.g,a.alpha,raw,D,y,D,D,0});
     }
     // a request's layer: 0 .. L-1 the target's shared experts (as before), L .. L+DS-1 a drafter stage's whole MoE
-    void run(int l,int r){if(l<L)compute(l,r);else moe(l-L,r);}
+    void run(int l,int r){if(l<L)compute(l,r);else moe(l-L,r,ptr<void>(x),0,y);}
     hipGraphExec_t& graph_of(int l,int r){return l<L?graphs[l][r-1]:dgraphs[l-L][r-1];}
     void capture(int l,int r){
         HIP(hipStreamBeginCapture(stream,hipStreamCaptureModeThreadLocal));
-        if(l>=L){   // a drafter stage: the stamped copies
-            hipLaunchKernelGGL(drx_receive,dim3(1),dim3(256),0,stream,slab,ptr<uint4>(x),r*D/8,ptr<U64>(request_seq),stamps_dev);
-            moe(l-L,r,stamps_dev);
-            hipLaunchKernelGGL(drx_reply,dim3(1),dim3(256),0,stream,slab,ptr<float4>(y),r*D/4,ptr<U64>(request_seq),stamps_dev);
+        if(l>=L){   // a drafter stage: the rows straight from the slab, the reply into it (or through y), the publication
+            const U64 sx=U64(slab)+offsetof(Slab,x),sy=U64(slab)+offsetof(Slab,y);   // device addresses of the slab's rows
+            moe(l-L,r,ptr<void>(sx),x,drx_direct?sy:y,slab,stamps_dev);
+            const auto& sg=stages[l-L];
+            hipLaunchKernelGGL(drx_reply,dim3(1),dim3(256),0,stream,slab,ptr<float4>(y),drx_direct?0:r*D/4,ptr<U64>(request_seq),stamps_dev,
+                               ptr<const int32_t>(dids),ptr<const int32_t>(dcount),ptr<const int32_t>(sg.k2[0]),ptr<const int32_t>(sg.k2[1]),ptr<const int32_t>(sg.k2[2]));
         } else {    // layers 0..39: as before
         hipLaunchKernelGGL(receive,dim3(1),dim3(256),0,stream,slab,ptr<uint4>(x),r*D/8,ptr<U64>(request_seq));
         run(l,r);
@@ -432,9 +487,11 @@ struct Engine {
 // the time from the request seen by the poll to the graph's completion seen by hipStreamQuery (an upper bound of
 // "seen to published": the GPU publishes done_seq inside the graph, before the completion signal), mean / p50 / p99 /
 // max (2 us buckets up to 8 ms; p50 / p99 are bucket upper bounds), the CPU time of hipGraphLaunch, and the requests
-// that found the poll sleeping (TF_P5_IDLE_SLEEP_US). The drafter graphs add GPU wall-clock stamps (Engine::stamps):
-// their segments (DRX_SEG names them) and "other" = seen-to-done minus the GPU's first-to-last stamp (the launch, the
-// dispatch and the completion's observation).
+// that met the sleeping poll (TF_P5_IDLE_SLEEP_US). The drafter graphs add GPU wall-clock stamps (Engine::stamps):
+// in+gate (drx_front: the rows over the bus and the gate's chunk sums, up to its last block), route (that block's
+// routing), experts (decode_prep, gate / up, down and the combine: writing the reply rows), publish (drx_reply: the
+// system fence; with TF_P5_DRX_REPLY=copy the reply's copy too), and "other" = seen-to-done minus the GPU's first-to-last
+// stamp (hipGraphLaunch, the first kernel's dispatch, the completion's observation by hipStreamQuery).
 // Cost: two vDSO clock reads more a request (one before hipGraphLaunch, one after it returns), the rest after the
 // completion is seen (the reply is already published by then): a few adds, one histogram line, and for a drafter
 // stage five reads of a host-mapped line. No syscall. TF_P5_STATS_EVERY's print is a write() after a request: a request
@@ -453,7 +510,7 @@ struct Seg {U64 sum=0,max=0; void add(U64 v){sum+=v;max=std::max(max,v);}};
 struct Stats {
     static constexpr int NS=4;
     Hist total[2][R]; Seg launch[2][R]; U64 slept[2][R]{};
-    Seg gpu[R][NS], other[R]; U64 gpu_n[R]{};
+    Seg gpu[R][NS], other[R]; U64 gpu_n[R]{},places[R]{},bytes[R]{};
     U64 bad=0,since=0,start=ns(); int rate_khz=1;
     void print(const char* why) const {
         U64 n[2]={0,0};for(int c=0;c<2;++c)for(int r=0;r<R;++r)n[c]+=total[c][r].n;
@@ -467,7 +524,8 @@ struct Stats {
                 const double k=1e3/rate_khz,g=double(gpu_n[r]);   // ticks -> us
                 printf(" | gpu");
                 for(int i=0;i<NS;++i)printf(" %s %.1f/%.1f",DRX_SEG[i],gpu[r][i].sum*k/g,gpu[r][i].max*k);
-                printf(" | other %.1f/%.1f",other[r].sum/1e3/g,other[r].max/1e3);
+                printf(" | other %.1f/%.1f | experts %.2f bytes_MB %.2f %.1f GB/s",other[r].sum/1e3/g,other[r].max/1e3,places[r]/g,bytes[r]/g/1e6,
+                       gpu[r][2].sum?bytes[r]/(gpu[r][2].sum*k*1e3):0.0);
             }
             printf("\n");
         }
@@ -506,16 +564,26 @@ void server(Mapping& m,Engine& e,int rate_khz){
     const char* se=getenv("TF_P5_IDLE_SPIN_US"); const char* sl=getenv("TF_P5_IDLE_SLEEP_US");
     const U64 idle_spin_ns=(se?strtoull(se,nullptr,10):30000ULL)*1000ULL;
     const U64 idle_sleep_ns=(sl?strtoull(sl,nullptr,10):200ULL)*1000ULL;
-    U64 last_active=ns();
+    // Wake latency: spinning, a request is seen within one poll (16 pauses and a vDSO clock read: well under 1 us);
+    // sleeping, within TF_P5_IDLE_SLEEP_US + the timer slack (50 us by default): up to ~250 us, ~125 us on average.
+    // A drafter pass meets the sleeping poll whenever more than TF_P5_IDLE_SPIN_US passed since the last request: with
+    // 4 streams a verify round of more rows than the slab takes runs plain (no request for its ~100 ms), so the next
+    // pass's first stage waited for the sleep. TF_P5_IDLE_SPIN_DRAFT_US (default 500000; 0 = as the shared requests):
+    // after a drafter request the poll keeps spinning this long, which covers a plain round between two passes; an
+    // idle helper still sleeps 0.5 s after the last pass.
+    const char* sd=getenv("TF_P5_IDLE_SPIN_DRAFT_US");
+    const U64 idle_spin_draft_ns=(sd?strtoull(sd,nullptr,10):500000ULL)*1000ULL;
+    U64 last_active=ns(),last_draft=0;
+    bool slept=false;   // the poll slept since the last request (a request that met the sleeping state; counted)
     while(!stopping){
         const U64 until=ns()+1000000;
         U64 seq;
-        bool slept=false;
         do {
             seq=acquire(&m.cpu->req_seq);
             if(seq>last || stopping)break;
-            slept=idle_sleep_ns && idle_spin_ns && ns()-last_active>idle_spin_ns;
-            if(slept){timespec ts{0,long(idle_sleep_ns)};nanosleep(&ts,nullptr);}
+            bool sleep=false;
+            if(idle_sleep_ns && idle_spin_ns){const U64 now=ns();sleep=now-last_active>idle_spin_ns && now-last_draft>=idle_spin_draft_ns;}
+            if(sleep){slept=true;timespec ts{0,long(idle_sleep_ns)};nanosleep(&ts,nullptr);}
             else for(int i=0;i<16;++i)_mm_pause();
         } while(ns()<until);
         if(stopping)break;
@@ -541,12 +609,14 @@ void server(Mapping& m,Engine& e,int rate_khz){
         }
         last=seq;
         last_active=ns();
+        if(good && l>=uint32_t(L))last_draft=last_active;
+        const bool met_sleep=slept;slept=false;
         release(&m.cpu->heartbeat_ns,last_active);
         // the counters: after the reply is published and its completion seen
         if(!good)++stats.bad;
         else {
             const int c=l>=uint32_t(L),k=r-1;
-            stats.total[c][k].add(last_active-seen);stats.launch[c][k].add(launched-seen);stats.slept[c][k]+=slept;
+            stats.total[c][k].add(last_active-seen);stats.launch[c][k].add(launched-seen);stats.slept[c][k]+=met_sleep;
             if(c){
                 U64 st[Stats::NS+1];for(int i=0;i<=Stats::NS;++i)st[i]=e.stamps[i];
                 bool sane=true;for(int i=0;i<Stats::NS;++i)sane&=st[i+1]>=st[i];
@@ -554,6 +624,7 @@ void server(Mapping& m,Engine& e,int rate_khz){
                     for(int i=0;i<Stats::NS;++i)stats.gpu[k][i].add(st[i+1]-st[i]);
                     const U64 span=(st[Stats::NS]-st[0])*1000000ULL/U64(stats.rate_khz),host=last_active-seen;
                     stats.other[k].add(host>span?host-span:0);++stats.gpu_n[k];
+                    stats.places[k]+=e.stamps[6];stats.bytes[k]+=e.stamps[5];
                 }
             }
             if(every && ++stats.since>=every){stats.since=0;stats.print("every");}
@@ -623,6 +694,9 @@ void verify_drafter(Client& c,Mapping& m,Engine& e,std::vector<uint16_t>& x,uint
                 }
             }
             for(int rep=0;rep<=8;++rep){
+                // NaN in the slab's y first: a reply the GPU did not write (the direct reply's visibility) cannot pass
+                for(int i=0;i<r*D;++i)m.cpu->y[i]=NAN;
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 auto q=c.send(l,r,20000);
                 if(q.code!=ok){fprintf(stderr,"drafter reply r=%d layer=%d rep=%d code=%u\n",r,l,rep,q.code);require(false,"missing or rejected drafter reply");}
                 if(rep){times.push_back(q.us);over+=q.us>=300;}else coldmax=std::max(coldmax,q.us);
