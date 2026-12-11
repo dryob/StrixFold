@@ -58,15 +58,23 @@ against 71 s when read whole, and itself took 76 s instead of 72. A shorter slic
 one chunk a slice (where 500 and 1,000 already are); 2,000 reads a little faster and makes them wait up to 3 s. 0 reads
 every prompt whole.
 
+`FILL_ROUNDS` sets how many of those rounds run between two slices; 1, the default, is a round a slice. A round is tens
+of milliseconds beside a slice's 1,000, so at 1 the others move a little during a read and at 8 they keep most of their
+speed, at the cost of the read's first token coming later by about that many rounds a slice (the read itself ends up
+slightly slower too, since the pair does more work beside it). The prompt still reads its next slice after at most that
+many rounds, so a long read always ends. `tools/dsv41-hip/bench_fill.py` measures both sides against a running server:
+three chats decoding while a 32K prompt reads, their tokens a second during the read and its time to first token, at
+1, 2, 4 and 8. It needs `FILL_SLICE_MS` above 0.
+
 A request that arrives while such a prompt is being read waits for the whole read, minutes for a very long one.
 `FILL_CUT_IN=4096` lets a waiting request with at most that many tokens to read, without images, go first: between two
 slices its prompt is read whole and it starts answering, then the long read goes on. The tokens to read are the prompt
 past the longest state the prompt cache resumes for it, so an agent's next turn on a long kept history counts only its
 new tail; a turn whose state went stale, or is lost when its pass is placed, waits for the long read instead. One
-request cuts in per slice, so the long read never stops, and it needs a free stream slot and room in the pool like any
-request. The others wait for the short prompt's read on top of the slice, so keep the size small. With it set, a long
-prompt is read in slices even when nothing else is answering, so that a request can cut in. It is off by default and
-needs `FILL_SLICE_MS` above 0.
+request cuts in per round between two slices (one per slice while `FILL_ROUNDS` is 1), so the long read never stops, and
+it needs a free stream slot and room in the pool like any request. The others wait for the short prompt's read on top of
+the slice, so keep the size small. With it set, a long prompt is read in slices even when nothing else is answering, so
+that a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 0.
 
 ## Pictures
 

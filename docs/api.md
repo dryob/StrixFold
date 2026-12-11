@@ -369,8 +369,12 @@ not refused, and a cut under 512 tokens adds nothing. `/v1/messages` and `/v1/re
 
 What a miss costs, from real agent work ([RESULTS.md](RESULTS.md#real-agent-work)): an uncached prompt reads at about
 1,100–1,250 tokens a second. On the Ryzen AI Halo pair, a 131K-token conversation read from the start took 108 s. On a
-Bosgame M5 pair, a 24K-token re-read took about 25 s. A prompt is read whole before the pair's next decode step, so the
-other requests on the pair wait for it: an agent's steps that landed in such re-reads decoded at about 3 tok/s.
+Bosgame M5 pair, a 24K-token re-read took about 25 s. Such a prompt is read in slices of about a second, with a round
+of the other requests between two slices, so they keep decoding while it reads instead of waiting for it: before they
+did, an agent's steps that landed in a re-read decoded at about 3 tok/s. `FILL_SLICE_MS` in
+`tools/dsv41-hip/serve.conf` sets a slice's length and `FILL_ROUNDS` how many rounds the others run between slices (one
+by default; more keeps their speed and delays the read's first token). A waiting short request can also go first
+between two slices (`FILL_CUT_IN`). The reading order is the only thing these change: every reply's text is the same.
 
 ## Metrics
 

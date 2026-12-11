@@ -769,6 +769,8 @@ pub const LaneHost = struct {
     }
 
     fn run(h: *LaneHost) void {
+        // decode rounds run since the paused pass's last slice: it reads its next one once fill_rounds decoded
+        var rounds: u32 = 0;
         while (true) {
             if (h.core.activeCount() == 0) h.releaseTower(); // before admission and any idle wait (after failAll too)
             h.takeCancels();
@@ -792,12 +794,14 @@ pub const LaneHost = struct {
                 continue;
             }
             h.unlock();
+            var stepped = false;
             if (h.core.activeCount() > 0) {
                 h.holdTower();
                 h.core.step() catch |e| {
                     h.failAll(@errorName(e));
                     continue;
                 };
+                stepped = true;
                 var i: usize = 0;
                 while (i < h.admitted.items.len) {
                     const job = h.admitted.items[i];
@@ -809,7 +813,15 @@ pub const LaneHost = struct {
                 }
                 h.sliceTower();
             }
-            if (h.filling) |job| h.fillMore(job); // a round, then the paused pass's next slice
+            // the paused pass's next slice: after fill_rounds rounds that decoded, or at once when none does
+            const job = h.filling orelse {
+                rounds = 0;
+                continue;
+            };
+            if (stepped) rounds += 1;
+            if (stepped and rounds < h.info_.fill_rounds) continue;
+            rounds = 0;
+            h.fillMore(job);
         }
     }
 
@@ -955,5 +967,6 @@ test { _ = @import("lane_host_test.zig"); }
 test { _ = @import("lane_host_end_test.zig"); }
 test { _ = @import("lane_host_hint_test.zig"); }
 test { _ = @import("lane_host_cut_test.zig"); }
+test { _ = @import("lane_host_rounds_test.zig"); }
 test { _ = @import("lane_host_gate_test.zig"); }
 test { _ = @import("lane_host_failed_test.zig"); }
