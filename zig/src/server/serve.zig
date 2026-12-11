@@ -118,6 +118,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .loop_guard = args.loop_guard,
         .keep_warm_s = args.keep_warm,
         .sse_keepalive_ms = std.math.mul(u32, keepalive_s, 1000) catch std.math.maxInt(u32),
+        .models_capabilities = if (env(s, "TENSORFOLD_MODELS_CAPABILITIES")) |t| std.mem.eql(u8, std.mem.trim(u8, t, " "), "1") else false,
         .default_sampling = s.sampling,
         .use_drafts = !args.no_drafts,
         .seed_salt = salt,

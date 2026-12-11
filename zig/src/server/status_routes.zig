@@ -3,6 +3,7 @@ const std = @import("std");
 const api = @import("engine_api");
 const json = @import("json.zig");
 const live = @import("live.zig");
+const fields = @import("fields.zig");
 const routes = @import("routes.zig");
 const Server = @import("server.zig").Server;
 const Conn = @import("http_conn.zig").Conn;
@@ -45,12 +46,45 @@ pub fn models(srv: *Server, conn: *Conn, a: Allocator) !void {
         try m.put(a, "object", .{ .string = "model" });
         try m.put(a, "created", try json.intValue(a, created));
         try m.put(a, "owned_by", .{ .string = "tensorfold" });
+        if (srv.config.models_capabilities) try putCapabilities(srv, m, a);
         slot.* = .{ .object = m };
     }
     const o = try json.newObject(a);
     try o.put(a, "object", .{ .string = "list" });
     try o.put(a, "data", .{ .array = data });
     routes.sendValue(conn, a, 200, .{ .object = o });
+}
+
+/// TENSORFOLD_MODELS_CAPABILITIES=1: a model object's window, limits, capabilities and reasoning controls, so a client
+/// sizes windows and reasoning from the served model instead of copying numbers out of the docs. Additive metadata only.
+fn putCapabilities(srv: *Server, m: anytype, a: Allocator) !void {
+    try m.put(a, "context_window", try json.intValue(a, srv.info.context_window));
+    try m.put(a, "default_max_tokens", try json.intValue(a, srv.config.default_max_tokens));
+    try m.put(a, "max_batch_size", try json.intValue(a, srv.info.lanes));
+    const capabilities = try json.newObject(a);
+    try capabilities.put(a, "vision", .{ .bool = srv.info.vision != null });
+    try capabilities.put(a, "streaming", .{ .bool = true });
+    try m.put(a, "capabilities", .{ .object = capabilities });
+    const reasoning = try json.newObject(a);
+    try reasoning.put(a, "enabled_by_default", .{ .bool = srv.config.enable_thinking });
+    try reasoning.put(a, "default_thinking_budget", try json.intValue(a, srv.config.thinking_budget));
+    if (srv.config.reasoning_effort) |effort| {
+        try reasoning.put(a, "default_effort", .{ .string = effort });
+    } else {
+        try reasoning.put(a, "default_effort", .null);
+    }
+    const levels = try a.alloc(Value, srv.effort_levels.len);
+    for (srv.effort_levels, levels) |effort, *value| value.* = .{ .string = effort };
+    try reasoning.put(a, "native_efforts", .{ .array = levels });
+    const accepted = try a.alloc(Value, fields.efforts.len);
+    for (fields.efforts, accepted) |effort, *value| value.* = .{ .string = effort };
+    try reasoning.put(a, "accepted_efforts", .{ .array = accepted });
+    try m.put(a, "reasoning", .{ .object = reasoning });
+    if (srv.info.vision != null) {
+        const vision = try json.newObject(a);
+        try vision.put(a, "max_images", try json.intValue(a, srv.config.max_images));
+        try m.put(a, "vision", .{ .object = vision });
+    }
 }
 
 /// Prometheus text, version 0.0.4.

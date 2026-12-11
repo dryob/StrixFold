@@ -49,6 +49,9 @@ pub const Config = struct {
     keep_warm_s: i64 = 900,
     /// TENSORFOLD_SSE_KEEPALIVE (s): a stream silent this long (a long prefill) sends an SSE comment; 0: never.
     sse_keepalive_ms: u32 = 0,
+    /// TENSORFOLD_MODELS_CAPABILITIES=1: GET /v1/models also names each model's window, limits, capabilities and
+    /// reasoning controls; off, the model objects are as before (id, object, created, owned_by).
+    models_capabilities: bool = false,
     dashboard: bool = false,
     /// Sampling when a request names none (generation_config.json and the serve flags), or null for greedy.
     default_sampling: ?Value = null,

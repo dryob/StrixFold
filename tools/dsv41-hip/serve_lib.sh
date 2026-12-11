@@ -107,6 +107,8 @@ serve_load() {
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
+  # /v1/models' capability fields (rank 0; unset, empty or 0: off, the model objects as before)
+  case ${MODELS_CAPABILITIES:-} in ""|0|1) ;; *) die "MODELS_CAPABILITIES must be empty, 0 or 1, not $MODELS_CAPABILITIES";; esac
   # the SSE keepalive (rank 0; unset, empty or 0: off, the server as before)
   [ -z "${SSE_KEEPALIVE:-}" ] || [[ $SSE_KEEPALIVE =~ ^[0-9]+$ ]] ||
     die "SSE_KEEPALIVE must be a whole number of seconds (0 or empty: off), not $SSE_KEEPALIVE"
@@ -302,6 +304,7 @@ serve_env() {
     if [ -n "${SSE_KEEPALIVE:-}" ] && [ "$SSE_KEEPALIVE" != 0 ]; then
       SERVE_ENV+=(TENSORFOLD_SSE_KEEPALIVE="$SSE_KEEPALIVE")
     fi
+    if [ "${MODELS_CAPABILITIES:-}" = 1 ]; then SERVE_ENV+=(TENSORFOLD_MODELS_CAPABILITIES=1); fi
   fi
 }
 

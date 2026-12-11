@@ -30,7 +30,7 @@ Prefer a restricted file over command-line keys, which can appear in the operati
 
 | Route | Behavior |
 | --- | --- |
-| `GET /v1/models` | Served model ID and any configured aliases (both servers) |
+| `GET /v1/models` | Served model ID and any configured aliases (both servers); with `TENSORFOLD_MODELS_CAPABILITIES=1` also each model's `context_window`, `default_max_tokens`, `max_batch_size`, `capabilities`, `reasoning` and `vision` |
 | `GET /health` | Server health and available status information |
 | `GET /metrics`, `GET /v1/metrics` | Prometheus text: requests, KV occupancy, drafts and latency (both servers) |
 | `GET /dashboard` | Native live dashboard page when `--dashboard` is enabled |
