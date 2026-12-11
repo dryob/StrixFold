@@ -57,9 +57,18 @@ if name == 'systemctl':
         assert act == 'show' and len(keys) == 1
         print(dict(LoadState='masked', ActiveState='inactive')[keys[0]])
     elif act == 'show':
+        def exec_prop(path, argv, running):
+            started = f'Fri 2026-12-11 21:{serial:02d}:15 JST'
+            stopped = 'n/a' if running else f'Fri 2026-12-11 21:{serial:02d}:16 JST'
+            pid = 682941 + serial
+            code, status = ('(null)', '0/0') if running else ('exited', f'{serial % 2}/FAILURE')
+            return (f'{{ path={path} ; argv[]={argv} ; ignore_errors=no ; start_time=[{started}] ; '
+                    f'stop_time=[{stopped}] ; pid={pid} ; code={code} ; status={status} }}')
         vals = dict(InvocationID=inv, ActiveState=old, MainPID='0' if old == 'inactive' else '123',
                     NRestarts='0', Result='success', ExecMainStatus='0', ExecMainCode='1',
-                    ExecStart=f'bash {host}/live/rank.sh {rank} r9', ExecStop='existing-stop-hook')
+                    ExecStart=exec_prop('/usr/bin/podman', f'/usr/bin/podman run --cgroups=split '
+                                        f'{host}/live/rank.sh {rank} r9', True),
+                    ExecStop=exec_prop('/usr/bin/podman', '/usr/bin/podman stop --time 30 rank', False))
         for k in keys:
             print(vals[k] if '--value' in opts else f'{k}={vals[k]}')
     elif act == 'is-active':
@@ -247,6 +256,20 @@ serve_env() {
                             self.assertEqual([r['run_id'] for r in rows], [first, second])
                             self.assertEqual(len({i for r in rows for i in r['invocation_ids']}), 4)
                             self.assertTrue(all(r['synthetic'] for r in rows))
+                            first_raw, second_raw = [(out / run / 'rank0.effective.txt').read_text()
+                                                     for run in (first, second)]
+                            self.assertIn('start_time=[Fri 2026-12-11 21:02:15 JST]', first_raw)
+                            self.assertIn(' ; pid=682943 ; code=(null) ; status=0/0 }', first_raw)
+                            self.assertIn('start_time=[Fri 2026-12-11 21:03:15 JST]', second_raw)
+                            self.assertIn(' ; pid=682944 ; code=exited ; status=1/FAILURE }', second_raw)
+                            common = json.loads((out / second / 'effective-common.json').read_text())
+                            self.assertEqual(common['ranks'][0]['supervisor'], {
+                                'ActiveState': 'active',
+                                'ExecStart': '{ path=/usr/bin/podman ; argv[]=/usr/bin/podman run --cgroups=split '
+                                             f'{root}/0/live/rank.sh 0 r9 ; ignore_errors=no }}',
+                                'ExecStop': '{ path=/usr/bin/podman ; argv[]=/usr/bin/podman stop --time 30 rank ; '
+                                            'ignore_errors=no }',
+                            })
                         else:
                             self.assertFalse(records.exists())
                             self.assertFalse((out / second).exists())

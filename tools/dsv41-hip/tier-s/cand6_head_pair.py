@@ -33,6 +33,9 @@ TRIPPED = re.compile(r'HeadArgmaxMismatch|offload failed|offload.*(?:fallback|tr
                      r'drafter pass.s request.*failed|PeerLost|Killing process .*SIGKILL', re.I)
 DIAGNOSTICS = ('TF_DS_COLL_TIME', 'TF_DS_TRACE_ROUNDS', 'TF_DS_LOGITS_SHA', 'TF_DS_ROUND_LOGITS_SHA',
                'TF_DS_WINDOW_LOGITS', 'TF_LANES_FROZEN_TIMING', 'TF_DS_TEST_FAULT')
+# systemctl show appends execution metadata after the configured command fields.
+EXEC_RUNTIME = re.compile(r' ; start_time=\[[^\]]*\] ; stop_time=\[[^\]]*\] ; pid=\d+'
+                          r' ; code=[^ ;{}]+ ; status=[^ ;{}]+(?= }(?:\s|$))')
 CLOCK = "import time; print(open('/proc/sys/kernel/random/boot_id').read().strip(), " \
         "time.clock_gettime(time.CLOCK_MONOTONIC))"
 SNAPSHOT = r'''
@@ -352,6 +355,9 @@ pid=$(pgrep -x {COMM[rank]})
             require(env.get(key) == str(rs / tail), f'rank{rank}: unexpected {key} path')
             env[key] = f'<fresh-rank-state>/{tail}'
         require(unit_props.pop('NRestarts') == '0', f'rank{rank}: restarted before readiness')
+        # Keep the original systemctl receipt in rankN.effective.txt; compare only stable settings.
+        for key in ('ExecStart', 'ExecStop'):
+            unit_props[key] = EXEC_RUNTIME.sub('', unit_props[key])
         return invocation, dict(actual, supervisor=unit_props)
 
     def journal(self, rank, invocation, directory):
