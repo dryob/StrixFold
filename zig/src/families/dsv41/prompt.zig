@@ -349,6 +349,11 @@ pub const Chunk = struct {
     }
 
     pub fn init(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !Chunk {
+        return initWithBlasWorkspace(e, a, cap, tokens, null);
+    }
+
+    /// A split second half can reuse the first half's BLAS workspace; Model opens BLAS on the first half only.
+    pub fn initWithBlasWorkspace(e: *const Engine, a: *Arena, cap: usize, tokens: usize, first_blas_ws: ?u64) !Chunk {
         const c = e.c;
         const d = c.hidden;
         const hc = c.hc;
@@ -520,7 +525,7 @@ pub const Chunk = struct {
             }
         }
         ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
-        ch.blas_ws = try a.take(blas.Blas.workspace_bytes);
+        ch.blas_ws = try takeBlasWorkspace(a, first_blas_ws);
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
         var max_gk: usize = 0;
@@ -564,6 +569,38 @@ pub const Chunk = struct {
         return ch;
     }
 };
+
+/// TF_DS_SPLIT_BLAS_WS: unset or "0" keeps both allocations; "1" reuses the first half's workspace.
+pub fn splitBlasWorkspaceSetting(v: ?[]const u8) error{BadSetting}!bool {
+    const s = v orelse return false;
+    if (std.mem.eql(u8, s, "0")) return false;
+    if (std.mem.eql(u8, s, "1")) return true;
+    return error.BadSetting;
+}
+
+fn takeBlasWorkspace(a: *Arena, first_blas_ws: ?u64) !u64 {
+    return first_blas_ws orelse try a.take(blas.Blas.workspace_bytes);
+}
+
+test "split prefill BLAS workspace is shared only on opt-in" {
+    try std.testing.expectError(error.BadSetting, splitBlasWorkspaceSetting(""));
+    try std.testing.expectError(error.BadSetting, splitBlasWorkspaceSetting("2"));
+    try std.testing.expectError(error.BadSetting, splitBlasWorkspaceSetting("true"));
+    const bytes = 32 << 20;
+    const driver: gpu.Driver = undefined;
+    for ([_]?[]const u8{ null, "0", "1" }, [_]bool{ false, false, true }) |setting, shared| {
+        // A reserved block's metadata is enough to exercise Arena.take without a GPU allocation.
+        var a: Arena = .{ .d = &driver, .n = 1, .cur = 0, .reserved = 2 * bytes };
+        a.blocks[0] = .{ .d = &driver, .ptr = 256, .len = a.reserved };
+        const first = try takeBlasWorkspace(&a, null);
+        try std.testing.expectEqual(@as(u64, 256), first);
+        try std.testing.expectEqual(@as(usize, bytes), a.used);
+        const reuse = try splitBlasWorkspaceSetting(setting);
+        const second = try takeBlasWorkspace(&a, if (reuse) first else null);
+        try std.testing.expectEqual(if (shared) first else first + bytes, second);
+        try std.testing.expectEqual(@as(usize, if (shared) bytes else 2 * bytes), a.used);
+    }
+}
 
 /// A layer's linears in the chunk's grouped-linear sizes (its attention input group, its wo_a group, each alone at 128
 /// rows) and each one's split-K counters (Chunk.init).
