@@ -81,6 +81,21 @@ pub const Phase = enum(u16) {
     test_only = 0xffff,
 };
 
+/// Whether a phase is one of the prompt (prefill) pass's: a host thread waiting for those may park instead of spinning
+/// (host_wait.zig), while a decode round's waits (round_*, draft_*) keep their spins on the round's critical path.
+pub fn promptPhase(p: Phase) bool {
+    return switch (p) {
+        .prompt_engram, .prompt_attn, .prompt_moe, .prompt_head => true,
+        else => false,
+    };
+}
+
+/// promptPhase for a transport's site word (phase << 16 | layer, as tcp_wire's headers carry it).
+pub fn promptSite(site: u32) bool {
+    const p = std.enums.fromInt(Phase, @as(u16, @truncate(site >> 16))) orelse return false;
+    return promptPhase(p);
+}
+
 pub const Site = struct {
     phase: Phase,
     layer: u16,

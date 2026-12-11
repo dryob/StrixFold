@@ -10,9 +10,15 @@
 //! Mismatch. The first failure poisons the wire for good (later calls return it at once) and shuts the sockets down so
 //! the peer's call fails promptly too. Deadlines: a call waits up to `arrival_ns` for the peer's first byte, then fails
 //! with Timeout when no byte has moved in either direction for `progress_ns`; a closed peer fails it at once.
+//! The exchange itself always spins on its sockets (that is what makes it fast). The two hand-offs beside it — the
+//! link-1 helper's next half and the caller's wait for it — spin in a decode round (TF_COLL_DECODE_WAIT=spin, the
+//! default) and use host_wait's primitive in a prompt pass (where there is no round to keep fed) or when the decode
+//! plan asks for it (Options.io/wait/decode; the site says which).
 const std = @import("std");
 const c = std.c;
 const linux = std.os.linux;
+const coll = @import("coll.zig");
+const host_wait = @import("host_wait.zig");
 
 extern "c" fn recvmsg(sockfd: c.fd_t, msg: *linux.msghdr, flags: u32) isize;
 
@@ -58,6 +64,16 @@ pub const Options = struct {
     stripe_min: usize = 4 << 20,
     /// connect retries for this long while the peer starts listening
     connect_ns: u64 = 300 * std.time.ns_per_s,
+    /// a striped exchange drives link 1 on a helper thread of its own beside link 0 on the caller's (TF_COLL_LINK_THREADS;
+    /// this rank's own, not in the handshake); false: one thread drives every link, as before
+    link_threads: bool = false,
+    /// the io the gate waits watch/park on (host_wait), and the plan each phase's wait uses; null: every wait spins,
+    /// as a single-link wire's does (host_wait.zig; this rank's own, not in the handshake)
+    io: ?std.Io = null,
+    /// a prompt-phase wait (TF_COLL_PROMPT_WAIT: mwaitx with the CPU's MONITORX/MWAITX, block, or spin)
+    wait: host_wait.Plan = host_wait.spin_plan,
+    /// a decode round's wait (TF_COLL_DECODE_WAIT: spin, the default, or mwaitx)
+    decode: host_wait.Plan = host_wait.spin_plan,
 };
 
 const State = enum(u32) { ok = 0, peer_lost, timeout, mismatch, aborted, socket_failed, closed };
@@ -106,6 +122,17 @@ pub const Wire = struct {
     why: [96]u8 = @splat(0),
     /// how long the last call waited for the peer's first byte (never_arrived: it did not come); caller's thread only
     peer_wait_ns: u64 = 0,
+    /// persistent helper thread driving link 1 in parallel with link 0 on 2-link striped exchanges (spawned lazily once
+    /// Wire sits at its stable address, joined in close)
+    stripe_thread: ?std.Thread = null,
+    stripe_stop: std.atomic.Value(u32) = .init(0),
+    stripe_gen: std.atomic.Value(u64) = .init(0),
+    stripe_done: std.atomic.Value(u64) = .init(0),
+    stripe_part: ?*Part = null,
+    stripe_err: ?Error = null,
+    stripe_wait_ns: u64 = never_arrived,
+    /// prompt-phase waiters park here: the link-1 helper's hand-off and completion, a failure and the stop wake it
+    gate: host_wait.Gate = .{},
 
     /// Rank 0: listen on each address (one per link, its USB4 address), take one connection on each, and check its
     /// hello (magic, version, rank, epoch, link index). Rank 1: connect to each, retrying while rank 0 starts.
@@ -169,10 +196,25 @@ pub const Wire = struct {
             for (w.fds[0..w.links]) |fd| {
                 if (fd >= 0) _ = c.shutdown(fd, linux.SHUT.RDWR);
             }
+            // a waiter parked on the gate re-checks the failure it now has
+            if (w.parks()) w.gate.wake(w.opt.io.?);
         }
     }
 
-    /// Aborts a call in flight, waits up to `ns` for it to leave, and closes the sockets.
+    /// Whether this wire's waits leave their own spin for the gate: a wait with an io and a plan that is not spin does
+    /// (mwaitx watches the gate's count, block parks on it); a decode round's is spin by default and keeps today's
+    /// spinning, as does a wire with no io (the tests).
+    fn parks(w: *const Wire) bool {
+        return w.opt.io != null and (w.opt.wait.gated() or w.opt.decode.gated());
+    }
+
+    /// The plan the link-1 helper's idle wait uses: the decode plan when that one is mwaitx (it is shared by both
+    /// phases), else the prompt plan (mwaitx or block), else spin (the old idle window).
+    fn helperPlan(w: *const Wire) host_wait.Plan {
+        return if (w.opt.decode.mwaitx) w.opt.decode else w.opt.wait;
+    }
+
+    /// Aborts a call in flight, waits up to `ns` for it to leave, stops the link-1 stripe helper, and closes the sockets.
     pub fn close(w: *Wire, ns: u64) void {
         if (w.status() == null) _ = w.state.cmpxchgStrong(0, @intFromEnum(State.closed), .acq_rel, .acquire);
         for (w.fds[0..w.links]) |fd| {
@@ -180,11 +222,20 @@ pub const Wire = struct {
         }
         const t0 = monotonicNs();
         while (w.busy.load(.acquire) != 0 and monotonicNs() - t0 < ns) std.atomic.spinLoopHint();
-        if (w.busy.load(.acquire) == 0) w.closeFds();
+        if (w.busy.load(.acquire) == 0) {
+            w.stripe_stop.store(1, .release);
+            if (w.parks()) w.gate.wake(w.opt.io.?); // a parked helper takes the stop
+            if (w.stripe_thread) |th| {
+                th.join();
+                w.stripe_thread = null;
+            }
+            w.closeFds();
+        }
     }
 
     /// Sends `out` and receives the peer's equally long payload into `in`, both at once. The payload is split over the
-    /// links when it is at least opt.stripe_min bytes and there is more than one link.
+    /// links when it is at least opt.stripe_min bytes and there is more than one link. With opt.link_threads link 0 runs
+    /// on this thread and link 1 on a dedicated helper thread, so dual USB4 links are not held to one core's ~1.6 GB/s.
     pub fn exchange(w: *Wire, site: u32, out: []const u8, in: []u8) Error!void {
         w.peer_wait_ns = never_arrived;
         if (w.status()) |e| return e;
@@ -205,7 +256,73 @@ pub const Wire = struct {
                 .in = in[lo..hi],
             };
         }
+        if (!w.opt.link_threads) return w.run(io[0..parts]); // one thread for every link, as before the setting
+        if (parts == 1) return w.runPart(&io[0], &w.peer_wait_ns);
+        if (w.stripe_thread == null and w.stripe_stop.load(.acquire) == 0) {
+            w.stripe_thread = std.Thread.spawn(.{}, stripeLoop, .{w}) catch null;
+        }
+        if (w.stripe_thread != null) {
+            w.stripe_part = &io[1];
+            w.stripe_err = null;
+            w.stripe_wait_ns = never_arrived;
+            const gen = w.stripe_gen.load(.monotonic) + 1;
+            w.stripe_gen.store(gen, .release);
+            if (w.parks()) w.gate.wake(w.opt.io.?); // a parked helper takes the hand-off
+            var wait0: u64 = never_arrived;
+            const r0 = w.runPart(&io[0], &wait0);
+            w.awaitStripe(gen, coll.promptSite(site));
+            w.peer_wait_ns = @min(wait0, w.stripe_wait_ns);
+            try r0;
+            if (w.stripe_err) |e| return e;
+            return;
+        }
         return w.run(io[0..parts]);
+    }
+
+    /// Waits for the helper's half: a bare spin on a spin plan (decode's default, as before); otherwise a brief spin,
+    /// then a wait on the gate (a park, or MONITORX/MWAITX on its count) that the helper's completion wakes.
+    fn awaitStripe(w: *Wire, gen: u64, prompt: bool) void {
+        const plan = if (prompt) w.opt.wait else w.opt.decode;
+        if (!plan.gated()) {
+            while (w.stripe_done.load(.acquire) != gen) std.atomic.spinLoopHint();
+            return;
+        }
+        var seen: u32 = @atomicLoad(u32, &w.gate.seq, .acquire);
+        while (w.stripe_done.load(.acquire) != gen) seen = w.gate.wait(w.opt.io.?, seen, plan);
+    }
+
+    fn stripeLoop(w: *Wire) void {
+        host_wait.nameThread("tf-wire-link1");
+        var seen: u64 = 0;
+        var idle_since: u64 = 0;
+        var gate_seen: u32 = @atomicLoad(u32, &w.gate.seq, .acquire);
+        while (w.stripe_stop.load(.acquire) == 0) {
+            const gen = w.stripe_gen.load(.acquire);
+            if (gen == seen) {
+                // mwaitx: MONITORX/MWAITX on the gate's count (the hand-off's store wakes it at once; a long idle still
+                // parks on the futex); block: parked; spin: the old 20 ms window, then sleeps (host_wait.zig)
+                if (w.parks()) {
+                    gate_seen = w.gate.wait(w.opt.io.?, gate_seen, helperPlan(w));
+                } else idleWait(&idle_since);
+                continue;
+            }
+            idle_since = 0;
+            seen = gen;
+            const p = w.stripe_part.?;
+            w.stripe_err = if (w.runPart(p, &w.stripe_wait_ns)) |_| null else |e| e;
+            w.stripe_done.store(gen, .release);
+            if (w.parks()) w.gate.wake(w.opt.io.?);
+        }
+    }
+
+    fn idleWait(idle_since: *u64) void {
+        const now = monotonicNs();
+        if (idle_since.* == 0) idle_since.* = now;
+        const idle = now - idle_since.*;
+        if (idle <= 20 * std.time.ns_per_ms) return std.atomic.spinLoopHint();
+        const ns: u64 = if (idle > std.time.ns_per_s) std.time.ns_per_ms else 50 * std.time.ns_per_us;
+        var ts: c.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
+        _ = c.nanosleep(&ts, null);
     }
 
     fn failed(w: *Wire, e: Error, why: []const u8) Error {
@@ -227,6 +344,58 @@ pub const Wire = struct {
             return @sizeOf(Header) + p.out.len;
         }
     };
+
+    fn runPart(w: *Wire, p: *Part, wait_ns: *u64) Error!void {
+        const t0 = monotonicNs();
+        var last = t0;
+        var idle: u32 = 0;
+        const tot = p.total();
+        while (true) {
+            var moved = false;
+            if (p.sent < tot) {
+                switch (sendPart(p)) {
+                    .moved => moved = true,
+                    .again => {},
+                    .closed => return w.failed(error.PeerLost, "peer closed while sending"),
+                    .err => return w.failed(error.SocketFailed, "send failed"),
+                }
+            }
+            if (p.got < tot) {
+                switch (recvPart(p)) {
+                    .moved => {
+                        moved = true;
+                        if (wait_ns.* == never_arrived) wait_ns.* = monotonicNs() - t0;
+                    },
+                    .again => {},
+                    .closed => return w.failed(error.PeerLost, "peer closed while receiving"),
+                    .err => return w.failed(error.SocketFailed, "receive failed"),
+                }
+                if (!p.checked and p.got >= @sizeOf(Header)) {
+                    if (!w.headerMatches(p)) {
+                        logMismatch(w, p);
+                        return w.failed(error.Mismatch, "peer header differs (sequence, site, size or epoch)");
+                    }
+                    p.checked = true;
+                }
+            }
+            if (p.sent >= tot and p.got >= tot) return;
+            if (w.state.load(.monotonic) != 0) return w.status().?;
+            if (moved) {
+                idle = 0;
+                last = monotonicNs();
+                continue;
+            }
+            idle +%= 1;
+            if (idle % 1024 != 0) continue;
+            const now = monotonicNs();
+            if (wait_ns.* == never_arrived) {
+                if (now - t0 > @max(w.opt.arrival_ns, w.opt.progress_ns))
+                    return w.failed(error.Timeout, "the peer did not arrive within the limit");
+            } else if (now - last > w.opt.progress_ns) {
+                return w.failed(error.Timeout, "no progress within the deadline");
+            }
+        }
+    }
 
     fn run(w: *Wire, parts: []Part) Error!void {
         const t0 = monotonicNs();
@@ -487,9 +656,13 @@ const test_epoch: [16]u8 = @splat(7);
 const test_opt: Options = .{ .busy_poll_us = 0, .rto_min_us = 0, .progress_ns = 300 * std.time.ns_per_ms, .stripe_min = 1 << 20 };
 
 fn runPair(links: usize, sizes0: []const usize, sites0: []const u32, sizes1: []const usize, sites1: []const u32) ![2]Peer {
+    return runPairWith(test_opt, links, sizes0, sites0, sizes1, sites1);
+}
+
+fn runPairWith(opt: Options, links: usize, sizes0: []const usize, sites0: []const u32, sizes1: []const usize, sites1: []const u32) ![2]Peer {
     const fds = try pairs(links);
-    var w0 = Wire.fromFds(0, fds[0][0..links], test_epoch, test_opt);
-    var w1 = Wire.fromFds(1, fds[1][0..links], test_epoch, test_opt);
+    var w0 = Wire.fromFds(0, fds[0][0..links], test_epoch, opt);
+    var w1 = Wire.fromFds(1, fds[1][0..links], test_epoch, opt);
     defer w0.close(std.time.ns_per_s);
     defer w1.close(std.time.ns_per_s);
     var p0: Peer = .{ .w = &w0, .sizes = sizes0, .sites = sites0 };
@@ -505,6 +678,19 @@ test "payloads cross in both directions, one link and striped over two" {
     const sites = [_]u32{ 1, 2, 3, 4, 5, 6, 7 };
     for ([_]usize{ 1, 2 }) |links| {
         const r = try runPair(links, &sizes, &sites, &sizes, &sites);
+        try testing.expectEqual(@as(?Error, null), r[0].result);
+        try testing.expectEqual(@as(?Error, null), r[1].result);
+        try testing.expectEqual(@as(usize, 0), r[0].bad + r[1].bad);
+    }
+}
+
+test "link threads (TF_COLL_LINK_THREADS): the same payloads cross, one link and striped over two, and close joins the helper" {
+    const sizes = [_]usize{ 0, 40, 20480, 122880, 1048576, 3 << 20, 7 };
+    const sites = [_]u32{ 1, 2, 3, 4, 5, 6, 7 };
+    var opt = test_opt;
+    opt.link_threads = true;
+    for ([_]usize{ 1, 2 }) |links| {
+        const r = try runPairWith(opt, links, &sizes, &sites, &sizes, &sites);
         try testing.expectEqual(@as(?Error, null), r[0].result);
         try testing.expectEqual(@as(?Error, null), r[1].result);
         try testing.expectEqual(@as(usize, 0), r[0].bad + r[1].bad);
@@ -574,4 +760,47 @@ test "a peer from another session is refused" {
     t.join();
     try testing.expectEqual(@as(?Error, error.Mismatch), p0.result);
     try testing.expectEqual(@as(?Error, error.Mismatch), p1.result);
+}
+
+/// Process CPU time (utime + stime) between two rusage snapshots, in nanoseconds.
+fn cpuNs(a: std.posix.rusage, b: std.posix.rusage) u64 {
+    const of = struct {
+        fn t(v: std.posix.timeval) u64 {
+            return @as(u64, @intCast(v.sec)) * std.time.ns_per_s + @as(u64, @intCast(v.usec)) * std.time.ns_per_us;
+        }
+    }.t;
+    return (of(b.utime) + of(b.stime)) - (of(a.utime) + of(a.stime));
+}
+
+test "a prompt-phase exchange waits on the gate (MONITORX/MWAITX, then a park): the same bytes, no spinning while it waits, and close joins it" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    // an io and a non-spin plan: the helper waits on the gate after its brief spin, and a hand-off, a failure or the
+    // stop wakes it (host_wait.zig); the test's park_after is short so the idle phase below reaches the park
+    const opt: Options = .{ .busy_poll_us = 0, .rto_min_us = 0, .progress_ns = 300 * std.time.ns_per_ms, .stripe_min = 64 << 10, .link_threads = true, .io = std.testing.io, .wait = host_wait.resolve(.{ .mode = .mwaitx, .spin_ns = 5 * std.time.ns_per_us, .park_after_ns = 2 * std.time.ns_per_ms, .fallback = .block }) };
+    const fds = try pairs(2);
+    var w0 = Wire.fromFds(0, fds[0][0..2], test_epoch, opt);
+    var w1 = Wire.fromFds(1, fds[1][0..2], test_epoch, opt);
+    defer w0.close(std.time.ns_per_s);
+    defer w1.close(std.time.ns_per_s);
+    // 20 prompt gathers of 1 MiB: every one is striped, so both helpers are handed off and parked again 20 times
+    const n = 20;
+    var sizes: [n]usize = @splat(1 << 20);
+    var site_words: [n]u32 = @splat((@as(u32, @intFromEnum(coll.Phase.prompt_attn)) << 16) | 3);
+    var p0: Peer = .{ .w = &w0, .sizes = &sizes, .sites = &site_words };
+    var p1: Peer = .{ .w = &w1, .sizes = &sizes, .sites = &site_words };
+    const t = try std.Thread.spawn(.{}, Peer.run, .{&p1});
+    p0.run();
+    t.join();
+    try testing.expectEqual(@as(?Error, null), p0.result);
+    try testing.expectEqual(@as(?Error, null), p1.result);
+    try testing.expectEqual(@as(usize, 0), p0.bad + p1.bad);
+    try testing.expectEqual(@as(u64, n), w0.seq);
+    // both helpers are idle now: 300 ms of wall clock, and two parked threads take almost no CPU
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+    const before = std.posix.getrusage(0); // RUSAGE_SELF
+    _ = std.c.nanosleep(&ts, null);
+    const cpu = cpuNs(before, std.posix.getrusage(0));
+    if (cpu >= 100 * std.time.ns_per_ms) std.debug.print("idle link helpers burned {d} ms of CPU in 300 ms\n", .{cpu / std.time.ns_per_ms});
+    try testing.expect(cpu < 100 * std.time.ns_per_ms);
+    // the defers' close() stops and joins a parked helper (its wake is the stop's)
 }

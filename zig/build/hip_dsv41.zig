@@ -178,6 +178,8 @@ fn familyWith(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     m.addImport("verbs", b.createModule(.{ .root_source_file = b.path("zig/src/fabric/verbs.zig"), .target = target, .optimize = optimize, .link_libc = true }));
     m.addIncludePath(.{ .cwd_relative = o.include });
     m.addCSourceFile(.{ .file = b.path("zig/src/families/dsv41/hipblas_abi_check.c"), .flags = &.{ "-std=c11", "-D__HIP_PLATFORM_AMD__", "-Wall", "-Werror" } });
+    // host_wait.zig's MONITORX/MWAITX (the two mnemonics Zig 0.17's asm parser does not name)
+    m.addCSourceFile(.{ .file = b.path("zig/src/families/dsv41/host_wait_asm.c"), .flags = &.{ "-std=c11", "-Wall", "-Werror" } });
     // hip_load.zig's test holds its kernel specs to the registry
     m.addAnonymousImport("dsv41_registry", .{ .root_source_file = b.path("zig/kernels/hip/dsv41/registry.json") });
     return m;

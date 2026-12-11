@@ -170,6 +170,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
 fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, lanes: *std.Build.Module, nemotron: *std.Build.Module, core: *std.Build.Module) struct { api: *std.Build.Module, engines: *std.Build.Module, dsv41: *std.Build.Module } {
     // DeepSeek-V4.1-Flash (our port): its module reads the runtime and the lane core, as Nemotron's does
     const dsv41 = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/dsv41.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    dsv41.addCSourceFile(.{ .file = b.path("zig/src/families/dsv41/host_wait_asm.c"), .flags = &.{ "-std=c11", "-Wall", "-Werror" } }); // host_wait.zig's MONITORX/MWAITX
     dsv41.addImport("cuda", cuda);
     // the family's backend-neutral GPU module over this runtime (zig/src/gpu/cuda_facade.zig, tools/dsv41-hip/ADAPTER.md D1)
     const gpu = b.createModule(.{ .root_source_file = b.path("zig/src/gpu/cuda_facade.zig"), .target = target, .optimize = optimize, .link_libc = true });

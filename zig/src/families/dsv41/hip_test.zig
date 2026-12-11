@@ -35,6 +35,7 @@ test {
     _ = @import("model.zig");
     _ = @import("tcp_wire.zig");
     _ = @import("tcp_coll.zig");
+    _ = @import("host_wait.zig");
     _ = @import("tcp_proxy.zig");
     _ = @import("coll_deadline_test.zig");
     _ = @import("rdma_proxy.zig");

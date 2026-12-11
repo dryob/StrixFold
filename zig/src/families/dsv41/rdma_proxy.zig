@@ -190,7 +190,6 @@ pub const RdmaProxy = struct {
 };
 
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *const gpu.Kit, fan: *const Fan, id: *const coll.Identity) anyerror!coll.Coll {
-    _ = io;
     const d = ctx.d;
     const nslot: u32 = @intCast(try tcp_proxy.envU("TF_COLL_SLOTS", 8));
     if (nslot < 2 or nslot > max_slots) {
@@ -217,7 +216,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     var extra_buf: [128]u8 = undefined;
     const extra = try std.fmt.bufPrint(&extra_buf, "kind=rdma gid={d} tc=0 slots={d} slot_kib={d} stripe=0", .{ gid_index, nslot, slot_kib });
     const se = try tcp_coll.handshake(fan, id, extra);
-    const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
+    const host = try tcp_coll.openHost(gpa, io, ctx, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
     const stage = try StageK.bind(kit, &.{});
     const collect = try CollectK.bind(kit, &.{});

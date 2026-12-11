@@ -65,6 +65,11 @@ serve_load() {
     die "GRAPHS=1: the head gather at ROUND_ROWS=$ROUND_ROWS ($((ROUND_ROWS * 64640 * 4)) B) exceeds COLL_SLOT_KIB=$COLL_SLOT_KIB"
   # (a configuration written before these settings existed runs with them off)
   SPAWN_UNIT=${SPAWN_UNIT:-0}
+  # the link threads and host waits: each rank's own (not in the handshake), so empty leaves the engine's default (off,
+  # spin, spin: as before them)
+  case ${COLL_LINK_THREADS:-} in ""|0|1) ;; *) die "COLL_LINK_THREADS must be empty, 0 or 1, not $COLL_LINK_THREADS";; esac
+  case ${COLL_PROMPT_WAIT:-} in ""|mwaitx|block|spin) ;; *) die "COLL_PROMPT_WAIT must be empty, mwaitx, block or spin, not $COLL_PROMPT_WAIT";; esac
+  case ${COLL_DECODE_WAIT:-} in ""|spin|mwaitx) ;; *) die "COLL_DECODE_WAIT must be empty, spin or mwaitx, not $COLL_DECODE_WAIT";; esac
   case $SPAWN_UNIT in 0|1) ;; *) die "SPAWN_UNIT must be 0 or 1, not $SPAWN_UNIT";; esac
   REPLAY_FLOOR=${REPLAY_FLOOR:-0} HC_SIDE=${HC_SIDE:-0} HC_INLINE=${HC_INLINE:-0} ENGRAM_AIO=${ENGRAM_AIO:-0} TOP_K_MAX=${TOP_K_MAX:-0} SEED_RANDOM=${SEED_RANDOM:-0}
   L2_PREFETCH=${L2_PREFETCH:-0} LOOP_GUARD=${LOOP_GUARD:-1} DRAFT_TEMPERATURE=${DRAFT_TEMPERATURE:-0} LOG_TIME=${LOG_TIME:-0}
@@ -216,6 +221,9 @@ serve_env() {
   [ -n "${COLL_GPU_WAIT_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WAIT_S="$COLL_GPU_WAIT_S")  # (a conf without them: the engine's)
   [ -n "${MEMORY_RESERVE_GIB:-}" ] && SERVE_ENV+=(TENSORFOLD_MEMORY_RESERVE_GIB="$MEMORY_RESERVE_GIB")
   [ -n "${COLL_GPU_WARN_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WARN_S="$COLL_GPU_WARN_S")
+  [ -n "${COLL_LINK_THREADS:-}" ] && SERVE_ENV+=(TF_COLL_LINK_THREADS="$COLL_LINK_THREADS")
+  [ -n "${COLL_PROMPT_WAIT:-}" ] && SERVE_ENV+=(TF_COLL_PROMPT_WAIT="$COLL_PROMPT_WAIT")
+  [ -n "${COLL_DECODE_WAIT:-}" ] && SERVE_ENV+=(TF_COLL_DECODE_WAIT="$COLL_DECODE_WAIT")
   # rank 0's Pillow child runs python3 -I, which ignores PYTHONPATH: a Pillow the box lacks comes by TF_PIL_PATH
   [ -n "${PIL_PATH:-}" ] && [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_PIL_PATH="$PIL_PATH")
   # COLL_TIME (1 or sync; empty: off): TF_DS_COLL_TIME, rank 0's collective time by kind on its lanes lines

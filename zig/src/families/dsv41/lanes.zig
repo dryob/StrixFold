@@ -25,6 +25,7 @@ const disk_mod = @import("disk.zig");
 const r9700 = @import("r9700.zig");
 const weights = @import("weights.zig");
 const pair_exit = @import("pair_exit.zig");
+const host_wait = @import("host_wait.zig");
 const pd = @import("core").prompt_disk;
 const image_key = lanes.image_key;
 const fill_spans = @import("fill_spans.zig");
@@ -2490,10 +2491,16 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
     var sync_keys: std.ArrayList(pd.Key) = .empty;
     defer sync_keys.deinit(gpa);
     var passes: Passes = .{}; // the prompt pass paused (fill_pause) for the other streams' rounds, or for a cut-in
+    var prompt_gap = false; // the last frame was a prompt pass's: the next arrives a chunk of GPU work later
+    // only when TF_COLL_PROMPT_WAIT leaves spinning (mwaitx or block); spin, the default, polls every frame as before
+    const prompt_parks = host_wait.promptPlan().gated();
     while (true) {
         // the next primitive, polled for 20 ms before the read blocks (rank 0 sends it a fraction of a millisecond
-        // after this rank's GPU goes idle in a decode; a sleeping thread would add its core's wake-up to every frame)
-        var r: Reader = .{ .b = try peer.recvSpin(buf, 20 * std.time.ns_per_ms) };
+        // after this rank's GPU goes idle in a decode; a sleeping thread would add its core's wake-up to every frame).
+        // A prompt pass's frames come a whole chunk apart (~26 ms at a prefill), so with TF_COLL_PROMPT_WAIT set to
+        // mwaitx or block those wait blocked: this rank's thread leaves the CPU between chunks instead of spinning on it
+        // (host_wait.zig; the decode poll is unchanged)
+        var r: Reader = .{ .b = try peer.recvSpin(buf, if (prompt_gap) 0 else 20 * std.time.ns_per_ms) };
         const kind: Kind = switch (try r.int(u8)) {
             1 => .fill_begin,
             2 => .fill_chunk,
@@ -2521,6 +2528,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
         };
         if (try r.int(u64) != step) return error.OutOfStep;
         step += 1;
+        prompt_gap = prompt_parks and (kind == .fill_chunk or kind == .fill_pause);
         // a chunk's read-ahead of the next is done before anything that ends the prompt pass (its ids may change)
         const was_aside = passes.aside;
         followPassEnd(m, held.disk, &passes, kind);
