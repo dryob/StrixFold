@@ -81,12 +81,7 @@ __global__ void reply(Slab* slab,const float4* y,int count,const U64* seq){
 // st[6]: the distinct experts (decode_prep's places): the stats' effective bandwidth of the experts segment.
 __global__ void drx_reply(Slab* slab,const float4* y,int count,const U64* seq,U64* st,const int32_t* uids,const int32_t* ucount,
                           const int32_t* k2g,const int32_t* k2u,const int32_t* k2d){
-    if(!threadIdx.x){
-        st[3]=wall_clock64();
-        const int n=*ucount;U64 k2=0;
-        for(int u=0;u<n;++u){const int e=uids[u];k2+=U64(k2g[e]+k2u[e]+k2d[e]);}
-        st[5]=k2*U64(D)*U64(tier_s::W)/16;st[6]=U64(n);
-    }
+    if(!threadIdx.x)st[3]=wall_clock64();
     auto* dst=reinterpret_cast<float4*>(slab->y);
     for(int i=threadIdx.x;i<count;i+=blockDim.x)dst[i]=y[i];
     __threadfence_system();
@@ -95,6 +90,10 @@ __global__ void drx_reply(Slab* slab,const float4* y,int count,const U64* seq,U6
         st[4]=wall_clock64();
         gpu_release(&slab->status,uint32_t(ok));
         gpu_release(&slab->done_seq,*seq);
+        // after the publication (off the reply's path): the experts' bytes for the stats
+        const int n=*ucount;U64 k2=0;
+        for(int u=0;u<n;++u){const int e=uids[u];k2+=U64(k2g[e]+k2u[e]+k2d[e]);}
+        st[5]=k2*U64(D)*U64(tier_s::W)/16;st[6]=U64(n);
     }
 }
 static const char* const DRX_SEG[4]={"in+gate","route","experts","publish"};
