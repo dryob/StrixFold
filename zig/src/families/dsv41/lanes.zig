@@ -240,6 +240,21 @@ pub const Reader = struct {
     }
 };
 
+/// The verify prefix after kind and step. OFF has no mode byte; the handshake already checked the setting.
+fn writeVerifyHead(w: *Wire, gpa: std.mem.Allocator, nw: usize, setting: model.HeadArgmax, head: round.HeadMode) !void {
+    try w.int(gpa, u32, @intCast(nw));
+    if (setting != .off) try w.int(gpa, u8, @backingInt(head));
+}
+
+fn readVerifyHead(r: *Reader, setting: model.HeadArgmax) !struct { count: u32, mode: round.HeadMode } {
+    const nw = try r.int(u32);
+    if (nw == 0 or nw > max_streams) return error.BadFrame;
+    if (setting == .off) return .{ .count = nw, .mode = .full };
+    const mode = std.enums.fromInt(round.HeadMode, try r.int(u8)) orelse return error.BadFrame;
+    if (mode != .full and mode != model.decodeHead(setting, true, false, false)) return error.BadFrame;
+    return .{ .count = nw, .mode = mode };
+}
+
 /// A window of a round as both ranks build it: its stream's slot and extent, its first position, whether its rows'
 /// taps go into the drafter, its rows' ids.
 pub const Win = struct { slot: usize, base: usize, end: usize, start: usize, absorb: bool, ids: []const i32 };
@@ -255,13 +270,15 @@ pub const Built = struct {
     absorb: [max_streams]bool = undefined,
     r: usize = 0,
     n: usize = 0,
+    head: round.HeadMode = .full, // redo repeats the agreed head mode
 
     /// Each window's ids written at its positions in its slot's sequence (the rows past them dropped: the rejected
     /// rows of the last round), then the round's rows in window order.
-    pub fn build(b: *Built, gpa: std.mem.Allocator, seqs: *[max_streams]std.ArrayList(i32), wins: []const Win) !round.Rows {
+    pub fn build(b: *Built, gpa: std.mem.Allocator, seqs: *[max_streams]std.ArrayList(i32), wins: []const Win, head: round.HeadMode) !round.Rows {
         if (wins.len == 0 or wins.len > max_streams) return error.BadRound;
         b.r = 0;
         b.n = wins.len;
+        b.head = head;
         for (wins, 0..) |w, i| {
             if (w.slot >= max_streams or w.ids.len == 0) return error.BadRound;
             if (b.r + w.ids.len > max_rows) return error.WindowTooWide;
@@ -280,15 +297,14 @@ pub const Built = struct {
             b.absorb[i] = w.absorb;
             b.r += w.ids.len;
         }
-        const R = b.r;
-        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n] };
+        return b.last();
     }
 
     /// The round last built, as it was (a redo: nothing was built or resized since).
     pub fn last(b: *Built) !round.Rows {
         const R = b.r;
         if (R == 0 or b.n == 0) return error.BadRound;
-        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n] };
+        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n], .head = b.head };
     }
 };
 
@@ -1297,9 +1313,15 @@ pub const Lanes = struct {
         if (windows.len > max_streams) return error.WindowTooWide;
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
+        var greedy = true;
+        var constrained = false;
         for (windows, 0..) |w, k| {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
+            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                greedy = false;
+            };
+            constrained = constrained or l.grammar != null;
             const rows = w.rows();
             if (rows > window_rows) return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
@@ -1333,9 +1355,11 @@ pub const Lanes = struct {
                 try self.send(.plain);
             }
         }
+        const traced_source = tracedSource(greedy);
+        const head = model.decodeHead(m.head_argmax, greedy, constrained, logits_sha or traced_source != .none);
         const t0 = m.now();
         if (try self.begin(.verify)) {
-            try self.wire.int(gpa, u32, @intCast(windows.len));
+            try writeVerifyHead(&self.wire, gpa, windows.len, m.head_argmax, head);
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -1348,7 +1372,7 @@ pub const Lanes = struct {
         }
         const t1 = m.now();
         defer r9700.plain_round = false;
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len], head);
         m.verify(rows, self.built.absorb[0..windows.len]) catch |err| {
             if (err != error.R9700Failed) return err;
             // Tier S's fallback: the round's sums lack the shared expert, none of its results was read. The breaker
@@ -1360,16 +1384,9 @@ pub const Lanes = struct {
             std.log.warn("lanes: step {d} rank 0: the shared-expert offload ended; the round ran again without it ({d:.2} ms), the offload stays off", .{ self.step, @as(f64, @floatFromInt(m.now() - f0)) / 1e6 });
         };
         const t2 = m.now();
-        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
-        var greedy = true;
-        for (windows) |w| {
-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                greedy = false;
-            };
-        }
         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
         const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
-        const traced: []const f32 = switch (tracedSource(greedy)) {
+        const traced: []const f32 = switch (traced_source) {
             .none => &.{},
             .fetch => try m.roundLogits(rows.ids.len),
             .sampled => logits,
@@ -2419,7 +2436,7 @@ test "a GPU failure that left the device faulted ends the follower, any other re
 /// (coll.Error), the control link gone, the ranks out of step.
 fn broken(err: anyerror) bool {
     return switch (err) {
-        error.CollectiveFailed, error.PeerLost, error.Timeout, error.Mismatch, error.Aborted, error.PeerDown, error.OutOfStep, error.FrameTooLong => true,
+        error.CollectiveFailed, error.PeerLost, error.Timeout, error.Mismatch, error.Aborted, error.PeerDown, error.OutOfStep, error.FrameTooLong, error.HeadArgmaxMismatch => true,
         // a sticky device fault (illegal address, launch failure): every later call fails, so the pair restarts
         error.DeviceFault => true,
         error.GpuContextFailed => true, // (refused: a failed GPU call that left the device faulted)
@@ -2545,8 +2562,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
             },
             .verify => {
-                const nw = try r.int(u32);
-                if (nw == 0 or nw > max_streams) return error.BadFrame;
+                const head = try readVerifyHead(&r, m.head_argmax);
+                const nw = head.count;
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
                     const s: usize = try r.int(u32);
@@ -2558,7 +2575,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
                 }
                 try r.end();
-                const rows = try built.build(gpa, &seqs, wins[0..nw]);
+                const rows = try built.build(gpa, &seqs, wins[0..nw], head.mode);
                 defer r9700.plain_round = false;
                 m.verify(rows, built.absorb[0..nw]) catch |err| try refused(m, err);
                 if (m.prof) {
@@ -2782,6 +2799,34 @@ test "extents take the first chunk-aligned gap" {
     try std.testing.expectEqual(@as(?usize, null), place(&used, 4096, 10240));
 }
 
+test "HEAD_ARGMAX verify prefix preserves OFF bytes and rejects unnegotiated modes" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { setting: model.HeadArgmax, mode: round.HeadMode, bytes: []const u8 }{
+        .{ .setting = .off, .mode = .full, .bytes = &.{ 1, 0, 0, 0 } },
+        .{ .setting = .on, .mode = .full, .bytes = &.{ 1, 0, 0, 0, 0 } },
+        .{ .setting = .on, .mode = .argmax, .bytes = &.{ 1, 0, 0, 0, 1 } },
+        .{ .setting = .check, .mode = .check, .bytes = &.{ 1, 0, 0, 0, 2 } },
+    };
+    for (cases) |c| {
+        var w: Wire = .{};
+        defer w.deinit(a);
+        try writeVerifyHead(&w, a, 1, c.setting, c.mode);
+        try w.int(a, u32, 7); // the first window's slot
+        var r: Reader = .{ .b = w.buf.items };
+        const head = try readVerifyHead(&r, c.setting);
+        try std.testing.expectEqual(@as(u32, 1), head.count);
+        try std.testing.expectEqual(c.mode, head.mode);
+        try std.testing.expectEqualSlices(u8, c.bytes, w.buf.items[0..r.at]);
+        try std.testing.expectEqual(@as(u32, 7), try r.int(u32));
+    }
+    var r: Reader = .{ .b = &.{ 1, 0, 0, 0, 2 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .on));
+    r = .{ .b = &.{ 1, 0, 0, 0, 1 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .check));
+    r = .{ .b = &.{ 1, 0, 0, 0, 255 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .on));
+}
+
 test "a frame's fields read back as written" {
     const gpa = std.testing.allocator;
     var w: Wire = .{};
@@ -2846,7 +2891,8 @@ test "a round's rows: each window at its positions, its ids written over the rej
     const rows = try b.build(gpa, &seqs, &.{
         .{ .slot = 0, .base = 0, .end = 4096, .start = 4, .absorb = true, .ids = &.{ 14, 15 } },
         .{ .slot = 2, .base = 4096, .end = 8192, .start = 2, .absorb = false, .ids = &.{22} },
-    });
+    }, .argmax);
+    try std.testing.expectEqual(round.HeadMode.argmax, (try b.last()).head);
     try std.testing.expectEqualSlices(i64, &.{ 14, 15, 22 }, rows.ids);
     try std.testing.expectEqualSlices(i64, &.{ 4, 5, 2 }, rows.pos);
     try std.testing.expectEqualSlices(i64, &.{ 0, 0, 2 }, rows.slots.?);
@@ -2854,7 +2900,7 @@ test "a round's rows: each window at its positions, its ids written over the rej
     try std.testing.expectEqualSlices(i32, &.{ 10, 11, 12, 13, 14, 15 }, rows.windows.?[0].seq);
     try std.testing.expectEqualSlices(i32, &.{ 20, 21, 22 }, rows.windows.?[1].seq);
     try std.testing.expectEqual(@as(usize, 2), rows.windows.?[1].row);
-    try std.testing.expectError(error.SequenceGap, b.build(gpa, &seqs, &.{.{ .slot = 1, .base = 0, .end = 2048, .start = 3, .absorb = false, .ids = &.{1} }}));
+    try std.testing.expectError(error.SequenceGap, b.build(gpa, &seqs, &.{.{ .slot = 1, .base = 0, .end = 2048, .start = 3, .absorb = false, .ids = &.{1} }}, .full));
 }
 
 test "greedy draws take the first largest logit" {

@@ -21,6 +21,11 @@ case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; esac
 pd=$here/prefix-$MODE${R9_L2:+-l2$R9_L2}
 # this host's prompt-cache directory elsewhere (a roomier filesystem the container mounts): its parent's path in $here/prefix-root
 [ -s "$here/prefix-root" ] && pd=$(head -n 1 "$here/prefix-root")/prefix-$MODE${R9_L2:+-l2$R9_L2}
+# The first line overrides serve.conf. Use the same mode on both ranks; the engine handshake checks it.
+if [ -e "$here/head-argmax" ]; then
+  HEAD_ARGMAX=$(head -n 1 "$here/head-argmax")
+  serve_head_argmax_check
+fi
 serve_env
 serve_cmd
 extra=(TF_DS_R9700_PROBE="$here/skip" TF_DS_PROMPT_DISK_DIR="$pd")
