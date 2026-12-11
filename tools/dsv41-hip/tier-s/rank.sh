@@ -21,6 +21,9 @@ case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; esac
 pd=$here/prefix-$MODE${R9_L2:+-l2$R9_L2}
 # the attention side stream (TF_DS_ATTN_SIDE / --attn-side 1, each rank its own, bit-exact): the file attn-side
 [ -e "$here/attn-side" ] && ATTN_SIDE=1
+# the L2 prefetch's kernel flavour (TF_DS_L2_PREFETCH_MODE, each rank its own, cache state only): line or plain in
+# $here/l2-prefetch-mode (no file: exl3.l2_prefetch as before)
+if [ -s "$here/l2-prefetch-mode" ]; then pm=$(head -n 1 "$here/l2-prefetch-mode" | tr -cd 'a-z'); case $pm in line|plain) L2_PREFETCH_MODE=$pm;; esac; fi
 # this host's prompt-cache directory elsewhere (a roomier filesystem the container mounts): its parent's path in $here/prefix-root
 [ -s "$here/prefix-root" ] && pd=$(head -n 1 "$here/prefix-root")/prefix-$MODE${R9_L2:+-l2$R9_L2}
 serve_env

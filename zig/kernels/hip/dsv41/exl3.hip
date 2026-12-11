@@ -1908,3 +1908,67 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_l2_prefetch(tf_ds_p
         asm volatile("" ::"v"(acc));
     }
 }
+
+// ==== exl3.l2_prefetch_line: exl3.l2_prefetch with a touch flavour (TF_DS_L2_PREFETCH_MODE; from orenaksakal/StrixFold
+// 76225b6, there a change of exl3.l2_prefetch itself; here a kernel of its own, so the old one stays as it was and runs
+// unless the setting picks this). The parameters and pacing are exl3.l2_prefetch's, plus `mode`, which changes only
+// which bytes are loaded (cache state), never a value: the kernel writes nothing.
+//   0 plain  a 16-byte load every 16 bytes, 16 KiB chunks: exl3.l2_prefetch's read
+//   2 line   a 16-byte load every 128 bytes (one a gfx1151 MALL line), 128 KiB chunks (256 threads x 4 touches)
+//   9 nt     nontemporal 16-byte loads every 16 bytes (the decode kernels' flavour): the glue test's control, which
+//            leaves nothing in the MALL
+// (upstream's buffer-load flavours dlc / slc / glc and the 256-byte stride are measurement-only there and not ported.)
+namespace {
+constexpr int64_t kPfLineChunk = 128 << 10;
+constexpr int kPfModePlain = 0, kPfModeLine = 2, kPfModeNt = 9;
+
+__device__ __forceinline__ uint32_t pf_line_touch(uint64_t at, int mode) {
+    if (mode == kPfModeNt) {
+        const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(at));
+        return v[0] ^ v[1] ^ v[2] ^ v[3];
+    }
+    const u32x4 v = *gl(reinterpret_cast<const u32x4*>(at));
+    return v[0] ^ v[1] ^ v[2] ^ v[3];
+}
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_l2_prefetch_line(tf_ds_prefetch a, int64_t delay_ns, int64_t wave_ns,
+                                                                              int32_t mode) {
+    const bool line = mode == kPfModeLine;
+    const int64_t chunk = line ? kPfLineChunk : kPfChunk;
+    const int64_t t0 = (int64_t)wall_clock64();
+    int64_t end[16];
+    int64_t total = 0;
+    const int nr = a.n < 16 ? a.n : 16;
+    for (int r = 0; r < nr; ++r) {
+        total += ((int64_t)(a.bytes[r] / 16 * 16) + chunk - 1) / chunk;
+        end[r] = total;
+    }
+    int r = 0;
+    for (int64_t c = blockIdx.x; c < total; c += gridDim.x) {
+        // pacing: chunk c starts once delay_ns + (c * chunk / 1 MiB) * wave_ns has passed (the same bytes a wave)
+        const int64_t due_ns = delay_ns + (wave_ns > 0 ? (c * chunk >> 20) * wave_ns : 0);
+        if (due_ns > 0)
+            while (((int64_t)wall_clock64() - t0) * kPfNsPerTick < due_ns) __builtin_amdgcn_s_sleep(2);
+        while (c >= end[r]) ++r;
+        const int64_t first = r ? end[r - 1] : 0;
+        const uint64_t base = a.ptr[r] + (uint64_t)(c - first) * chunk;
+        const uint64_t lim = a.ptr[r] + a.bytes[r] / 16 * 16;
+        uint32_t acc = 0;
+        if (line) {
+            // 256 threads x 4 touches 128 bytes apart: one every line of the 128 KiB chunk
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint64_t at = base + ((uint64_t)i * 256 + (uint64_t)threadIdx.x) * 128;
+                if (at < lim) acc ^= pf_line_touch(at, mode);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint64_t at = base + (uint64_t)i * 4096 + (uint64_t)threadIdx.x * 16;
+                if (at < lim) acc ^= pf_line_touch(at, mode);
+            }
+        }
+        asm volatile("" ::"v"(acc));
+    }
+}

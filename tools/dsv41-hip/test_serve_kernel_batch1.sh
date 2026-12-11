@@ -1,6 +1,6 @@
 #!/bin/bash
 # test_serve_kernel_batch1.sh: serve_lib.sh's keys for the kernel batch from orenaksakal/StrixFold (HEAD_ARGMAX,
-# HEAD_ARGMAX_SAMPLED, ATTN_SIDE): each empty by default and then exports nothing
+# HEAD_ARGMAX_SAMPLED, ATTN_SIDE, L2_PREFETCH_MODE, L2_PREFETCH_BLOCKS): each empty by default and then exports nothing
 # and adds nothing to rank 1's argv (a conf without them resolves to exactly what it did before); each value reaches the
 # ranks it should; bad values are refused. Host only, as test_serve_round_sha.sh. Exit 0 when every case passes.
 set -u
@@ -56,14 +56,16 @@ same() {
   if [ "$a" = "$b" ]; then pass=$((pass + 1)); echo "PASS $name"; else fail=$((fail + 1)); echo "FAIL $name"; diff <(echo "$a") <(echo "$b") | head -n 10; fi
 }
 
-new='TF_DS_HEAD_ARGMAX.*|TF_DS_ATTN_SIDE.*'
+new='TF_DS_HEAD_ARGMAX.*|TF_DS_ATTN_SIDE.*|TF_DS_L2_PREFETCH_MODE.*|TF_DS_L2_PREFETCH_BLOCKS.*'
 for r in 0 1; do
   check "rank $r: off by default, nothing exported" 0 "ENV TF_DS_AUX=hip" "ENV ($new)" "$r"
-  same "rank $r: empty keys resolve as no keys" "$r" HEAD_ARGMAX= HEAD_ARGMAX_SAMPLED= ATTN_SIDE=
+  same "rank $r: empty keys resolve as no keys" "$r" HEAD_ARGMAX= HEAD_ARGMAX_SAMPLED= ATTN_SIDE= L2_PREFETCH_MODE= L2_PREFETCH_BLOCKS=
   same "rank $r: 0 resolves as no keys" "$r" HEAD_ARGMAX=0 HEAD_ARGMAX_SAMPLED=0 ATTN_SIDE=0
   check "rank $r: HEAD_ARGMAX=1 reaches it" 0 "ENV TF_DS_HEAD_ARGMAX=1" "" "$r" HEAD_ARGMAX=1
   check "rank $r: HEAD_ARGMAX=check reaches it" 0 "ENV TF_DS_HEAD_ARGMAX=check" "" "$r" HEAD_ARGMAX=check
   check "rank $r: HEAD_ARGMAX_SAMPLED=1 with HEAD_ARGMAX=1" 0 "ENV TF_DS_HEAD_ARGMAX_SAMPLED=1" "" "$r" HEAD_ARGMAX=1 HEAD_ARGMAX_SAMPLED=1
+  check "rank $r: L2_PREFETCH_MODE=line reaches it" 0 "ENV TF_DS_L2_PREFETCH_MODE=line" "" "$r" L2_PREFETCH=1 L2_PREFETCH_MODE=line
+  check "rank $r: L2_PREFETCH_BLOCKS=8 reaches it" 0 "ENV TF_DS_L2_PREFETCH_BLOCKS=8" "" "$r" L2_PREFETCH=1 L2_PREFETCH_MODE=line L2_PREFETCH_BLOCKS=8
 done
 check "HEAD_ARGMAX=on refused" 1 "" "" 0 HEAD_ARGMAX=on
 check "HEAD_ARGMAX_SAMPLED=1 alone refused" 1 "" "" 0 HEAD_ARGMAX_SAMPLED=1
@@ -73,5 +75,8 @@ check "ATTN_SIDE=1: segment scheduling" 0 "ENV DEBUG_HIP_GRAPH_SEGMENT_SCHEDULIN
 check "ATTN_SIDE=1: rank 1 argv" 0 "CMD --attn-side" "ENV TF_DS_ATTN_SIDE.*" 1 ATTN_SIDE=1
 check "ATTN_SIDE unset: no --attn-side on rank 1" 0 "CMD --prefetch" "CMD --attn-side" 1
 check "ATTN_SIDE=2 refused" 1 "" "" 0 ATTN_SIDE=2
+check "L2_PREFETCH_MODE=dlc refused (not ported)" 1 "" "" 0 L2_PREFETCH=1 L2_PREFETCH_MODE=dlc
+check "L2_PREFETCH_BLOCKS=65 refused" 1 "" "" 0 L2_PREFETCH=1 L2_PREFETCH_MODE=line L2_PREFETCH_BLOCKS=65
+check "L2_PREFETCH_BLOCKS without a mode refused" 1 "" "" 0 L2_PREFETCH=1 L2_PREFETCH_BLOCKS=8
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

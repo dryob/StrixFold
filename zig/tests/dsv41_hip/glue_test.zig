@@ -1226,6 +1226,149 @@ fn exl3Bindings(r: *Receipt, e: *const Env) !void {
     try r.expect(missing == 0, "exl3 specializations missing: {d}", .{missing});
 }
 
+/// exl3.l2_prefetch_line's touch flavours (TF_DS_L2_PREFETCH_MODE; from orenaksakal/StrixFold 76225b6 + 5636b0b, here
+/// on the kernel of its own) and the old exl3.l2_prefetch, on the GPU: a 16 MiB range, the 32 MiB MALL flushed by a plain
+/// 48 MiB touch, then the flavour unpaced and, right after it, a nontemporal read of the same range (the decode kernels'
+/// load flavour), so its time is what the touch left resident. Every flavour reads a pattern-filled buffer and every
+/// byte must come back the same: the kernels only read. Then the served pacing at 16 MiB and at the wide sites' 24 MiB,
+/// the old kernel beside the line flavour. The times go to the log; only the MALL fill is graded.
+fn l2Prefetch(r: *Receipt, e: *const Env) !void {
+    const mb: usize = 16;
+    const n = mb << 20;
+    if (e.o.l2_prefetch_line == null) return r.expect(false, "the kit has no exl3.l2_prefetch_line", .{});
+    var target = try gpu.DeviceBuffer.alloc(e.d, n);
+    defer target.free();
+    var flush = try gpu.DeviceBuffer.alloc(e.d, 48 << 20);
+    defer flush.free();
+    const pat = try e.gpa.alloc(u32, n / 4);
+    defer e.gpa.free(pat);
+    for (pat, 0..) |*v, i| v.* = @truncate(mix(0x9E3779B9 ^ i));
+    try target.upload(0, std.mem.sliceAsBytes(pat));
+    try flush.fill8(0x5A, e.s.handle);
+    var pf: ops_mod.Prefetch = .{};
+    pf.ptr[0] = target.ptr;
+    pf.bytes[0] = n;
+    pf.n = 1;
+    var pf_flush: ops_mod.Prefetch = .{};
+    pf_flush.ptr[0] = flush.ptr;
+    pf_flush.bytes[0] = 48 << 20;
+    pf_flush.n = 1;
+
+    var ev0 = try gpu.Event.init(e.d, true);
+    defer ev0.deinit();
+    var ev1 = try gpu.Event.init(e.d, true);
+    defer ev1.deinit();
+    // one flavoured launch timed (us); mode null: the old exl3.l2_prefetch (its own grid and the served pacing)
+    const one = struct {
+        fn f(e_: *const Env, a: *gpu.Event, b: *gpu.Event, p: ops_mod.Prefetch, mode: ?c_int, blocks: u32, delay: c_longlong, wave: c_longlong) !f64 {
+            try a.record(e_.s);
+            if (mode) |md| try e_.o.l2PrefetchLine(e_.s, p, md, blocks, delay, wave) else try e_.o.l2Prefetch(e_.s, p);
+            try b.record(e_.s);
+            try b.synchronize();
+            return 1000 * try gpu.Event.elapsedMs(a.*, b.*);
+        }
+    }.f;
+    // the MALL overwritten with another buffer's plain lines: the target starts cold again
+    const reset = struct {
+        fn f(e_: *const Env, p: ops_mod.Prefetch) !void {
+            try e_.o.l2PrefetchLine(e_.s, p, 0, 40, 0, 0);
+            try e_.s.synchronize();
+        }
+    }.f;
+    const nt: c_int = 9;
+    var cold: f64 = 1e9;
+    for (0..3) |_| {
+        try reset(e, pf_flush);
+        cold = @min(cold, try one(e, &ev0, &ev1, pf, nt, 40, 0, 0));
+    }
+    const Variant = struct { mode: c_int, blocks: u32, name: []const u8 };
+    const variants = [_]Variant{
+        .{ .mode = 0, .blocks = 40, .name = "plain/40" }, // exl3.l2_prefetch's read and grid, on the new kernel
+        .{ .mode = 0, .blocks = 8, .name = "plain/8" },
+        .{ .mode = 2, .blocks = 40, .name = "line/40" },
+        .{ .mode = 2, .blocks = 8, .name = "line/8" }, // TF_DS_L2_PREFETCH_MODE=line's default grid
+        .{ .mode = 9, .blocks = 40, .name = "nt/40" }, // the control: cold after itself
+    };
+    var plain_nt: f64 = 0;
+    var line_nt: f64 = 0;
+    var table = std.ArrayList(u8).empty;
+    defer table.deinit(e.gpa);
+    try table.print(e.gpa, "l2pf 16MiB, MALL flushed: cold nt {d:.1} us;", .{cold});
+    for (variants) |v| {
+        var tp: f64 = 1e9;
+        var tnt: f64 = 1e9;
+        for (0..3) |_| {
+            try reset(e, pf_flush);
+            tp = @min(tp, try one(e, &ev0, &ev1, pf, v.mode, v.blocks, 0, 0));
+            tnt = @min(tnt, try one(e, &ev0, &ev1, pf, nt, 40, 0, 0));
+        }
+        try table.print(e.gpa, " {s} {d:.1}/{d:.1}", .{ v.name, tp, tnt });
+        if (v.mode == 0 and v.blocks == 40) plain_nt = tnt;
+        if (v.mode == 2 and v.blocks == 8) line_nt = tnt;
+    }
+    std.debug.print("{s}\n", .{table.items});
+    // the served pacing (ops.zig: 3 us, then 1 MiB a 4,558 ns): the old kernel (its 40 blocks) beside the flavours
+    const dl = ops_mod.Ops.l2_delay_ns;
+    const wv = ops_mod.Ops.l2_wave_ns;
+    var paced = std.ArrayList(u8).empty;
+    defer paced.deinit(e.gpa);
+    try reset(e, pf_flush);
+    const old16 = try one(e, &ev0, &ev1, pf, null, 40, dl, wv);
+    const old16_nt = try one(e, &ev0, &ev1, pf, nt, 40, 0, 0);
+    try reset(e, pf_flush);
+    const line16 = try one(e, &ev0, &ev1, pf, 2, 8, dl, wv);
+    try reset(e, pf_flush);
+    const plain16 = try one(e, &ev0, &ev1, pf, 0, 40, dl, wv);
+    try paced.print(e.gpa, "l2pf paced 16 MiB (73 us + 3): exl3.l2_prefetch {d:.1} (nt after {d:.1}), line/8 {d:.1}, plain/40 {d:.1};", .{ old16, old16_nt, line16, plain16 });
+    // the wide sites' size (wo_a + wo_b, the next layer's attention): 24 MiB
+    const wide = 24 << 20;
+    var target2 = try gpu.DeviceBuffer.alloc(e.d, wide);
+    defer target2.free();
+    try target2.fill8(0xA5, e.s.handle);
+    var flush2 = try gpu.DeviceBuffer.alloc(e.d, 128 << 20); // four times the MALL
+    defer flush2.free();
+    try flush2.fill8(0x5A, e.s.handle);
+    var pw: ops_mod.Prefetch = .{};
+    pw.ptr[0] = target2.ptr;
+    pw.bytes[0] = wide;
+    pw.n = 1;
+    var pfw: ops_mod.Prefetch = .{};
+    pfw.ptr[0] = flush2.ptr;
+    pfw.bytes[0] = 128 << 20;
+    pfw.n = 1;
+    var cold2: f64 = 1e9;
+    var nt_plain2: f64 = 1e9;
+    var nt_line2: f64 = 1e9;
+    for (0..3) |_| {
+        try reset(e, pfw);
+        cold2 = @min(cold2, try one(e, &ev0, &ev1, pw, nt, 40, 0, 0));
+        try reset(e, pfw);
+        _ = try one(e, &ev0, &ev1, pw, 0, 40, 0, 0);
+        nt_plain2 = @min(nt_plain2, try one(e, &ev0, &ev1, pw, nt, 40, 0, 0));
+        try reset(e, pfw);
+        _ = try one(e, &ev0, &ev1, pw, 2, 8, 0, 0);
+        nt_line2 = @min(nt_line2, try one(e, &ev0, &ev1, pw, nt, 40, 0, 0));
+    }
+    try reset(e, pfw);
+    const old24 = try one(e, &ev0, &ev1, pw, null, 40, dl, wv);
+    const old24_nt = try one(e, &ev0, &ev1, pw, nt, 40, 0, 0);
+    try reset(e, pfw);
+    const line24 = try one(e, &ev0, &ev1, pw, 2, 8, dl, wv);
+    try paced.print(e.gpa, " 24 MiB: cold nt {d:.1}, plain/40 nt after {d:.1}, line/8 nt after {d:.1}; paced exl3.l2_prefetch {d:.1} (nt after {d:.1}), line/8 {d:.1}", .{ cold2, nt_plain2, nt_line2, old24, old24_nt, line24 });
+    std.debug.print("{s}\n", .{paced.items});
+    // every flavour only read: the pattern is intact
+    const out = try e.gpa.alloc(u32, n / 4);
+    defer e.gpa.free(out);
+    try download(e, target, 0, out);
+    const same = std.mem.eql(u32, pat, out);
+    r.note("{d} flavours over {d} MiB: cold nt read {d:.1} us, plain/40 left {d:.1} us, line/8 {d:.1} us; 24 MiB plain {d:.1}, line {d:.1} (cold {d:.1}); bytes {}", .{ variants.len, mb, cold, plain_nt, line_nt, nt_plain2, nt_line2, cold2, @intFromBool(same) });
+    try r.expect(same, "a prefetch flavour changed the bytes it read", .{});
+    // the property the round relies on: a touch leaves the kernels' nontemporal read much faster than cold
+    try r.expect(plain_nt < 0.95 * cold, "plain/40 did not leave the range in the MALL ({d:.1} vs cold {d:.1} us)", .{ plain_nt, cold });
+    try r.expect(line_nt <= 1.05 * plain_nt, "line/8 fills the MALL worse than plain/40 ({d:.1} vs {d:.1} us)", .{ line_nt, plain_nt });
+    try r.expect(nt_line2 <= 1.05 * nt_plain2, "at 24 MiB line/8 fills the MALL worse than plain/40 ({d:.1} vs {d:.1} us)", .{ nt_line2, nt_plain2 });
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.arena.allocator(); // everything here lives until exit
     const io = init.io;
@@ -1273,6 +1416,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
+    try r.run("l2_prefetch", l2Prefetch, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR
         const cx: Cross = .{ .e = &env, .io = io, .label = spec[0..eq], .dir = spec[eq + 1 ..] };

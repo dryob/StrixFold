@@ -21,6 +21,9 @@
 //!   TF_DS_GRAPHS=1                              the rounds' stretches as CUDA graphs
 //!   TF_DS_HC_SIDE=1                             the mixes' side work on a stream of its own
 //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
+//!   TF_DS_L2_PREFETCH_MODE=line                 HIP: its kernel exl3.l2_prefetch_line, one 16-byte touch a 128-byte
+//!                                               line (plain: that kernel's every-16-bytes read; unset: exl3.l2_prefetch
+//!                                               as before), on TF_DS_L2_PREFETCH_BLOCKS blocks (1..64; line 8, plain 40)
 //!   TF_DS_ATTN_SIDE=1                           HIP: a compressed layer's kv source work on a stream of its own beside
 //!                                               q's linears (off by default; the same kernels on the same bytes)
 //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT
@@ -366,6 +369,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NoVerbsRdma => "TF_RDMA_DEVICES: the verbs RDMA ring is CUDA's; this build exchanges over its collectives transport",
         error.NoHeadArgmaxKernel => "TF_DS_HEAD_ARGMAX needs the kit's glue.argmax_half and glue.head_merge, and this kit lacks them: unset it or deploy a kit built with them",
         error.NoHeadTopkKernel => "TF_DS_HEAD_ARGMAX_SAMPLED needs the kit's aux.head_topk, and this kit lacks it: unset it or deploy a kit built with it",
+        error.NoL2PrefetchLine => "TF_DS_L2_PREFETCH_MODE needs the kit's exl3.l2_prefetch_line, and this kit lacks it: unset it or deploy a kit built with it",
         error.NoL2Prefetch => "TF_DS_L2_PREFETCH needs the kit's L2 prefetch kernel (CUDA: tf_ds_l2_prefetch_kernel; HIP: exl3.l2_prefetch), and this kit has none",
         error.GraphsNeedCapturableCollective => "TF_DS_GRAPHS=1 needs a collectives transport that runs inside graphs; this one does not: unset it",
         error.NoStructures => "structured output needs the checkpoint's tokenizer.json as a byte-level BPE vocabulary (the engine's log says why it was not read)",

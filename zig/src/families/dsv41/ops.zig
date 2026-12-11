@@ -28,6 +28,7 @@ pub const Ops = struct {
     cand_fast: gpu.Function,
     iota_vis: gpu.Function,
     l2_prefetch: ?gpu.Function, // NVIDIA's L2 prefetch (CUDA builds)
+    l2_prefetch_line: ?gpu.Function = null, // HIP: exl3.l2_prefetch_line, the touch flavours (TF_DS_L2_PREFETCH_MODE)
     block_max: gpu.Function,
     pool_pick: gpu.Function,
     apply_pool: gpu.Function,
@@ -198,6 +199,24 @@ pub const Ops = struct {
         a.add(wave_ns);
         const shape: gpu.launch.Config = if (gpu.backend == .hip) .{ .grid = .{ .x = 40 }, .block = .{ .x = 256 } } else .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } };
         try gpu.launch.launch(o.l2_prefetch orelse return error.NoL2Prefetch, shape, s, &a);
+    }
+
+    /// l2Prefetch's pacing (the served decode settings above), for the flavoured launch.
+    pub const l2_delay_ns: c_longlong = 3000;
+    pub const l2_wave_ns: c_longlong = @intFromFloat(128.0 * 8192.0 / 230.0);
+
+    /// TF_DS_L2_PREFETCH_MODE (HIP): `pf`'s ranges touched with exl3.l2_prefetch_line in flavour `mode` (0 plain, 2 line:
+    /// one 16-byte load a 128-byte line, 9 nt) on `nblocks` blocks of 256, paced by delay_ns / wave_ns (l2_delay_ns /
+    /// l2_wave_ns as l2Prefetch; 0 / 0 unpaced, the glue test's). Writes nothing; only cache state differs.
+    pub fn l2PrefetchLine(o: *const Ops, s: gpu.Stream, pf: Prefetch, mode: c_int, nblocks: u32, delay_ns: c_longlong, wave_ns: c_longlong) !void {
+        if (pf.n == 0) return;
+        var a: gpu.Args = .{};
+        a.add(pf);
+        a.add(delay_ns);
+        a.add(wave_ns);
+        a.add(mode);
+        const shape: gpu.launch.Config = .{ .grid = .{ .x = @max(nblocks, 1) }, .block = .{ .x = 256 } };
+        try gpu.launch.launch(o.l2_prefetch_line orelse return error.NoL2PrefetchLine, shape, s, &a);
     }
 
     /// The indexer's selection of every scanned key (its top-k takes all nb): out [rows, nb] int64 = j where j <

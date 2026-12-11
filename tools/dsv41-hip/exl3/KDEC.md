@@ -257,6 +257,15 @@ weights, router and shared expert are known; the served build's CUDA path forks 
   down 183 vs 197). Below the 10% bar the lead set: not pursued.
 - MALL prefetch budget after wo_b: 8 MB today (prefetch_budget / 2); the shared expert alone is 8.8-11 MB a layer and
   the window is ~70 us (~15 MB at 210 GB/s). Estimate +0.2-0.4 ms a drafts-off token with the prefetch on.
+- Touch flavour (upstream orenaksakal/StrixFold 76225b6 / 5636b0b, measured there on a gfx1151 pair with their glue test
+  `l2_prefetch`; 16 MiB range, the MALL flushed, the touch timed and then a nontemporal read of the range, the decode
+  kernels' load flavour; cold read 81.0 us): the old every-16-bytes read on 40 blocks touch 81.6 / read after 30.3 us;
+  one 16-byte touch a 128-byte line on 8 blocks 78.3 / 30.0 (the same MALL fill with an eighth of the loads); DLC-only
+  buffer loads do not allocate in the MALL (read after 81.7). Paced as the engine paces it: 16 MiB old 117.0 us vs line/8
+  87.0; the wide sites' 24 MiB 164.0 vs 122.1. Here the line touch is a kernel of its own, `exl3.l2_prefetch_line`
+  (TF_DS_L2_PREFETCH_MODE=line|plain, TF_DS_L2_PREFETCH_BLOCKS), off by default: unset, the rounds launch the old
+  `exl3.l2_prefetch` as before. Only plain, line and nt (the test's control) are ported; our glue test `l2_prefetch`
+  times both kernels. Not re-measured on our pair yet.
 - The >8-row glinear regression (row-invariant dot2 rows path 22-31% slower than WMMA at 16-63 rows): ~7-8 ms of TTFT on
   17-63-token prompts; nothing for single-stream decode. Fix keeping invariance: WMMA 16-row passes for prompt-chunk
   windows only (an args flag; decode / verify windows keep the 1-row order).

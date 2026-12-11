@@ -346,6 +346,10 @@ pub const Round = struct {
     pf_fork: ?gpu.Event = null,
     pf_join: ?gpu.Event = null,
     pf_out: bool = false,
+    // TF_DS_L2_PREFETCH_MODE / _BLOCKS (usePrefetch; null with the mode unset: exl3.l2_prefetch, 40 blocks, as before):
+    // exl3.l2_prefetch_line's touch flavour and its launch's blocks
+    pf_mode: ?c_int = null,
+    pf_blocks: u32 = 40,
     // the attention side stream (useAttnSide, TF_DS_ATTN_SIDE; null with it off): a compressed layer's kv source work
     // beside q's linears, and its split-K partials (the indexer keys' linear: ch.gz is wq_b's meanwhile)
     cside: ?gpu.Stream = null,
@@ -544,6 +548,8 @@ pub const Round = struct {
         rd.cfork = null;
         rd.cjoin = null;
         rd.cgz = 0;
+        rd.pf_mode = null;
+        rd.pf_blocks = 40;
         rd.timer = null;
         return rd;
     }
@@ -624,9 +630,38 @@ pub const Round = struct {
         if (rd.pf != null) return;
         var s = try gpu.Stream.init(e.d, true);
         errdefer s.deinit();
+        const mode = try prefetchMode(if (std.c.getenv("TF_DS_L2_PREFETCH_MODE")) |v| std.mem.span(v) else null);
+        const nblocks = try prefetchBlocks(mode, if (std.c.getenv("TF_DS_L2_PREFETCH_BLOCKS")) |v| std.mem.span(v) else null);
+        if (mode != null and e.ops.l2_prefetch_line == null) return error.NoL2PrefetchLine;
         rd.pf_fork = try gpu.Event.init(e.d, false);
         rd.pf_join = try gpu.Event.init(e.d, false);
         rd.pf = s;
+        rd.pf_mode = mode;
+        rd.pf_blocks = nblocks;
+        if (mode) |md| std.log.info("dsv41: TF_DS_L2_PREFETCH_MODE={s}: the decode rounds' L2 prefetch is exl3.l2_prefetch_line on {d} blocks", .{ if (md == 2) "line" else "plain", nblocks });
+    }
+
+    /// TF_DS_L2_PREFETCH_MODE (rank-local, cache state only; from orenaksakal/StrixFold 76225b6, there the default):
+    /// unset or empty = exl3.l2_prefetch as before (null); line = exl3.l2_prefetch_line, one 16-byte touch a 128-byte
+    /// MALL line (2); plain = the same kernel with the old every-16-bytes read (0, to compare the two kernels). Upstream's
+    /// glue test measures line filling the MALL as the old read does with an eighth of the loads.
+    pub fn prefetchMode(v: ?[]const u8) error{BadSetting}!?c_int {
+        const s = v orelse return null;
+        if (s.len == 0) return null;
+        if (std.mem.eql(u8, s, "line")) return 2;
+        if (std.mem.eql(u8, s, "plain")) return 0;
+        return error.BadSetting;
+    }
+
+    /// TF_DS_L2_PREFETCH_BLOCKS (needs the mode): the flavoured launch's blocks, 1..64; unset, line takes 8 (upstream's
+    /// served grid: 8 of the 40 CUs keep the 230 GB/s pace) and plain 40 (the old grid). Without the mode: 40, as before.
+    pub fn prefetchBlocks(mode: ?c_int, v: ?[]const u8) error{BadSetting}!u32 {
+        const s = v orelse "";
+        if (s.len == 0) return if (mode) |m| (if (m == 2) 8 else 40) else 40;
+        if (mode == null) return error.BadSetting; // (the old kernel's grid is fixed)
+        const n = std.fmt.parseInt(u32, s, 10) catch return error.BadSetting;
+        if (n < 1 or n > 64) return error.BadSetting;
+        return n;
     }
 
     pub fn dropPrefetch(rd: *Round) void {
@@ -656,7 +691,8 @@ pub const Round = struct {
         if (a.n == 0) return;
         try rd.pf_fork.?.record(e.s);
         try s.wait(rd.pf_fork.?);
-        try e.ops.l2Prefetch(s, a);
+        // TF_DS_L2_PREFETCH_MODE (unset: the old kernel, as before)
+        if (rd.pf_mode) |md| try e.ops.l2PrefetchLine(s, a, md, rd.pf_blocks, ops_mod.Ops.l2_delay_ns, ops_mod.Ops.l2_wave_ns) else try e.ops.l2Prefetch(s, a);
         try rd.pf_join.?.record(s);
         rd.pf_out = true;
     }
@@ -1676,6 +1712,24 @@ test "candidate merge: the per-half top lists' union is topCandidates' first wan
             try std.testing.expectEqual(try sampling.sampleRow(&x[r], pos, s), sampling.chooseCandidates(values[0..n], ids[0..n], pos, s));
         }
     }
+}
+
+test "TF_DS_L2_PREFETCH_MODE / _BLOCKS: unset keeps the old kernel and grid; line takes 8 blocks; bad values refused" {
+    try std.testing.expectEqual(@as(?c_int, null), try Round.prefetchMode(null));
+    try std.testing.expectEqual(@as(?c_int, null), try Round.prefetchMode(""));
+    try std.testing.expectEqual(@as(?c_int, 2), try Round.prefetchMode("line"));
+    try std.testing.expectEqual(@as(?c_int, 0), try Round.prefetchMode("plain"));
+    try std.testing.expectError(error.BadSetting, Round.prefetchMode("dlc"));
+    try std.testing.expectError(error.BadSetting, Round.prefetchMode("2"));
+    try std.testing.expectEqual(@as(u32, 40), try Round.prefetchBlocks(null, null));
+    try std.testing.expectEqual(@as(u32, 40), try Round.prefetchBlocks(null, ""));
+    try std.testing.expectError(error.BadSetting, Round.prefetchBlocks(null, "8"));
+    try std.testing.expectEqual(@as(u32, 8), try Round.prefetchBlocks(2, null));
+    try std.testing.expectEqual(@as(u32, 40), try Round.prefetchBlocks(0, null));
+    try std.testing.expectEqual(@as(u32, 16), try Round.prefetchBlocks(2, "16"));
+    try std.testing.expectError(error.BadSetting, Round.prefetchBlocks(2, "0"));
+    try std.testing.expectError(error.BadSetting, Round.prefetchBlocks(2, "65"));
+    try std.testing.expectError(error.BadSetting, Round.prefetchBlocks(2, "x"));
 }
 
 test "TF_DS_HEAD_ARGMAX off: a round's head mode and its graph key are as before" {

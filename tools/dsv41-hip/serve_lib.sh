@@ -105,6 +105,10 @@ serve_load() {
   case ${LOAD_RING:-} in ""|0|1) ;; *) die "LOAD_RING must be empty, 0 or 1, not $LOAD_RING";; esac
   case ${TOKENIZER_THREAD:-} in ""|0|1) ;; *) die "TOKENIZER_THREAD must be empty, 0 or 1, not $TOKENIZER_THREAD";; esac
   # the head halves' argmax exchange (both ranks alike; empty or 0: off, nothing exported)
+  # the L2 prefetch's kernel flavour and grid (each rank its own, cache state only; empty: exl3.l2_prefetch as before)
+  case ${L2_PREFETCH_MODE:-} in ""|line|plain) ;; *) die "L2_PREFETCH_MODE must be empty, line or plain, not $L2_PREFETCH_MODE";; esac
+  [[ ${L2_PREFETCH_BLOCKS:-} =~ ^([1-9]|[1-5][0-9]|6[0-4])?$ ]] || die "L2_PREFETCH_BLOCKS must be empty or 1..64, not $L2_PREFETCH_BLOCKS"
+  [ -z "${L2_PREFETCH_BLOCKS:-}" ] || [ -n "${L2_PREFETCH_MODE:-}" ] || die "L2_PREFETCH_BLOCKS needs L2_PREFETCH_MODE (the old kernel's grid is fixed)"
   # the attention side stream (each rank its own, bit-exact; empty or 0: off, nothing exported)
   case ${ATTN_SIDE:-} in ""|0|1) ;; *) die "ATTN_SIDE must be empty, 0 or 1, not $ATTN_SIDE";; esac
   case ${HEAD_ARGMAX:-} in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1 or check, not $HEAD_ARGMAX";; esac
@@ -267,6 +271,9 @@ serve_env() {
   # (ATTN_SIDE's forked kv source work likewise; one export when both are on)
   if [ "$L2_PREFETCH" = 1 ] || [ "${ATTN_SIDE:-}" = 1 ]; then SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1); fi
   [ "$RANK" = 0 ] && [ "${ATTN_SIDE:-}" = 1 ] && SERVE_ENV+=(TF_DS_ATTN_SIDE=1)
+  # both ranks' own prefetch streams read these in Round.usePrefetch (nothing at all when empty)
+  [ -n "${L2_PREFETCH_MODE:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_MODE="$L2_PREFETCH_MODE")
+  [ -n "${L2_PREFETCH_BLOCKS:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_BLOCKS="$L2_PREFETCH_BLOCKS")
   # the split doubles Chunk's cap-independent buffers (+474 MB at 16K, +0.62-0.68 GiB per rank at 63,488): serve.conf keeps it on (PREFILL_SPLIT_LARGE=1); LARGE=0 clears it above 16384
   if [ -n "${PREFILL_SPLIT:-}" ] && [ "$PREFILL_SPLIT" != 0 ] && [ "$CONTEXT" -gt 16384 ] && [ "${PREFILL_SPLIT_LARGE:-0}" != 1 ]; then
     echo "serve_lib: PREFILL_SPLIT off at CONTEXT $CONTEXT (> 16384, arena cost unmeasured; PREFILL_SPLIT_LARGE=1 keeps it)" >&2

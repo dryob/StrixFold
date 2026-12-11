@@ -164,7 +164,8 @@
     {"id": "exl3.experts.grouped_rows", "symbol": "tf_ds_exl3_experts_grouped_rows_lo2_hi16", "spec": {"cb": 2, "lo": 2, "hi": 16}, "block": [128, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.experts.grouped_cp", "symbol": "tf_ds_exl3_experts_grouped_cp_lo2_hi16_epi1", "spec": {"cb": 2, "lo": 2, "hi": 16, "epi": 1}, "block": [128, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.experts.grouped_cp", "symbol": "tf_ds_exl3_experts_grouped_cp_lo2_hi16_epi2", "spec": {"cb": 2, "lo": 2, "hi": 16, "epi": 2}, "block": [128, 1, 1], "numerics": "exl3.experts_grouped"},
-    {"id": "exl3.l2_prefetch", "symbol": "tf_ds_exl3_l2_prefetch", "block": [256, 1, 1], "numerics": "no_output"}
+    {"id": "exl3.l2_prefetch", "symbol": "tf_ds_exl3_l2_prefetch", "block": [256, 1, 1], "numerics": "no_output"},
+    {"id": "exl3.l2_prefetch_line", "symbol": "tf_ds_exl3_l2_prefetch_line", "block": [256, 1, 1], "numerics": "no_output"}
     ]
    },
    {
