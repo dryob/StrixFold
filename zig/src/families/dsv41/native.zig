@@ -27,7 +27,8 @@
 //!                                               serves, every request the slab carries runs once against the helper
 //!                                               with this deadline, its results dropped, a failure no trip
 //!   TF_DS_R9700_GRACE_S=N, TF_DS_R9700_GRACE_US=N  rank 0 (defaults 120 and 50000; 0 s: none): the await's deadline
-//!                                               for N seconds after the offload opens and after each re-arm
+//!                                               for N seconds from the first round or pass after the offload opens
+//!                                               and after each re-arm
 //!   TF_DS_R9700_REPORT=N                        a measurement (each rank its own; unset: off): rank 0 logs the
 //!                                               offload's report (by request class and rows) every N replies, and
 //!                                               each rank its drafter passes' times with it (rank 1: every N passes)
