@@ -56,7 +56,7 @@ cd "$here"
 ulimit -c 0
 [ -n "${R9_SLAB:-}" ] && extra+=(TF_DS_R9700_SLAB="$R9_SLAB")
 # the safety branch's settings, when the caller passes them (rank 0)
-for v in TF_DS_R9700_ROWS TF_DS_R9700_REARM_S TF_DS_R9700_REARM_MAX TF_DS_R9700_STALE_MS; do [ -n "${!v:-}" ] && extra+=("$v=${!v}"); done
+for v in TF_DS_R9700_ROWS TF_DS_R9700_REARM_S TF_DS_R9700_REARM_MAX TF_DS_R9700_STALE_MS TF_DS_R9700_GRACE_S TF_DS_R9700_GRACE_US TF_DS_R9700_WARMUP_US; do [ -n "${!v:-}" ] && extra+=("$v=${!v}"); done
 # the graph cache's bound (TF_DS_GRAPHS_MAX, each rank its own): the number in $here/graphs-max when that file exists
 # (builds without the setting ignore it; no file = unbounded, as before)
 if [ -s "$here/graphs-max" ]; then gm=$(tr -cd 0-9 < "$here/graphs-max" | head -c 9); [ -n "$gm" ] && extra+=(TF_DS_GRAPHS_MAX="$gm"); fi
@@ -73,10 +73,31 @@ if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -
 # read-ahead (TF_DS_ENGRAM_EARLY=1: the next chunk's rows are read from this chunk's first Engram layer on)
 if [ -s "$here/engram-readers" ]; then er=$(tr -cd 0-9 < "$here/engram-readers" | head -c 4); [ -n "$er" ] && extra+=(TF_DS_ENGRAM_READERS="$er"); fi
 [ -e "$here/engram-early" ] && extra+=(TF_DS_ENGRAM_EARLY=1)
+# host-only settings ported from the orenaksakal fork (builds without them ignore the variables; no file = off, as before):
+#   load-ring (each rank its own): expert reads and uploads through a pinned ring (TF_DS_LOAD_RING=1)
+#   link-threads (each rank its own): one thread per USB4 link in a prompt pass's exchanges (TF_COLL_LINK_THREADS=1)
+#   prompt-wait (each rank its own; spin | mwaitx | block): how the host waits in a prompt pass (TF_COLL_PROMPT_WAIT)
+#   copy-corpus (rank 0; a number of tokens): the copy drafter's cross-request corpus (TENSORFOLD_COPY_CORPUS)
+#   copy-no-head (rank 0): no head pass before a copy window (TF_LANES_COPY_NO_HEAD=1)
+#   fill-rounds (rank 0; a number): decode rounds between two slices of a paused prompt pass (TF_FILL_ROUNDS)
+#   tokenizer-thread, models-capabilities (rank 0): TF_TOKENIZER_THREAD=1, TENSORFOLD_MODELS_CAPABILITIES=1
+[ -e "$here/load-ring" ] && extra+=(TF_DS_LOAD_RING=1)
+[ -e "$here/link-threads" ] && extra+=(TF_COLL_LINK_THREADS=1)
+if [ -s "$here/prompt-wait" ]; then pw=$(head -n 1 "$here/prompt-wait" | tr -cd a-z); case "$pw" in spin|mwaitx|block) extra+=(TF_COLL_PROMPT_WAIT="$pw");; esac; fi
+if [ "$RANK" = 0 ]; then
+  if [ -s "$here/copy-corpus" ]; then cc=$(tr -cd 0-9 < "$here/copy-corpus" | head -c 9); [ -n "$cc" ] && extra+=(TENSORFOLD_COPY_CORPUS="$cc"); fi
+  [ -e "$here/copy-no-head" ] && extra+=(TF_LANES_COPY_NO_HEAD=1)
+  if [ -s "$here/fill-rounds" ]; then fr=$(tr -cd 0-9 < "$here/fill-rounds" | head -c 3); [ -n "$fr" ] && extra+=(TF_FILL_ROUNDS="$fr"); fi
+  [ -e "$here/tokenizer-thread" ] && extra+=(TF_TOKENIZER_THREAD=1)
+  [ -e "$here/models-capabilities" ] && extra+=(TENSORFOLD_MODELS_CAPABILITIES=1)
+fi
 # a measurement (rank 0): the host wall time in each collective call, in the log
 [ "$RANK" = 0 ] && [ -e "$here/coll-time" ] && extra+=(TF_DS_COLL_TIME=1)
 # a test's gate (rank 0): each prompt's logits' sha256 in the log
 [ "$RANK" = 0 ] && [ -e "$here/logits-sha" ] && extra+=(TF_DS_LOGITS_SHA=1)
 # Tier H's ceiling probe (the w61-tierh build, every rank alike): R9_HOTSKIP = a placement file's name in this directory
 [ -n "${R9_HOTSKIP:-}" ] && extra+=(TF_DS_R9700_HOTSKIP="$here/$R9_HOTSKIP")
+# this host's CPU list for the rank (taskset -c syntax) instead of the conf's ENGINE_CPUS, in $here/engine-cpus: on the helper's host
+# it must leave out the helper's CPU (an engine thread on it delays the helper's poll, and a late reply trips the deadline)
+if [ -s "$here/engine-cpus" ]; then ec=$(head -n 1 "$here/engine-cpus" | tr -cd '0-9,-'); [ -n "$ec" ] && ENGINE_CPUS=$ec; fi
 exec flock -n /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"
