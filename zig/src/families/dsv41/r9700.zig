@@ -178,7 +178,7 @@ pub fn monoNow() u64 {
 fn envU64(name: [*:0]const u8, default: u64) error{BadSetting}!u64 {
     const v = std.c.getenv(name) orelse return default;
     if (std.mem.span(v).len == 0) return default;
-    return std.fmt.parseInt(u64, std.mem.span(v), 10) catch error.BadSetting;
+    return std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting;
 }
 
 /// This one round runs as without the offload on both ranks (its rows are more than the slab holds): set by lanes.zig
