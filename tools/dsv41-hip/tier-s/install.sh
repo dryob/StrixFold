@@ -59,7 +59,7 @@ TimeoutStopSec=8
 KillMode=mixed
 Restart=no
 ExecStartPre=+$D/tier-s.sh helper-pre
-ExecStart=/usr/bin/podman run --rm --pull=never --network=none --userns=keep-id --group-add keep-groups --security-opt label=disable --cgroups=disabled --ulimit memlock=8388608:8388608 --ulimit core=0:0 --name tier-s-helper -e HSA_CU_MASK -e TF_P5_DRAFTER_PACK --device=/dev/kfd -v /dev/dri:/dev/dri:ro -v $DIR/run:/w:ro -v $WDIR:/weights:ro --shm-size=8m -v /dev/shm/tf-r9700-slab-w61:/dev/shm/tf-r9700-slab -w /w $image /usr/bin/taskset -c $HCPU /usr/bin/env -u ROCR_VISIBLE_DEVICES -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES HSA_ENABLE_SDMA=0 HSA_ENABLE_PEER_SDMA=0 TF_DS_R9700_SLAB=/dev/shm/tf-r9700-slab /w/helper serve /weights/weights.bin /w
+ExecStart=/usr/bin/podman run --rm --pull=never --network=none --userns=keep-id --group-add keep-groups --security-opt label=disable --cgroups=disabled --ulimit memlock=8388608:8388608 --ulimit core=0:0 --name tier-s-helper -e HSA_CU_MASK -e TF_P5_DRAFTER_PACK -e TF_P5_DRX_* -e TF_P5_STATS_EVERY --device=/dev/kfd -v /dev/dri:/dev/dri:ro -v $DIR/run:/w:ro -v $WDIR:/weights:ro --shm-size=8m -v /dev/shm/tf-r9700-slab-w61:/dev/shm/tf-r9700-slab -w /w $image /usr/bin/taskset -c $HCPU /usr/bin/env -u ROCR_VISIBLE_DEVICES -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES HSA_ENABLE_SDMA=0 HSA_ENABLE_PEER_SDMA=0 TF_DS_R9700_SLAB=/dev/shm/tf-r9700-slab /w/helper serve /weights/weights.bin /w
 E
   cat > "$U"/tier-s-rank0.service <<E
 [Unit]
