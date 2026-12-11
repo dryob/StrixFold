@@ -64,8 +64,9 @@ pub const params = struct {
     pub const Await = extern struct { slab: u64, out: u64, state: u64, rows: u32, deadline: u64 };
 };
 
-const SendK = gpu.Kernel("r9700.send", params.Send);
-const AwaitK = gpu.Kernel("r9700.await", params.Await);
+// CUDA shares the model type but has no Tier S kernels or kit.
+const SendK = if (gpu.backend == .hip) gpu.Kernel("r9700.send", params.Send) else void;
+const AwaitK = if (gpu.backend == .hip) gpu.Kernel("r9700.await", params.Await) else void;
 
 extern "c" fn mlock(addr: *const anyopaque, len: usize) c_int;
 
@@ -238,12 +239,14 @@ pub const R9700 = struct {
 
     /// The layer's input rows to the helper (before the routing: the shared expert needs only x).
     pub fn sendX(r: *const R9700, s: gpu.Stream, x: u64, rows: usize, layer: usize) !void {
+        if (gpu.backend != .hip) return error.Unsupported;
         if (rows == 0 or rows > rows_max) return error.R9700Rows;
         try r.send.launch(s, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, .{ .slab = r.slab_dev, .x = x, .state = r.state_dev, .rows = @intCast(rows), .layer = @intCast(layer) });
     }
 
     /// out (fp32 [rows, dims]) += the helper's rows, once they are there (bounded).
     pub fn awaitAdd(r: *const R9700, s: gpu.Stream, out: u64, rows: usize) !void {
+        if (gpu.backend != .hip) return error.Unsupported;
         try r.wait.launch(s, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, .{ .slab = r.slab_dev, .out = out, .state = r.state_dev, .rows = @intCast(rows), .deadline = r.deadline_ticks });
     }
 
