@@ -106,6 +106,8 @@ serve_load() {
   case ${TOKENIZER_THREAD:-} in ""|0|1) ;; *) die "TOKENIZER_THREAD must be empty, 0 or 1, not $TOKENIZER_THREAD";; esac
   # the head halves' argmax exchange (both ranks alike; empty or 0: off, nothing exported)
   case ${HEAD_ARGMAX:-} in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1 or check, not $HEAD_ARGMAX";; esac
+  case ${HEAD_ARGMAX_SAMPLED:-} in ""|0) ;; 1) case ${HEAD_ARGMAX:-} in 1|check) ;; *) die "HEAD_ARGMAX_SAMPLED=1 needs HEAD_ARGMAX 1 or check";; esac;;
+    *) die "HEAD_ARGMAX_SAMPLED must be empty, 0 or 1, not $HEAD_ARGMAX_SAMPLED";; esac
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
@@ -274,6 +276,7 @@ serve_env() {
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   # both ranks alike (the handshake's plan says head_argmax=1|check); nothing at all when empty or 0
   case ${HEAD_ARGMAX:-} in 1|check) SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX");; esac
+  [ "${HEAD_ARGMAX_SAMPLED:-}" = 1 ] && SERVE_ENV+=(TF_DS_HEAD_ARGMAX_SAMPLED=1)
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi

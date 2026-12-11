@@ -81,6 +81,7 @@ pub const Phase = enum(u16) {
     // TF_DS_HEAD_ARGMAX (appended, so every phase above keeps its number on the wire): the ranks' half-argmax (value,
     // id) pairs, 8 B a row
     round_head_amax,
+    round_head_cand, // TF_DS_HEAD_ARGMAX_SAMPLED: each rank's half's top candidates, cand_stride bytes a row
     test_only = 0xffff,
 };
 

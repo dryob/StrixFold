@@ -80,6 +80,8 @@ if [ -s "$here/engram-readers" ]; then er=$(tr -cd 0-9 < "$here/engram-readers" 
 # the head halves' argmax exchange (TF_DS_HEAD_ARGMAX=1 or check, EVERY rank alike: the same file content on both hosts or
 # no file on either; the handshake refuses a pair that differs): the first word of $here/head-argmax
 if [ -s "$here/head-argmax" ]; then ha=$(head -n 1 "$here/head-argmax" | tr -cd 'a-z0-9' | head -c 8); case $ha in 1|check) extra+=(TF_DS_HEAD_ARGMAX="$ha");; esac; fi
+# and its sampled rows (TF_DS_HEAD_ARGMAX_SAMPLED=1, EVERY rank alike; needs head-argmax): the file head-argmax-sampled
+[ -e "$here/head-argmax-sampled" ] && [ -s "$here/head-argmax" ] && extra+=(TF_DS_HEAD_ARGMAX_SAMPLED=1)
 # Tier H's ceiling probe (the w61-tierh build, every rank alike): R9_HOTSKIP = a placement file's name in this directory
 [ -n "${R9_HOTSKIP:-}" ] && extra+=(TF_DS_R9700_HOTSKIP="$here/$R9_HOTSKIP")
 exec flock -n /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"

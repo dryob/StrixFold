@@ -98,6 +98,19 @@ pub fn headArgmaxFrom(v: ?[]const u8) error{BadSetting}!HeadArgmax {
     return error.BadSetting;
 }
 
+/// TF_DS_HEAD_ARGMAX_SAMPLED=1 (from orenaksakal/StrixFold fc3773e / a88c1de; both ranks alike, needs TF_DS_HEAD_ARGMAX
+/// 1 or check; unset, empty or 0 = off): a round with a sampled row (temperature > 0, every sampled row's top_k > 0 and
+/// top_k + MARGIN <= 64, no grammar row) exchanges each rank's half's top top_k + MARGIN candidates (528 B a row) and
+/// the host merges and draws from exactly the candidates sampleRow would have read. With TF_DS_HEAD_ARGMAX=check both
+/// paths run and every row's candidate set and draw is compared with the full row's. On: the verify frame also carries
+/// the round's candidate count (a u32 after the head mode) and the plan text ends " head_sampled=1".
+pub fn headSampledFrom(v: ?[]const u8) error{BadSetting}!bool {
+    const s = v orelse return false;
+    if (s.len == 0 or std.mem.eql(u8, s, "0")) return false;
+    if (std.mem.eql(u8, s, "1")) return true;
+    return error.BadSetting;
+}
+
 /// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
 pub fn chunkCaps(split_min: usize) [2]usize {
     return if (split_min > 0) .{ chunk_rows / 2, chunk_rows / 2 } else .{ chunk_rows, 0 };
@@ -273,6 +286,12 @@ pub const Model = struct {
     head_argmax: HeadArgmax = .off,
     amax_ref: u64 = 0,
     amax_ref_host: [round.max_rows]u32 = undefined,
+    // TF_DS_HEAD_ARGMAX_SAMPLED (off: as before): the setting, the gathered candidate rows [world, round_rows] on the
+    // host (allocated only when on), and whether this round's rank 0 half held a NaN among topCandidates' first `want`
+    // values (the round then ran the full gather: its draws come from roundLogits)
+    head_sampled: bool = false,
+    cand_host: []u8 = &.{},
+    cand_fell_back: bool = false,
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
     fill_slot: usize = 0,
     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
@@ -377,6 +396,16 @@ pub const Model = struct {
                 return error.BadSetting;
             }
             std.log.info("dsv41: TF_DS_HEAD_ARGMAX={s}: a greedy decode round whose logits nothing else reads exchanges the head halves' argmax{s}", .{ @tagName(m.head_argmax), if (m.head_argmax == .check) " beside the full gather, compared each round" else " (8 B a row) instead of the full logits" });
+        }
+        m.head_sampled = try headSampledFrom(if (std.c.getenv("TF_DS_HEAD_ARGMAX_SAMPLED")) |v| std.mem.span(v) else null);
+        m.cand_host = &.{};
+        m.cand_fell_back = false;
+        if (m.head_sampled) {
+            if (m.head_argmax == .off) {
+                std.log.err("dsv41: TF_DS_HEAD_ARGMAX_SAMPLED=1 needs TF_DS_HEAD_ARGMAX=1 or check", .{});
+                return error.BadSetting;
+            }
+            std.log.info("dsv41: TF_DS_HEAD_ARGMAX_SAMPLED=1: a sampled decode round (top_k 1..56) exchanges the head halves' top candidates{s}", .{if (m.head_argmax == .check) " beside the full gather, compared each round" else " (528 B a row) instead of the full logits"});
         }
         if (weights.fuse_shared) std.log.info("dsv41: TF_DS_SHARED_FUSE: an edited block's shared expert runs in the experts' table in decode rounds", .{});
         if (std.c.getenv("TF_DS_R9700_PROBE")) |v| if (std.mem.span(v).len > 0) {
@@ -592,6 +621,7 @@ pub const Model = struct {
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
         // TF_DS_HEAD_ARGMAX needs the kit's glue.argmax_half and glue.head_merge (a kit without them refuses it here)
         if (m.head_argmax != .off and (m.ops.argmax_half == null or m.ops.head_merge == null)) return error.NoHeadArgmaxKernel;
+        if (m.head_sampled and m.ops.head_topk == null) return error.NoHeadTopkKernel; // (aux.head_topk)
         // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2) needs dense.hip's kernels: refused
         // here, not at its first round (a CUDA build has none)
         for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0)) and m.dk == null) {
@@ -690,6 +720,10 @@ pub const Model = struct {
             try m.rd.useHeadArgmax(&m.eng, &m.arena);
             m.rd.amax = m.amax;
             if (m.head_argmax == .check) m.amax_ref = try m.arena.take(round.max_rows * 4);
+            if (m.head_sampled) {
+                try m.rd.useHeadCandidates(&m.eng, &m.arena);
+                m.cand_host = try a.alloc(u8, m.eng.world * m.eng.round_rows * round.cand_stride);
+            }
         }
         if (o.graphs) {
             m.graphs = round.Graphs.init(gpa);
@@ -875,6 +909,7 @@ pub const Model = struct {
             .draft_experts = weights.draft_experts_r9700,
             .keep_grain = keep_grain,
             .head_argmax = m.head_argmax,
+            .head_sampled = m.head_sampled,
         });
         return id;
     }
@@ -910,7 +945,8 @@ pub const Model = struct {
         embed_link: bool = false, // TF_DS_EMBED_LINK (weights.embed_link): " embed_link=1", only when on
         draft_experts: bool = false, // TF_DS_DRAFT_EXPERTS=r9700 (weights.draft_experts_r9700): " draft_experts=r9700", only when on
         keep_grain: usize = chunk_rows, // TF_DS_KEEP_GRAIN: " keep_grain=N", only when not the chunk
-        head_argmax: HeadArgmax = .off, // TF_DS_HEAD_ARGMAX: " head_argmax=1|check" last, only when on
+        head_argmax: HeadArgmax = .off, // TF_DS_HEAD_ARGMAX: " head_argmax=1|check", only when on
+        head_sampled: bool = false, // TF_DS_HEAD_ARGMAX_SAMPLED: " head_sampled=1" last, only when on
     };
 
     /// The handshake's plan text (identity), in `buf`.
@@ -926,7 +962,7 @@ pub const Model = struct {
             .on => " head_argmax=1",
             .check => " head_argmax=check",
         };
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -938,6 +974,7 @@ pub const Model = struct {
             if (p.draft_experts) " draft_experts=r9700" else "",
             grain,
             ha,
+            if (p.head_sampled) " head_sampled=1" else "",
         });
     }
 
@@ -1560,8 +1597,14 @@ pub const Model = struct {
         m.rd.head = switch (m.head_argmax) {
             .off => .full,
             .on => rows.head,
-            .check => if (rows.head == .argmax) .check else rows.head,
+            .check => switch (rows.head) {
+                .argmax => .check,
+                .candidates => .check_candidates,
+                else => rows.head,
+            },
         };
+        m.rd.want = if (m.rd.head == .candidates or m.rd.head == .check_candidates) @intCast(@min(rows.want, round.cand_slots)) else 0;
+        m.cand_fell_back = false;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
@@ -1605,6 +1648,7 @@ pub const Model = struct {
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(rows.ids.len);
+        if (m.rd.head == .candidates or m.rd.head == .check_candidates) try m.landCandidates(rows.ids.len);
         // Tier S: the requests since the last drafter pass were this round's (the report's split by class), then a
         // missed or refused offload refuses the round here too (R9700Failed: lanes.zig runs it again)
         if (m.r9) |*x| x.harvest(.shared);
@@ -1624,6 +1668,32 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: row {d}: the halves' merge gives {d}, argmaxRows on the full logits {d}", .{ r, g, w });
             return error.HeadArgmaxMismatch;
         }
+    }
+
+    /// TF_DS_HEAD_ARGMAX_SAMPLED: the gathered candidate rows (this rank's and the peer's) to the host. When rank 0's half
+    /// of a row held a NaN among topCandidates' first `want` values (today's sampler would read a contaminated list),
+    /// the round's draws come from the full logits instead: a .candidates round gathers them now. Both ranks read the
+    /// same gathered flags, so both issue that gather or neither does.
+    fn landCandidates(m: *Model, R: usize) !void {
+        const e = &m.eng;
+        const bytes = R * e.world * round.cand_stride;
+        try gpu.copyD2H(m.ctx.d, m.cand_host[0..bytes], m.rd.hcr);
+        var flagged = false;
+        for (0..e.world) |k| {
+            for (0..R) |r| {
+                if (round.candFlag(m.cand_host[0..bytes], k, R, r) != 0) flagged = true;
+            }
+        }
+        if (!flagged) return;
+        m.cand_fell_back = true;
+        if (m.rd.head == .check_candidates) return; // (the round gathered the full logits already)
+        if (e.world != 2) return error.NotPortedYet;
+        const hn = e.w.head.n;
+        const hl = e.sendOf(m.rd.hl, m.rd.hg, R * hn * 4);
+        try e.gatherF32(hl, m.rd.hg, R * hn, .at(.round_head, e.w.layers.len));
+        for (0..e.world) |k| try e.ops.copyRows(e.s, m.rd.hg + k * R * hn * 4, hn * 4, m.rd.logits + k * hn * 4, e.world * hn * 4, hn * 4, R);
+        try m.syncStream();
+        try m.coll.check();
     }
 
     /// The scheduler's cost profile (lane admission and draft depth): the measured one when TF_DS_ROUND_MS /
@@ -1715,7 +1785,7 @@ pub const Model = struct {
     }
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
-        if (m.rd.head == .argmax) return error.NoFullLogits; // (TF_DS_HEAD_ARGMAX: the round gathered no logits)
+        if (!m.roundHasLogits()) return error.NoFullLogits; // (TF_DS_HEAD_ARGMAX: the round gathered no logits)
         const d = m.ctx.d;
         try m.syncStream();
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logits);
@@ -1724,12 +1794,38 @@ pub const Model = struct {
 
     /// Row `r` of the round's logits on the host (after verify): a constrained greedy row whose argmax its grammar refused.
     pub fn roundLogitsRow(m: *Model, r: usize) ![]const f32 {
-        if (m.rd.head == .argmax) return error.NoFullLogits;
+        if (!m.roundHasLogits()) return error.NoFullLogits;
         const d = m.ctx.d;
         try m.syncStream();
         const V = m.vocab;
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[r * V ..][0..V]), m.rd.logits + r * V * @sizeOf(f32));
         return m.logits[r * V ..][0..V];
+    }
+
+    /// TF_DS_HEAD_ARGMAX: whether the last round gathered the full logits (always with the setting off).
+    fn roundHasLogits(m: *const Model) bool {
+        return switch (m.rd.head) {
+            .full, .check, .check_candidates => true,
+            .argmax => false,
+            .candidates => m.cand_fell_back,
+        };
+    }
+
+    /// TF_DS_HEAD_ARGMAX_SAMPLED: the last round's gathered candidate rows on the host ([world, R] rows of
+    /// round.cand_stride bytes; round.mergeCandidates reads them), after verify.
+    pub fn roundCandidates(m: *const Model, R: usize) ![]const u8 {
+        if (m.rd.head != .candidates and m.rd.head != .check_candidates) return error.NoCandidates;
+        return m.cand_host[0 .. R * m.eng.world * round.cand_stride];
+    }
+
+    /// The last round's effective head mode (TF_DS_HEAD_ARGMAX=check maps argmax / candidates to their check modes).
+    pub fn headMode(m: *const Model) round.HeadMode {
+        return m.rd.head;
+    }
+
+    /// Whether the last candidate round ran the full gather instead (a rank 0 NaN among the first `want` values).
+    pub fn headFellBack(m: *const Model) bool {
+        return m.cand_fell_back;
     }
 
     /// The prompt's logits on the host (after a fill's last chunk).
@@ -1914,6 +2010,13 @@ test "TF_DS_HEAD_ARGMAX: unset/empty/0 is off (stock plan, frames= unchanged), 1
     p.draft_experts = true;
     p.keep_grain = 256;
     try std.testing.expect(std.mem.endsWith(u8, try Model.planText(&nb, p), " r9700=shared draft_experts=r9700 keep_grain=256 head_argmax=check"));
+    p.head_sampled = true;
+    try std.testing.expect(std.mem.endsWith(u8, try Model.planText(&nb, p), " keep_grain=256 head_argmax=check head_sampled=1"));
+    try std.testing.expect(!try headSampledFrom(null));
+    try std.testing.expect(!try headSampledFrom(""));
+    try std.testing.expect(!try headSampledFrom("0"));
+    try std.testing.expect(try headSampledFrom("1"));
+    try std.testing.expectError(error.BadSetting, headSampledFrom("check"));
     // the ranks compare it (the plan), but a kept state holds no head output: sf-disk's namespace and chain seed stay
     // the same in every mode, so a pair that switches it keeps its prompt cache
     const a = std.testing.allocator;

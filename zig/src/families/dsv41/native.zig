@@ -361,6 +361,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NoCollective => "this build has no collectives transport for the ranks yet (HIP: w-link's TCP transport, model.Options.open_coll)",
         error.MissingKernel => "the kernel kit lacks a kernel this configuration reaches (the log names its id; EXL3's are w-exl3's exl3.* entries)",
         error.NoVerbsRdma => "TF_RDMA_DEVICES: the verbs RDMA ring is CUDA's; this build exchanges over its collectives transport",
+        error.NoHeadArgmaxKernel => "TF_DS_HEAD_ARGMAX needs the kit's glue.argmax_half and glue.head_merge, and this kit lacks them: unset it or deploy a kit built with them",
+        error.NoHeadTopkKernel => "TF_DS_HEAD_ARGMAX_SAMPLED needs the kit's aux.head_topk, and this kit lacks it: unset it or deploy a kit built with it",
         error.NoL2Prefetch => "TF_DS_L2_PREFETCH needs the kit's L2 prefetch kernel (CUDA: tf_ds_l2_prefetch_kernel; HIP: exl3.l2_prefetch), and this kit has none",
         error.GraphsNeedCapturableCollective => "TF_DS_GRAPHS=1 needs a collectives transport that runs inside graphs; this one does not: unset it",
         error.NoStructures => "structured output needs the checkpoint's tokenizer.json as a byte-level BPE vocabulary (the engine's log says why it was not read)",

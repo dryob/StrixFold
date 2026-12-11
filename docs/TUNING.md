@@ -41,6 +41,18 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
   must agree: the setting is in the handshake's plan text (`head_argmax=1|check`) and changes the verify frame's layout;
   the prompt cache (sf-disk) is kept across it. From orenaksakal/StrixFold (upstream's default is on; here it is off).
 
+  `HEAD_ARGMAX_SAMPLED=1` (with `HEAD_ARGMAX` 1 or check, off by default) does the same for sampled rows with
+  `top_k > 0`: each half sends its top `top_k + 8` candidates (at most 64), a fixed 528-byte row (a NaN flag, 64
+  (value, local id) pairs, padding); the host merges the two lists with the sampler's `before` order (larger value,
+  lower global id) and feeds `sampleRow` exactly the candidates it would have taken from the full row. A round that
+  mixes greedy and sampled streams sends the widest row's count for every row; a greedy row takes its first candidate.
+  The full gather stays for `top_k == 0` (the nucleus path), `top_k + 8 > 64`, grammar rows and the gates above. When
+  rank 0's half holds a NaN among a row's first `top_k + 8` values (where today's sampler lets it contaminate the list)
+  the round runs the full gather instead. With `HEAD_ARGMAX=check` every row's candidate set (bit-equal values and ids)
+  and draw is compared with the full row's. `tools/dsv41-hip/bench_sample.py` sends fixed-seed sampled requests
+  (temperature 0.6, top_k 40) and compares a server's replies byte for byte with a reference server while reporting
+  tok/s.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the
