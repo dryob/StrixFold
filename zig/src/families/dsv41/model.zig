@@ -80,7 +80,8 @@ pub fn chunkLen(start: usize, len: usize, replay: usize) usize {
 pub const frame_protocol = 7;
 
 /// TF_DS_HEAD_ARGMAX: the pair negotiates this setting in the handshake before reading verify frames. OFF keeps
-/// the old frame layout; 1 and check add a byte naming the agreed mode for each round.
+/// the old frame layout; 1 and check add a byte naming the agreed mode for each round. Check also requires
+/// the follower verdict protocol in lanes.zig.
 pub const HeadArgmax = enum { off, on, check };
 
 pub fn headArgmaxFrom(v: ?[]const u8) error{BadSetting}!HeadArgmax {
@@ -925,7 +926,7 @@ pub const Model = struct {
         const ha = switch (p.head_argmax) {
             .off => "",
             .on => " head_argmax=1",
-            .check => " head_argmax=check",
+            .check => " head_argmax=check head_ack=1",
         };
         return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
@@ -1948,7 +1949,7 @@ test "HEAD_ARGMAX: unset/empty/0 keeps the stock plan; 1 and check alter the han
     defer a.free(id_off);
     const seed_off = try di.seedText(a, parts);
     defer a.free(seed_off);
-    inline for (.{ .{ HeadArgmax.on, stock ++ " head_argmax=1" }, .{ HeadArgmax.check, stock ++ " head_argmax=check" } }) |c| {
+    inline for (.{ .{ HeadArgmax.on, stock ++ " head_argmax=1" }, .{ HeadArgmax.check, stock ++ " head_argmax=check head_ack=1" } }) |c| {
         p.head_argmax = c[0];
         parts.plan = try Model.planText(&nb, p);
         try std.testing.expectEqualStrings(c[1], parts.plan);

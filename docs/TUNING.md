@@ -39,9 +39,13 @@ Any sampled or grammar-constrained window keeps the entire round on the full-hea
 `ROUND_LOGITS_SHA=1` and `TRACE_ROUNDS=2` also force full logits in mode `1`; `TRACE_ROUNDS=1` does not.
 
 `HEAD_ARGMAX=check` runs both gathers for eligible greedy windows, including with full-logit diagnostics. Both ranks
-compare every merged id against their full-head result. `HeadArgmaxMismatch` names the rank, row and two ids and
-fails the round and the pair. Unset, empty or `0` is OFF: no new records, verify-frame bytes or plan token. Both ranks
-must agree on the setting before the first frame. Changing only the mode on the same build/kit does not change the
+compare every merged id against their full-head result. Rank 0 waits for rank 1's verdict for that verify or redo
+step, including the final round, before reading or publishing tokens. Rank 0 reads the verdict with a 30-second
+deadline after its local verify succeeds or requests a redo. A mismatch, other negative verdict, malformed frame,
+disconnect or timeout fails the round and the pair. The rank that detects a mismatch logs the row and both ids.
+Check mode negotiates `head_ack=1`, so an older check rank is refused at the handshake. OFF (`HEAD_ARGMAX` unset,
+empty or `0`) adds no records, verify-frame bytes or plan token. Both ranks must agree on the setting before the
+first frame. Changing only the mode on the same build/kit does not change the
 sf-disk namespace or chain seed; a different deployment or kit manifest can still invalidate the cache. Enabled
 modes need the `glue.argmax_half` and `glue.head_merge` kit entries.
 
