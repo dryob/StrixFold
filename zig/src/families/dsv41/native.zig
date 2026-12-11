@@ -26,6 +26,9 @@
 //!   TF_DS_R9700_REPORT=N                        a measurement (each rank its own; unset: off): rank 0 logs the
 //!                                               offload's report (by request class and rows) every N replies, and
 //!                                               each rank its drafter passes' times with it (rank 1: every N passes)
+//!   TF_DS_DRAFT_PREFETCH=1                      a measurement (each rank its own; unset: off): with
+//!                                               TF_DS_DRAFT_EXPERTS=r9700 and TF_DS_L2_PREFETCH=1, a drafter stage's
+//!                                               wait for the helper prefetches the next stage's first weights
 //!   TF_DS_DRAFT_EXPERTS=r9700                   HIP, two ranks, with TF_DS_R9700=shared and drafts (every rank alike):
 //!                                               the drafter blocks' experts are not loaded and run on the R9700
 //!                                               helper (draft.zig moeRemote); no drafts while it is not usable

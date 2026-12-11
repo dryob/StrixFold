@@ -28,6 +28,7 @@ const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
 const r9700 = @import("r9700.zig");
+const ops_mod = @import("ops.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 
 const Engine = prompt.Engine;
@@ -248,6 +249,9 @@ pub const Drafter = struct {
     arows: u64,
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
+    // TF_DS_DRAFT_PREFETCH=1 (a measurement; Model sets it): while a stage waits for the helper, the next stage's first
+    // weights are touched into the memory-side cache (prefetchNext)
+    prefetch: bool = false,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
     streams: usize = 0,
     steps: usize = 0,
@@ -276,6 +280,7 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.graphs = null;
+        dr.prefetch = false;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
@@ -712,13 +717,14 @@ pub const Drafter = struct {
 
     /// TF_DS_DRAFT_EXPERTS=r9700: stage j's ffn mix and its MoE on the helper, ordered so that the helper starts as
     /// early as its input exists and this rank works while it computes. The mix is hc_pre2's with the post alone and
-    /// the split finish (hc_dots' four launches, as a round's mixes with a side stream: the same bits as the fused
-    /// two), all on this stream:
+    /// the split finish (hc_dots' four launches, the kernels a round's mixes run with a side stream), all on this
+    /// stream, the same on both ranks:
     ///   1. the post of the attention gather into the streams, and their collapse + RMSNorm: x, the MoE's input rows;
     ///   2. rank 0: x's first rows to the helper (remoteSend);
     ///   3. while the helper computes: this rank's part of the MoE gather zeroed, the mixes' dots of the posted streams
-    ///      and the Sinkhorn (pre_out, post and comb: the next mix reads them, the MoE reads none), and in the first
-    ///      stage the Markov loop's first bias rows (they read the streams' last tokens alone);
+    ///      and the Sinkhorn (pre_out, post and comb: the next mix reads them, the MoE reads none), in the first
+    ///      stage the Markov loop's first bias rows (they read the streams' last tokens alone), and with `prefetch`
+    ///      the next stage's first weights touched into the memory-side cache;
     ///   4. rank 0: the reply added, then any rows past the first request (remoteFinish).
     /// Rank 1 issues 1 and 3 (the same streams and mix state on both ranks; its part stays zeros). Returns the streams.
     fn ffnRemote(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, lay: weights.Layer, pre_out: u64, j: usize, N: usize, R: usize, ts: usize, bias: bool, probe: ?Probe) !u64 {
@@ -731,8 +737,40 @@ pub const Drafter = struct {
         try prompt.fill(e, e.sendOf(dr.pm, dr.gm, R * d * 4), 0, R * d * 4);
         try tri_hc.hcPre2Mixes(e.t, src, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], pre_out, dr.post, dr.comb, dr.part, c.eps, c.hc_eps, c.hc_iters, R, d);
         if (bias) try dr.mk.biasFirst(e.t, dr.out, ts, N, dr.msc);
+        if (dr.prefetch) try dr.prefetchNext(e, j);
         try dr.remoteFinish(e, j, R);
         return src;
+    }
+
+    /// A paced L2 prefetch launch's most bytes (round.zig's prefetch_budget: the served launches move at most 16 MiB).
+    const prefetch_budget: u64 = 16 << 20;
+
+    /// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits).
+    fn wordsOf(l: weights.Linear) [2]u64 {
+        return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
+    }
+
+    /// The weights stage j + 1 reads first, touched into the memory-side cache on the pass's stream (ops.l2Prefetch:
+    /// plain loads, it writes nothing), in the order they are read and up to prefetch_budget bytes: its attention mix's
+    /// weights, then wq_a, wkv and wq_b. Launched last in stage j's wait for the helper, when this rank's memory is
+    /// idle, so the next stage's linears find them there (the rounds' paced prefetch does the same behind each
+    /// launch, on a stream of its own). Nothing after the last stage: the head's words are far more than the cache.
+    fn prefetchNext(dr: *const Drafter, e: *const Engine, j: usize) !void {
+        if (j + 1 >= dr.ds.blocks.len) return;
+        const nx = dr.ds.blocks[j + 1];
+        const ranges = [_][2]u64{ .{ nx.hc_attn[0], 24 * @as(u64, e.c.hc) * e.c.hidden * 4 }, wordsOf(nx.wq_a), wordsOf(nx.wkv), wordsOf(nx.wq_b) };
+        var a: ops_mod.Prefetch = .{};
+        var left: u64 = prefetch_budget;
+        for (ranges) |r| {
+            if (r[0] == 0 or r[1] == 0 or left == 0) continue;
+            const take = @min(r[1], left);
+            a.ptr[@intCast(a.n)] = r[0];
+            a.bytes[@intCast(a.n)] = take;
+            a.n += 1;
+            left -= take;
+        }
+        if (a.n == 0) return;
+        try e.ops.l2Prefetch(e.s, a);
     }
 
     /// Model.moe(lay, x, topk) of a pass's rows: the gate's chunk sums (rowmm_gate; past decode_rows rows the gate's fp32

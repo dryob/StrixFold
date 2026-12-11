@@ -380,6 +380,7 @@ pub const R9700 = struct {
 };
 
 test "harvest: the kernels' counters go to the class whose requests ran since the last one, sums by difference, maxima read and cleared" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // (R9700 holds kit kernels: a HIP build's type)
     var st = std.mem.zeroes(State);
     var r: R9700 = undefined;
     r.state = &st;

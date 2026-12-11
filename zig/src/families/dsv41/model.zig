@@ -662,6 +662,13 @@ pub const Model = struct {
         if (o.drafts) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
+            // TF_DS_DRAFT_PREFETCH=1 (a measurement, each rank its own: it writes nothing, so the ranks need not agree;
+            // unset: off) with TF_DS_DRAFT_EXPERTS=r9700 and the paced L2 prefetch: a stage's wait for the helper also
+            // touches the next stage's first weights into the memory-side cache (draft.zig prefetchNext)
+            if (weights.draft_experts_r9700 and o.prefetch) if (std.c.getenv("TF_DS_DRAFT_PREFETCH")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+                m.dr.?.prefetch = true;
+                std.log.info("dsv41: TF_DS_DRAFT_PREFETCH=1: a drafter stage's wait for the helper prefetches the next stage's first weights (a measurement)", .{});
+            };
             if (o.graphs) {
                 m.pgraphs = draft.PassGraphs.init(gpa);
                 m.dr.?.graphs = &m.pgraphs.?;
