@@ -57,6 +57,7 @@ pub const Engine = struct {
                 .plain_guard = cfg.plain_guard,
                 .node_probabilities = cfg.node_probabilities,
                 .batch_rows = cfg.batch_rows,
+                .copy_no_head = cfg.copy_no_head,
             },
         };
     }

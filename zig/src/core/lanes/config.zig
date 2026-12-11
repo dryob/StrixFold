@@ -60,6 +60,9 @@ pub const Config = struct {
     // the round loop learns nothing from the clock: the depth rule's costs, a shared round's overhead and the planner's
     // prices stay what the tables and defaults say, so a request's widths depend on its tokens only (repeatable runs)
     frozen_timing: bool = false,
+    // no head pass before a copy window: a stream with a copy ahead asks the head for 0 drafts, not 1 (the copy's
+    // window drops them anyway). Drafts only: replies are unchanged (TF_LANES_COPY_NO_HEAD=1; off by default)
+    copy_no_head: bool = false,
     depth_prior: []f64,
     family_costs: Table,
     shared_costs: Table,
