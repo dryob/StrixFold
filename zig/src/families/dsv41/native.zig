@@ -23,6 +23,9 @@
 //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
 //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT
 //!   TF_DS_FIX_K=K                               a measurement: every drafted stream verifies K drafts a round
+//!   TF_DS_R9700_REPORT=N                        a measurement (each rank its own; unset: off): rank 0 logs the
+//!                                               offload's report (by request class and rows) every N replies, and
+//!                                               each rank its drafter passes' times with it (rank 1: every N passes)
 //!   TF_DS_DRAFT_EXPERTS=r9700                   HIP, two ranks, with TF_DS_R9700=shared and drafts (every rank alike):
 //!                                               the drafter blocks' experts are not loaded and run on the R9700
 //!                                               helper (draft.zig moeRemote); no drafts while it is not usable

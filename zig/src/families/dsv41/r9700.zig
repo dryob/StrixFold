@@ -8,6 +8,9 @@
 //! the round with R9700Failed. The fallback is lanes.zig's: the breaker trips (`tripped`), rank 0 tells rank 1 (a redo
 //! frame) and both run that round again without the offload, as every round after it (a decode round leaves the same
 //! state when it runs twice: TF_DS_ROUND_TWICE's test).
+//! The report (the log's "r9700:" lines: at a trip, when the model closes, and every TF_DS_R9700_REPORT replies) is
+//! split by what a request was for (Class): the kernels count every request alike in State, whose layout is the
+//! kit's, so the host takes the counters' change after each round and after each drafter pass (harvest).
 const std = @import("std");
 const gpu = @import("gpu");
 
@@ -109,6 +112,37 @@ pub fn fits(rows: usize) bool {
     return rows <= rows_cap;
 }
 
+/// TF_DS_R9700_REPORT (each rank its own): the number, null when unset, empty or 0 (the default: off).
+pub fn reportSetting() error{BadSetting}!?u64 {
+    const v = std.c.getenv("TF_DS_R9700_REPORT") orelse return null;
+    if (std.mem.span(v).len == 0) return null;
+    const n = std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting;
+    return if (n == 0) null else n;
+}
+
+/// What a request was for, in the report: a decode round's shared-expert layers, or a drafter pass's stages
+/// (TF_DS_DRAFT_EXPERTS=r9700: layers 40 and up).
+pub const Class = enum(u1) { shared, drafter };
+const class_names = [_][]const u8{ "shared-expert layers", "drafter stages" };
+
+/// One class's counters on the host, in wall-clock ticks as State's: replies, those whose exposed wait passed the
+/// soft bound, the exposed wait (the await's own wait) and the time from the publish to the reply seen, each as a sum
+/// and a maximum, and the same by the request's rows (index rows - 1) with the replies not yet there at the await.
+pub const Counters = struct {
+    ok: u64 = 0,
+    late: u64 = 0,
+    wait_sum: u64 = 0,
+    wait_max: u64 = 0,
+    total_sum: u64 = 0,
+    total_max: u64 = 0,
+    n_r: [rows_max]u64 = @splat(0),
+    wait_r: [rows_max]u64 = @splat(0),
+    waitmax_r: [rows_max]u64 = @splat(0),
+    total_r: [rows_max]u64 = @splat(0),
+    totalmax_r: [rows_max]u64 = @splat(0),
+    waited_r: [rows_max]u64 = @splat(0),
+};
+
 /// r9700.hip's reasons for the sticky `failed` (State.reason).
 const reason_names = [_][]const u8{ "?", "slab header", "a request still outstanding", "deadline", "another helper epoch", "done past seq", "helper status", "rows", "a reply row is not finite" };
 
@@ -126,6 +160,11 @@ pub const R9700 = struct {
     logged_ok: u64 = 0,
     told: bool = false,
     stale_ns: u64 = 1_500_000_000,
+    // the report's split (harvest): State's sums as the last harvest read them, and each class's counters
+    seen: Counters = .{},
+    by: [2]Counters = .{ .{}, .{} },
+    report_every: u64 = 20000, // TF_DS_R9700_REPORT: replies between two reports while serving
+    reports: u64 = 0, // reports logged so far (model.zig adds its draft-pass lines to each)
 
     fn word(comptime T: type, map: []const u8, at: usize) T {
         return @atomicLoad(T, @as(*const T, @ptrCast(@alignCast(map.ptr + at))), .acquire);
@@ -181,11 +220,16 @@ pub const R9700 = struct {
         const stale_ms: u64 = if (std.c.getenv("TF_DS_R9700_STALE_MS")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting else 1500;
         if (stale_ms == 0) return error.BadSetting;
         std.log.info("dsv41: TF_DS_R9700=shared: rounds of up to {d} rows are offloaded; a heartbeat older than {d} ms ends the offload", .{ rows_cap, stale_ms });
-        return .{ .stale_ns = stale_ms * std.time.ns_per_ms, .map = map, .slab = slab, .slab_dev = try slab.device(), .state_buf = state_buf, .state = st, .state_dev = try state_buf.device(), .send = send, .wait = wait, .deadline_ticks = ticks(wall_clock_hz, deadline_us), .hz = wall_clock_hz };
+        // TF_DS_R9700_REPORT=N (rank 0's own; unset, empty or 0: 20000, as before): the report is logged every N
+        // replies while serving, besides at a trip and when the model closes
+        const every: u64 = (try reportSetting()) orelse 20000;
+        if (every != 20000) std.log.info("dsv41: TF_DS_R9700_REPORT={d}: the offload's report is logged every {d} replies", .{ every, every });
+        return .{ .report_every = every, .stale_ns = stale_ms * std.time.ns_per_ms, .map = map, .slab = slab, .slab_dev = try slab.device(), .state_buf = state_buf, .state = st, .state_dev = try state_buf.device(), .send = send, .wait = wait, .deadline_ticks = ticks(wall_clock_hz, deadline_us), .hz = wall_clock_hz };
     }
 
     pub fn close(r: *R9700) void {
-        r.report(true);
+        r.harvest(.shared); // (nothing is left when the last round and pass were harvested)
+        _ = r.report(true);
         r.state_buf.free();
         r.slab.free();
         std.posix.munmap(r.map);
@@ -207,28 +251,81 @@ pub const R9700 = struct {
         return @as(f64, @floatFromInt(ticks)) * 1e6 / @as(f64, @floatFromInt(r.hz));
     }
 
-    fn report(r: *R9700, final: bool) void {
+    /// The counters' change since the last harvest goes to `class`. Called with the stream synchronized (no kernel of
+    /// this rank is running), after a round and after a drafter pass: everything sent in between was that one's. Sums
+    /// are taken by difference; State's maxima are read and cleared (this rank's own words: the kernels only raise
+    /// them), so each class keeps its own.
+    pub fn harvest(r: *R9700, class: Class) void {
+        const st = r.state;
+        if (@atomicLoad(u64, &st.ok, .acquire) == r.seen.ok) return; // no reply since the last one
+        const c = &r.by[@intFromEnum(class)];
+        inline for (.{ "ok", "late", "wait_sum", "total_sum" }) |f| {
+            const now = @atomicLoad(u64, &@field(st, f), .acquire);
+            @field(c, f) += now -% @field(r.seen, f);
+            @field(r.seen, f) = now;
+        }
+        inline for (.{ "wait_max", "total_max" }) |f| {
+            const now = @atomicLoad(u64, &@field(st, f), .acquire);
+            if (now > @field(c, f)) @field(c, f) = now;
+            if (now != 0) @atomicStore(u64, &@field(st, f), 0, .release);
+        }
+        for (0..rows_max) |k| {
+            inline for (.{ "n_r", "wait_r", "total_r", "waited_r" }) |f| {
+                const now = @atomicLoad(u64, &@field(st, f)[k], .acquire);
+                @field(c, f)[k] += now -% @field(r.seen, f)[k];
+                @field(r.seen, f)[k] = now;
+            }
+            inline for (.{ "waitmax_r", "totalmax_r" }) |f| {
+                const now = @atomicLoad(u64, &@field(st, f)[k], .acquire);
+                if (now > @field(c, f)[k]) @field(c, f)[k] = now;
+                if (now != 0) @atomicStore(u64, &@field(st, f)[k], 0, .release);
+            }
+        }
+    }
+
+    /// The report, when one is due (`final`: whatever was counted; else every report_every replies): the line of all
+    /// requests as before, then each class's own and its lines by the request's rows. True when it was logged.
+    pub fn report(r: *R9700, final: bool) bool {
         const st = r.state;
         const ok = @atomicLoad(u64, &st.ok, .acquire);
-        if (ok == 0 or (!final and ok - r.logged_ok < 20000)) return;
+        if (ok == 0 or (!final and ok - r.logged_ok < r.report_every)) return false;
         r.logged_ok = ok;
-        const n: f64 = @floatFromInt(ok);
-        std.log.info("r9700: sent {d} ok {d} late {d}; exposed wait mean {d:.2} us max {d:.1} us; publish-to-seen mean {d:.1} us max {d:.1} us", .{
-            @atomicLoad(u64, &st.sent, .acquire),            ok,                                                    @atomicLoad(u64, &st.late, .acquire),
-            r.us(@atomicLoad(u64, &st.wait_sum, .acquire)) / n, r.us(@atomicLoad(u64, &st.wait_max, .acquire)),
-            r.us(@atomicLoad(u64, &st.total_sum, .acquire)) / n, r.us(@atomicLoad(u64, &st.total_max, .acquire)),
-        });
-        // by the round's row count: how often the reply was not yet there when the routed experts were done
-        for (0..rows_max) |k| {
-            const c = @atomicLoad(u64, &st.n_r[k], .acquire);
-            if (c == 0) continue;
-            const cf: f64 = @floatFromInt(c);
-            std.log.info("r9700: rows {d}: {d} replies, {d} not yet there at the await; exposed wait mean {d:.2} us max {d:.1} us; publish-to-seen mean {d:.1} us max {d:.1} us", .{
-                k + 1,                                                 c,                                                  @atomicLoad(u64, &st.waited_r[k], .acquire),
-                r.us(@atomicLoad(u64, &st.wait_r[k], .acquire)) / cf,  r.us(@atomicLoad(u64, &st.waitmax_r[k], .acquire)),
-                r.us(@atomicLoad(u64, &st.total_r[k], .acquire)) / cf, r.us(@atomicLoad(u64, &st.totalmax_r[k], .acquire)),
-            });
+        r.reports += 1;
+        var all: Counters = .{};
+        for (r.by) |c| {
+            all.ok += c.ok;
+            all.late += c.late;
+            all.wait_sum += c.wait_sum;
+            all.total_sum += c.total_sum;
+            all.wait_max = @max(all.wait_max, c.wait_max);
+            all.total_max = @max(all.total_max, c.total_max);
         }
+        const n: f64 = @floatFromInt(@max(all.ok, 1));
+        std.log.info("r9700: sent {d} ok {d} late {d}; exposed wait mean {d:.2} us max {d:.1} us; publish-to-seen mean {d:.1} us max {d:.1} us", .{
+            @atomicLoad(u64, &st.sent, .acquire), ok,                    all.late,
+            r.us(all.wait_sum) / n,               r.us(all.wait_max),
+            r.us(all.total_sum) / n,              r.us(all.total_max),
+        });
+        for (r.by, class_names) |c, name| {
+            if (c.ok == 0) continue;
+            const cn: f64 = @floatFromInt(c.ok);
+            std.log.info("r9700: {s}: {d} replies, {d} late; exposed wait mean {d:.2} us max {d:.1} us; publish-to-seen mean {d:.1} us max {d:.1} us", .{
+                name,                     c.ok,               c.late,
+                r.us(c.wait_sum) / cn,    r.us(c.wait_max),
+                r.us(c.total_sum) / cn,   r.us(c.total_max),
+            });
+            // by the request's rows: how often the reply was not yet there when the rank's own work was done
+            for (0..rows_max) |k| {
+                if (c.n_r[k] == 0) continue;
+                const cf: f64 = @floatFromInt(c.n_r[k]);
+                std.log.info("r9700: {s}, rows {d}: {d} replies, {d} not yet there at the await; exposed wait mean {d:.2} us max {d:.1} us; publish-to-seen mean {d:.1} us max {d:.1} us", .{
+                    name,                     k + 1,                   c.n_r[k],                c.waited_r[k],
+                    r.us(c.wait_r[k]) / cf,   r.us(c.waitmax_r[k]),
+                    r.us(c.total_r[k]) / cf,  r.us(c.totalmax_r[k]),
+                });
+            }
+        }
+        return true;
     }
 
     /// Before a round is sent: the helper's heartbeat (CLOCK_MONOTONIC ns, written every ms while idle and after each
@@ -262,7 +359,7 @@ pub const R9700 = struct {
         const why = @atomicLoad(u32, &r.state.reason, .acquire);
         if (!r.told) {
             r.told = true;
-            r.report(true);
+            _ = r.report(true);
         }
         return reason_names[@min(why, reason_names.len - 1)];
     }
@@ -274,10 +371,79 @@ pub const R9700 = struct {
                 r.told = true;
                 const why = @atomicLoad(u32, &r.state.reason, .acquire);
                 std.log.warn("r9700: the offload failed ({s}) after {d} requests: the round runs again without it; the offload is off until it is re-armed or the pair restarts", .{ reason_names[@min(why, reason_names.len - 1)], @atomicLoad(u64, &r.state.sent, .acquire) });
-                r.report(true);
+                _ = r.report(true);
             }
             return error.R9700Failed;
         }
-        r.report(false);
+        _ = r.report(false);
     }
 };
+
+test "harvest: the kernels' counters go to the class whose requests ran since the last one, sums by difference, maxima read and cleared" {
+    var st = std.mem.zeroes(State);
+    var r: R9700 = undefined;
+    r.state = &st;
+    r.seen = .{};
+    r.by = .{ .{}, .{} };
+    r.hz = 100_000_000;
+    r.logged_ok = 0;
+    r.reports = 0;
+    r.report_every = 20000;
+    // a round of 40 one-row requests
+    st.sent = 40;
+    st.ok = 40;
+    st.wait_sum = 400;
+    st.wait_max = 30;
+    st.total_sum = 8000;
+    st.total_max = 900;
+    st.n_r[0] = 40;
+    st.wait_r[0] = 400;
+    st.waitmax_r[0] = 30;
+    st.total_r[0] = 8000;
+    st.totalmax_r[0] = 900;
+    st.waited_r[0] = 2;
+    r.harvest(.shared);
+    try std.testing.expectEqual(@as(u64, 40), r.by[0].ok);
+    try std.testing.expectEqual(@as(u64, 30), r.by[0].wait_max);
+    try std.testing.expectEqual(@as(u64, 0), r.by[1].ok);
+    try std.testing.expectEqual(@as(u64, 0), st.wait_max); // cleared: the next class's maxima are its own
+    try std.testing.expectEqual(@as(u64, 0), st.totalmax_r[0]);
+    // a pass of three five-row requests, slower than any of the round's
+    st.sent += 3;
+    st.ok += 3;
+    st.late += 3;
+    st.wait_sum += 1500;
+    st.wait_max = 700;
+    st.total_sum += 2100;
+    st.total_max = 800;
+    st.n_r[4] = 3;
+    st.wait_r[4] = 1500;
+    st.waitmax_r[4] = 700;
+    st.total_r[4] = 2100;
+    st.totalmax_r[4] = 800;
+    st.waited_r[4] = 3;
+    r.harvest(.drafter);
+    r.harvest(.shared); // nothing new: nothing moves
+    try std.testing.expectEqual(@as(u64, 40), r.by[0].ok);
+    try std.testing.expectEqual(@as(u64, 400), r.by[0].wait_sum);
+    try std.testing.expectEqual(@as(u64, 900), r.by[0].total_max);
+    try std.testing.expectEqual(@as(u64, 40), r.by[0].n_r[0]);
+    try std.testing.expectEqual(@as(u64, 0), r.by[0].n_r[4]);
+    try std.testing.expectEqual(@as(u64, 3), r.by[1].ok);
+    try std.testing.expectEqual(@as(u64, 3), r.by[1].late);
+    try std.testing.expectEqual(@as(u64, 1500), r.by[1].wait_sum);
+    try std.testing.expectEqual(@as(u64, 700), r.by[1].wait_max);
+    try std.testing.expectEqual(@as(u64, 800), r.by[1].total_max);
+    try std.testing.expectEqual(@as(u64, 3), r.by[1].n_r[4]);
+    try std.testing.expectEqual(@as(u64, 3), r.by[1].waited_r[4]);
+    try std.testing.expectEqual(@as(u64, 700), r.by[1].waitmax_r[4]);
+    try std.testing.expectEqual(@as(u64, 0), r.by[1].n_r[0]);
+    // a report is due at once when final, and every report_every replies otherwise
+    try std.testing.expect(!r.report(false));
+    try std.testing.expect(r.report(true));
+    try std.testing.expectEqual(@as(u64, 1), r.reports);
+    r.report_every = 2;
+    try std.testing.expect(!r.report(false));
+    st.ok += 2;
+    try std.testing.expect(r.report(false));
+}

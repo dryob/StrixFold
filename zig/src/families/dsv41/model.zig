@@ -278,6 +278,15 @@ pub const Model = struct {
     clk_rounds: u64 = 0,
     t_forward: u64 = 0,
     t_absorb: u64 = 0,
+    // the drafter passes' wall time on this rank (Model.pass: its uploads, launches, wait and read), by the pass's
+    // streams (index streams - 1): how many, their ns summed and the longest. Logged by reportPasses
+    pass_n: [max_streams]u64 = @splat(0),
+    pass_ns: [max_streams]u64 = @splat(0),
+    pass_max: [max_streams]u64 = @splat(0),
+    pass_count: u64 = 0,
+    pass_logged: u64 = 0, // pass_count at the last report
+    pass_every: u64 = 0, // TF_DS_R9700_REPORT on a rank without the offload: passes between two reports (0: none)
+    r9_reports: u64 = 0, // the offload's reports this rank added its pass lines to
     // sf-disk's identity (disk.zig): the handshake's plan text and the inputs beyond the bundle
     plan_text: []const u8 = "",
     kit_dir: []const u8 = "",
@@ -368,6 +377,15 @@ pub const Model = struct {
         m.t_enqueue = 0;
         m.t_forward = 0;
         m.t_absorb = 0;
+        m.pass_n = @splat(0);
+        m.pass_ns = @splat(0);
+        m.pass_max = @splat(0);
+        m.pass_count = 0;
+        m.pass_logged = 0;
+        m.r9_reports = 0;
+        // TF_DS_R9700_REPORT=N (each rank its own; unset: off here): a rank logs its drafter passes' times every N
+        // passes; rank 0 with the offload logs them with each of the offload's reports instead (r9700.zig: every N replies)
+        m.pass_every = (try r9700.reportSetting()) orelse 0;
         m.clk_ph = @splat(0);
         m.clk_cnt = @splat(0);
         m.clk_rounds = 0;
@@ -724,6 +742,7 @@ pub const Model = struct {
             m.gpa.destroy(t);
         }
         if (m.r9) |*x| x.close();
+        m.reportPasses();
         m.rd.dropSide(&m.eng);
         m.rd.dropPrefetch();
         if (m.aio) |x| x.deinit();
@@ -1520,7 +1539,10 @@ pub const Model = struct {
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
-        // Tier S: a missed or refused offload refuses the round here too (R9700Failed: lanes.zig runs it again)
+        // Tier S: the requests since the last drafter pass were this round's (the report's split by class), then a
+        // missed or refused offload refuses the round here too (R9700Failed: lanes.zig runs it again)
+        if (m.r9) |*x| x.harvest(.shared);
+        defer m.passLinesWithReport();
         if (r9700.active()) if (m.r9) |*x| try x.check();
         if (m.prof) m.t_absorb = m.now() - t1;
     }
@@ -1639,8 +1661,43 @@ pub const Model = struct {
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
+        const t0 = m.now();
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, keys, null);
-        try m.coll.check(); // (the pass read its drafts back: the stream is synchronized)
+        m.passTimed(tokens.len, m.now() - t0);
+        // (the pass read its drafts back: the stream is synchronized) the requests since the round were this pass's
+        if (m.r9) |*x| x.harvest(.drafter);
+        try m.coll.check();
+    }
+
+    /// A drafter pass of `streams` streams took `ns` on this rank (the pass timer).
+    fn passTimed(m: *Model, streams: usize, ns: u64) void {
+        if (streams == 0 or streams > max_streams) return;
+        const k = streams - 1;
+        m.pass_n[k] += 1;
+        m.pass_ns[k] += ns;
+        m.pass_max[k] = @max(m.pass_max[k], ns);
+        m.pass_count += 1;
+        if (m.r9 == null and m.pass_every != 0 and m.pass_count - m.pass_logged >= m.pass_every) m.reportPasses();
+    }
+
+    /// Rank 0 with the offload: the pass lines after each report the offload logged (a trip's, or every
+    /// TF_DS_R9700_REPORT replies), so one report holds both.
+    fn passLinesWithReport(m: *Model) void {
+        const r = if (m.r9) |*x| x else return;
+        if (r.reports == m.r9_reports) return;
+        m.r9_reports = r.reports;
+        m.reportPasses();
+    }
+
+    /// The drafter passes so far, by streams: how many, their mean and longest wall time on this rank (the same
+    /// measure with the drafter's experts here or on the helper, so two arms compare). Nothing without a new pass.
+    pub fn reportPasses(m: *Model) void {
+        if (m.pass_count == m.pass_logged) return;
+        m.pass_logged = m.pass_count;
+        for (m.pass_n, m.pass_ns, m.pass_max, 1..) |n, ns, most, streams| {
+            if (n == 0) continue;
+            std.log.info("dsv41: rank {d} draft passes, {d} stream{s}: {d} passes, mean {d:.3} ms max {d:.3} ms", .{ m.rank, streams, if (streams == 1) "" else "s", n, @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(n)) / 1e6, @as(f64, @floatFromInt(most)) / 1e6 });
+        }
     }
 };
 
