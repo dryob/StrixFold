@@ -14,23 +14,51 @@ const Allocator = std.mem.Allocator;
 const posix = std.posix;
 
 var stop_requested: std.atomic.Value(bool) = .init(false);
+const shutdown_grace_s = 5;
 
 fn onStop(_: posix.SIG) callconv(.c) void {
     stop_requested.store(true, .release);
 }
 
-/// SIGTERM and SIGINT stop the server cleanly; SIGHUP rereads the key file; SIGPIPE is ignored, as Python ignores it.
-pub fn installSignals(keys: bool) void {
+/// Install once in the process entry point, before model loading. The watchdog
+/// stays armed through the caller's engine close and final process exit.
+pub fn installSignals() !void {
+    const watchdog = try std.Thread.spawn(.{}, watchShutdown, .{});
+    watchdog.detach();
     const stop: posix.Sigaction = .{ .handler = .{ .handler = onStop }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.TERM, &stop, null);
     posix.sigaction(.INT, &stop, null);
     const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.PIPE, &ignore, null);
-    if (keys) auth.installHangup();
 }
 
 pub fn stopping() bool {
     return stop_requested.load(.acquire);
+}
+
+fn watchShutdown() void {
+    // Do not use the server, its IO, a libc exit handler or a logger here:
+    // any of them may have gone away or hold the lock that stalled shutdown.
+    const tick: std.c.timespec = .{ .sec = 0, .nsec = 25 * std.time.ns_per_ms };
+    while (!stopping()) _ = std.c.nanosleep(&tick, null);
+    const deadline = monotonicNs() + shutdown_grace_s * std.time.ns_per_s;
+    while (true) {
+        const ns = deadline - monotonicNs();
+        if (ns <= 0) break;
+        const remaining: std.c.timespec = .{
+            .sec = @intCast(@divTrunc(ns, std.time.ns_per_s)),
+            .nsec = @intCast(@rem(ns, std.time.ns_per_s)),
+        };
+        _ = std.c.nanosleep(&remaining, null);
+    }
+    std.c._exit(1);
+}
+
+fn monotonicNs() i64 {
+    var now: std.c.timespec = undefined;
+    // CLOCK_MONOTONIC is supported on the native server's Linux and macOS hosts.
+    _ = std.c.clock_gettime(.MONOTONIC, &now);
+    return @as(i64, now.sec) * std.time.ns_per_s + now.nsec;
 }
 
 /// The hard limit macOS reads as unlimited.
@@ -81,6 +109,7 @@ fn env(s: Setup, name: []const u8) ?[]const u8 {
 
 /// Serves until a stop signal; the process exit status.
 pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+    if (stopping()) return 0;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -145,7 +174,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         log_time.print("tensorfold: cannot listen on {s}:{d} ({s})\n", .{ args.host, args.port, @errorName(e) });
         return 1;
     };
-    installSignals(store.enabled());
+    if (store.enabled()) auth.installHangup();
     const port = lis.port();
     if (s.on_listen) |f| f(port);
     const window = srv.info.context_window;
@@ -163,13 +192,12 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     var ticker: live.Ticker = .{ .engine = s.engine };
     const drawing = live.wanted(io, if (env(s, "TENSORFOLD_NO_LIVE")) |v| std.mem.eql(u8, v, "1") else false);
     if (drawing) ticker.start();
-    const accept = std.Thread.spawn(.{}, server_mod.Server.serve, .{ srv, lis, &stop_requested }) catch return 1;
-    accept.join();
+    srv.serve(lis, &stop_requested);
+    stop_requested.store(true, .release);
     lis.close();
+    srv.stopConnections();
     if (drawing) ticker.finish();
-    var waited: u32 = 0;
-    while (srv.open_connections.load(.acquire) > 0 and waited < 40) : (waited += 1) std.Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
-    if (srv.open_connections.load(.acquire) > 0) std.process.exit(0); // replies still open: end without freeing what they read
+    while (srv.open_connections.load(.acquire) > 0) std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
     return 0;
 }
 
