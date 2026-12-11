@@ -190,6 +190,12 @@ pub const Engine = struct {
         return e.c.top_k + 1;
     }
 
+    fn shareSplitIndexer(e: *const Engine, flag: ?[]const u8, zip: bool, phase_timer: bool) bool {
+        // Only the HIP TP2 zipped path is audited. Its indexer mixes Tri and Ops launches on one FIFO.
+        return gpu.backend == .hip and e.world == 2 and zip and !phase_timer and
+            e.s.handle == e.t.stream.handle and std.mem.eql(u8, flag orelse "", "1");
+    }
+
     /// A sequence's window ring for one layer: bf16 [window + RING_EXTRA, head_dim].
     pub fn ringBytes(e: *const Engine) usize {
         return (e.c.window + ring_extra) * e.c.head_dim * 2;
@@ -349,11 +355,30 @@ pub const Chunk = struct {
     }
 
     pub fn init(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !Chunk {
-        return initWithBlasWorkspace(e, a, cap, tokens, null);
+        return initWithScratch(e, a, cap, tokens, .{});
     }
 
-    /// A split second half can reuse the first half's BLAS workspace; Model opens BLAS on the first half only.
-    pub fn initWithBlasWorkspace(e: *const Engine, a: *Arena, cap: usize, tokens: usize, first_blas_ws: ?u64) !Chunk {
+    /// A nonzero cap is the second half of Model.fillSplit; `first` came from the same engine and arena.
+    pub fn initSplitHalf(e: *const Engine, a: *Arena, cap: usize, tokens: usize, first: *const Chunk, share_blas: bool, zip: bool, phase_timer: bool) !?Chunk {
+        if (cap == 0) return null;
+        const flag = if (std.c.getenv("TF_DS_PREFILL_SHARE_INDEXER")) |v| std.mem.span(v) else null;
+        return try initWithScratch(e, a, cap, tokens, ScratchBorrow.split(e, first, share_blas, flag, zip, phase_timer));
+    }
+
+    const ScratchBorrow = struct {
+        blas_ws: ?u64 = null,
+        indexer: ?*const Chunk = null,
+
+        fn split(e: *const Engine, first: *const Chunk, share_blas: bool, indexer_flag: ?[]const u8, zip: bool, phase_timer: bool) ScratchBorrow {
+            return .{
+                // Model opens BLAS on the first half only, regardless of the indexer mode.
+                .blas_ws = if (share_blas) first.blas_ws else null,
+                .indexer = if (e.shareSplitIndexer(indexer_flag, zip, phase_timer)) first else null,
+            };
+        }
+    };
+
+    fn initWithScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize, borrow: ScratchBorrow) !Chunk {
         const c = e.c;
         const d = c.hidden;
         const hc = c.hc;
@@ -450,32 +475,13 @@ pub const Chunk = struct {
             ch.iw = try a.take(cap * c.index_heads * 2);
             ch.vis = try a.take(cap * 8);
             ch.vis_blk = try a.take(cap * 8);
-            // the indexer's row blocks keep rows * n_comp under 2^24 (model.py rb), so their keys under key_elems
-            const ke: usize = @min(cap * ch.max_comp, key_elems); // (typed: @min with a comptime bound narrows)
-            ch.keys = try a.take(ke * 8);
-            ch.score = try a.take(ke * 4);
-            ch.tmax = try a.take((ke / tri_index.tile + cap) * 8);
-            ch.cidx = try a.take(cap * c.index_topk * 8);
-            ch.ktop = try a.take(cap * c.index_topk * 8);
-            ch.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
-            // the pool: only past candidate_blocks blocks, so a row block holds at most key_elems / 2048 rows there
-            const cb = c.candidate_block;
-            ch.pool_ms = (ch.max_comp + cb - 1) / cb;
-            if (ch.pool_ms > c.candidate_blocks) {
-                ch.pool = try a.take(cap * ch.pool_ms);
-                ch.bmax = try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
-                ch.pidx = try a.take(cap * c.candidate_blocks * 8);
-            }
-            ch.every = try a.take(cap * 8);
+            try ch.allocIndexerScratch(a, c, borrow.indexer);
             {
                 const ev = try std.heap.page_allocator.alloc(i64, cap);
                 defer std.heap.page_allocator.free(ev);
                 @memset(ev, tri_index.every_vis);
                 try upload(e, ch.every, ev.ptr, cap * 8);
                 try e.s.synchronize(); // (the host copy is freed next)
-            }
-            if (tri_index.prunes(ch.max_comp, c.index_topk)) {
-                ch.pbufs = .{ .tpos = try a.take(pruned_rows * c.index_topk * 8), .cand = try a.take(pruned_rows * c.index_topk * tri_index.tile * 8), .every = ch.every };
             }
         }
         for (e.w.layers) |lay| {
@@ -525,7 +531,7 @@ pub const Chunk = struct {
             }
         }
         ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
-        ch.blas_ws = try takeBlasWorkspace(a, first_blas_ws);
+        ch.blas_ws = try takeBlasWorkspace(a, borrow.blas_ws);
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
         var max_gk: usize = 0;
@@ -567,6 +573,40 @@ pub const Chunk = struct {
         exl3_prefill.hadamard(&had);
         try upload(e, ch.ws.h, &had, had.len * 2);
         return ch;
+    }
+
+    fn allocIndexerScratch(ch: *Chunk, a: *Arena, c: *const Config, first: ?*const Chunk) !void {
+        const cap = ch.cap;
+        const donor = if (first) |f| if (f.cap == cap and f.max_comp == ch.max_comp) f else null else null;
+        // Row-block indexer temporaries only. Attention, other layers and collectives keep their own buffers.
+        // The indexer's row blocks keep rows * n_comp under 2^24 (model.py rb), so their keys under key_elems.
+        const ke: usize = @min(cap * ch.max_comp, key_elems);
+        ch.keys = if (donor) |f| f.keys else try a.take(ke * 8);
+        ch.score = if (donor) |f| f.score else try a.take(ke * 4);
+        ch.tmax = if (donor) |f| f.tmax else try a.take((ke / tri_index.tile + cap) * 8);
+        ch.cidx = try a.take(cap * c.index_topk * 8);
+        ch.ktop = try a.take(cap * c.index_topk * 8);
+        ch.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
+        // the pool: only past candidate_blocks blocks, so a row block holds at most key_elems / 2048 rows there
+        const cb = c.candidate_block;
+        ch.pool_ms = (ch.max_comp + cb - 1) / cb;
+        ch.pool = 0;
+        ch.bmax = 0;
+        ch.pidx = 0;
+        if (ch.pool_ms > c.candidate_blocks) {
+            ch.pool = try a.take(cap * ch.pool_ms);
+            ch.bmax = try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
+            ch.pidx = try a.take(cap * c.candidate_blocks * 8);
+        }
+        ch.every = try a.take(cap * 8);
+        ch.pbufs = .{ .tpos = 0, .cand = 0, .every = 0 };
+        if (tri_index.prunes(ch.max_comp, c.index_topk)) {
+            ch.pbufs = .{
+                .tpos = if (donor) |f| f.pbufs.tpos else try a.take(pruned_rows * c.index_topk * 8),
+                .cand = if (donor) |f| f.pbufs.cand else try a.take(pruned_rows * c.index_topk * tri_index.tile * 8),
+                .every = ch.every,
+            };
+        }
     }
 };
 
@@ -1091,6 +1131,7 @@ fn visBlock(e: *const Engine, ch: *const Chunk, r0: usize, m: usize) !u64 {
 /// queries (idx_wq_b of q's latent, RoPE, fp4_qd's bytes), the heads' weights (x.float() @ idx_proj.t() through cuBLAS,
 /// or aux.gate_logits from the fp16 weight; to bf16, times idx_dim ** -0.5 * idx_heads ** -0.5), each row's int64 keys
 /// of the kv source's index keys and the top-k selection into cidx.
+/// Shared split scratch must stay on the compute stream: Ops and Tri consume it here, never the gather stream.
 fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, wqb: weights.Linear, src: usize, n_comp_end: usize, rope: Rope) !void {
     const lay = e.w.layers[li];
     const c = e.c;
@@ -1821,6 +1862,79 @@ pub fn endLayer(ch: *Chunk) void {
 
 test "hd ** -0.5 as the served build passes it" {
     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
+}
+
+test "split scratch flags independently alias BLAS and eligible indexer buffers" {
+    const testing = std.testing;
+    // Synthetic device addresses: exercise the production borrow decisions and arena carves without the driver.
+    var a: Arena = .{ .d = undefined, .n = 1, .cur = 0 };
+    a.blocks[0] = .{ .d = undefined, .ptr = 0x1000_0000, .len = 256 << 20 };
+    var e: Engine = undefined;
+    e.s = .{ .d = undefined, .handle = @ptrFromInt(1) };
+    e.t = .{ .stream = e.s };
+    e.world = 2;
+
+    var c: Config = undefined;
+    c.index_topk = 32;
+    c.candidate_block = 64;
+    c.candidate_blocks = 8;
+    var first: Chunk = undefined;
+    first.cap = 64;
+    first.max_comp = 32769;
+    const defaults: Chunk.ScratchBorrow = .{};
+    try first.allocIndexerScratch(&a, &c, defaults.indexer);
+    first.blas_ws = try takeBlasWorkspace(&a, defaults.blas_ws);
+    try testing.expect(first.pbufs.cand != 0);
+    const after_first = a;
+    // The production second-half constructor must return before reading the donor or carving anything.
+    try testing.expect(try Chunk.initSplitHalf(&e, &a, 0, 0, &first, true, true, false) == null);
+    try testing.expectEqual(after_first.used, a.used);
+
+    const Case = struct {
+        blas_flag: ?[]const u8 = "1",
+        indexer_flag: ?[]const u8 = "1",
+        zip: bool = true,
+        timing: bool = false,
+        world: usize = 2,
+        same_stream: bool = true,
+        cap: usize = 64,
+        max_comp: usize = 32769,
+        share_blas: bool = true,
+        share_indexer: bool = false,
+    };
+    for ([_]Case{
+        .{ .blas_flag = null, .indexer_flag = null, .share_blas = false },
+        .{ .indexer_flag = "0" },
+        .{ .blas_flag = "0", .share_blas = false, .share_indexer = gpu.backend == .hip },
+        .{ .share_indexer = gpu.backend == .hip },
+        .{ .indexer_flag = "true" },
+        .{ .zip = false },
+        .{ .timing = true },
+        .{ .world = 4 },
+        .{ .same_stream = false },
+        .{ .cap = 63 },
+        .{ .max_comp = 32770 },
+    }) |case| {
+        a = after_first;
+        e.world = case.world;
+        e.t.stream.handle = if (case.same_stream) e.s.handle else @ptrFromInt(2);
+        const borrow = Chunk.ScratchBorrow.split(&e, &first, try splitBlasWorkspaceSetting(case.blas_flag), case.indexer_flag, case.zip, case.timing);
+        var second: Chunk = undefined;
+        second.cap = case.cap;
+        second.max_comp = case.max_comp;
+        try second.allocIndexerScratch(&a, &c, borrow.indexer);
+        second.blas_ws = try takeBlasWorkspace(&a, borrow.blas_ws);
+        try testing.expectEqual(case.share_blas, first.blas_ws == second.blas_ws);
+        for ([_]u64{ first.keys, first.score, first.tmax, first.pbufs.tpos, first.pbufs.cand }, [_]u64{ second.keys, second.score, second.tmax, second.pbufs.tpos, second.pbufs.cand }) |x, y| try testing.expectEqual(case.share_indexer, x == y);
+        for ([_]u64{ first.cidx, first.cidxp, first.ktop, first.pool, first.bmax, first.pidx, first.every }, [_]u64{ second.cidx, second.cidxp, second.ktop, second.pool, second.bmax, second.pidx, second.every }) |x, y| try testing.expect(x != y);
+        try testing.expectEqual(second.every, second.pbufs.every);
+        if (case.cap == first.cap and case.max_comp == first.max_comp) {
+            var saved: usize = 0;
+            if (case.share_blas) saved += 32 << 20;
+            if (case.share_indexer) saved += 33_948_936;
+            try testing.expectEqual(after_first.used - saved, a.used - after_first.used);
+        }
+    }
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

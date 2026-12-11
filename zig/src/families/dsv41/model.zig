@@ -676,7 +676,7 @@ pub const Model = struct {
             std.log.info("dsv41: TF_DS_EMBED_LINK: rank 0's embedding rows reach this rank over the collective (rows a launch at most {d}; this rank {s} the table)", .{ cap, if (o.rank == 0) "keeps" else "does not load" });
         }
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
-        if (caps[1] > 0) m.ch2 = try prompt.Chunk.initWithBlasWorkspace(&m.eng, &m.arena, caps[1], m.context_cap, if (split_blas_ws) m.ch.blas_ws else null);
+        m.ch2 = try prompt.Chunk.initSplitHalf(&m.eng, &m.arena, caps[1], m.context_cap, &m.ch, split_blas_ws, m.split_zip, m.phase_timer);
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
         m.blas = try blas.Blas.open(m.stream, m.ch.blas_ws);
         errdefer m.blas.close();
@@ -1444,6 +1444,7 @@ pub const Model = struct {
                 }
                 try prompt.attnMixes(e, ch, li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
+                // Indexer scratch may alias: both attention calls use e.s, and Zip sees only private gather buffers.
                 try prompt.attention(e, ch, &m.view, shh, li, m.ring_view[li], 0, false);
                 try Zip.next(e, &pend, .at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * c.hidden, .f32);
             }
