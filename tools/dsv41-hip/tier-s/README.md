@@ -85,7 +85,21 @@ You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9
 | `load-ring`, `link-threads`, `prompt-wait` (`spin`, `mwaitx` or `block`) | each its own | for builds that have them: `TF_DS_LOAD_RING=1`, `TF_COLL_LINK_THREADS=1`, `TF_COLL_PROMPT_WAIT`; other builds ignore the variables |
 | `copy-corpus` (a number of tokens), `copy-no-head`, `fill-rounds` (a number), `tokenizer-thread`, `models-capabilities` | rank 0 | for builds that have them: `TENSORFOLD_COPY_CORPUS`, `TF_LANES_COPY_NO_HEAD=1`, `TF_FILL_ROUNDS`, `TF_TOKENIZER_THREAD=1`, `TENSORFOLD_MODELS_CAPABILITIES=1` |
 
-The unit's environment may also set `TF_DS_R9700_ROWS`, `_REARM_S`, `_REARM_MAX`, `_STALE_MS`, `_GRACE_S`, `_GRACE_US` and `_WARMUP_US` for rank 0; `rank.sh` passes the ones that are set (builds without a setting ignore it).
+The unit's environment may also set `TF_DS_R9700_ROWS`, `_REARM_S`, `_REARM_MAX`, `_STALE_MS`, `_GRACE_S`, `_GRACE_US` and `_WARMUP_US` for rank 0; `rank.sh` passes the ones that are set (builds without the setting ignore it).
+
+## Isolated W61 candidate launcher
+
+`rank-candidate.sh` is a manual entry point, not a replacement for `rank.sh` or an install/unit input. Stage it beside the candidate `serve_lib.sh`, `bin/` and `kit/gfx1151/dsv41/`, outside the live trees. Run only during an authorized window with **both production ranks stopped**, using the existing rank container, device and CPU policy:
+
+```sh
+bash "$candidate/rank-candidate.sh" "$rank" r9 "$http_port" "$tp_port" "$tp_data_port" "$state_root"
+```
+
+Use the same three explicit ports on both ranks. HTTP binds only to loopback on rank 0; the TP addresses and stripes come from the original config, with alternate control and data ports. The data base reserves offsets 0–9. The launcher reads the existing config, model resources and baseline host settings in their original locations and retains the live rank's working directory. It never installs files or changes units.
+
+Each state's absolute root must be an owned `0700` directory on a separate path visible to the rank. Keep its `<state_root>/rank0` or `<state_root>/rank1` private and free of live cache links. The candidate can start cold; compare A/B arms at like cache state. Reuse the same candidate root if retaining candidate cache data. Never move or copy rollback cache state into it.
+
+The only W61 feature inputs are `head-argmax` (`0`, `check`, `1` on its first line; pair the same setting on both hosts), `split-blas-ws` and `prefill-share-indexer` (presence flags), under the corresponding rank's candidate directory. All default off; live copies and inherited feature environment values are ignored. For a host-only check with synthetic fixtures and no engine, run `python3 tools/dsv41-hip/tier-s/test_rank_candidate.py -v` from the repo root.
 
 ## Rollback (no card)
 
