@@ -192,6 +192,7 @@ __global__ void __launch_bounds__(FT) drx_front(const uint4* src,uint4* xdst,con
         if(xdst)xdst[at]=v;
     }
     __syncthreads();
+    if(st&&!c&&!t)st[7]=wall_clock64();   // block 0 has its rows (the bus round trip of one 256-wide chunk of every row)
 #pragma unroll
     for(int a=0;a<4;++a){
         const int e=4*wave+a;
@@ -510,7 +511,7 @@ struct Seg {U64 sum=0,max=0; void add(U64 v){sum+=v;max=std::max(max,v);}};
 struct Stats {
     static constexpr int NS=4;
     Hist total[2][R]; Seg launch[2][R]; U64 slept[2][R]{};
-    Seg gpu[R][NS], other[R]; U64 gpu_n[R]{},places[R]{},bytes[R]{};
+    Seg gpu[R][NS], other[R], rows_in[R]; U64 gpu_n[R]{},places[R]{},bytes[R]{};
     U64 bad=0,since=0,start=ns(); int rate_khz=1;
     void print(const char* why) const {
         U64 n[2]={0,0};for(int c=0;c<2;++c)for(int r=0;r<R;++r)n[c]+=total[c][r].n;
@@ -524,6 +525,7 @@ struct Stats {
                 const double k=1e3/rate_khz,g=double(gpu_n[r]);   // ticks -> us
                 printf(" | gpu");
                 for(int i=0;i<NS;++i)printf(" %s %.1f/%.1f",DRX_SEG[i],gpu[r][i].sum*k/g,gpu[r][i].max*k);
+                printf(" | rows_in(block 0) %.1f/%.1f",rows_in[r].sum*k/g,rows_in[r].max*k);
                 printf(" | other %.1f/%.1f | experts %.2f bytes_MB %.2f %.1f GB/s",other[r].sum/1e3/g,other[r].max/1e3,places[r]/g,bytes[r]/g/1e6,
                        gpu[r][2].sum?bytes[r]/(gpu[r][2].sum*k*1e3):0.0);
             }
@@ -625,6 +627,7 @@ void server(Mapping& m,Engine& e,int rate_khz){
                     const U64 span=(st[Stats::NS]-st[0])*1000000ULL/U64(stats.rate_khz),host=last_active-seen;
                     stats.other[k].add(host>span?host-span:0);++stats.gpu_n[k];
                     stats.places[k]+=e.stamps[6];stats.bytes[k]+=e.stamps[5];
+                    const U64 s7=e.stamps[7];if(s7>=st[0]&&s7<=st[1])stats.rows_in[k].add(s7-st[0]);
                 }
             }
             if(every && ++stats.since>=every){stats.since=0;stats.print("every");}
