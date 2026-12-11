@@ -78,8 +78,7 @@ pub const Phase = enum(u16) {
     round_embed, // TF_DS_EMBED_LINK: a round's embedding rows from rank 0 (prompt.Engine.embed)
     prompt_embed, // a prompt chunk's
     draft_embed, // a draft pass's
-    // TF_DS_HEAD_ARGMAX (appended, so every phase above keeps its number on the wire): the ranks' half-argmax (value,
-    // id) pairs, 8 B a row
+    // Append the 8-byte half-argmax exchange so existing phase IDs stay unchanged on the wire.
     round_head_amax,
     test_only = 0xffff,
 };

@@ -117,12 +117,8 @@ pub const Rows = struct {
 /// A window of a concurrent round: its first row, its rows, its stream's ids through the window (Engram's n-grams).
 pub const Window = struct { row: usize, n: usize, seq: []const i32 };
 
-/// TF_DS_HEAD_ARGMAX (from orenaksakal/StrixFold 26619c3): how a round's head ends. full = the ranks all-gather the
-/// [R, vocab] fp32 logits (every consumer that reads them; the only mode with the setting off); argmax = each rank's
-/// own vocabulary half's argmax is all-gathered (8 B a row) and merged into the round's amax buffer with argmaxRows'
-/// choice; check = both, and Model.verify compares the merged ids with argmaxRows on the full logits (a mismatch fails
-/// the round).
-pub const HeadMode = enum(u8) { full = 0, argmax = 1, check = 2 };
+/// Decode head exchange: gather full logits, merge half-argmax pairs, or run both and compare in Model.verify.
+pub const HeadMode = enum(u8) { full = 0, argmax = 1, check = 2 }; // from orenaksakal/StrixFold 26619c3
 
 /// A rank's half-argmax pair: tf_ds_glue_argmax_half's 8-byte output, tf_ds_glue_head_merge's input.
 pub const HeadPair = extern struct { v: f32, id: u32 };
@@ -1109,10 +1105,7 @@ fn skipMode() u8 {
     return mode;
 }
 
-/// A round through every layer and the head: rd.logits [R, vocab] or rd.amax [R] (both in check), and rd.taps.
-/// The caches (ring, the compressed rows, the positional store) are the prompt's, extended by the rows.
-/// `eh` hashes the rows' n-grams from `seq`, the whole sequence through these rows. With `graphs`, each stretch runs
-/// as its graph and a probe sees only the round's end (its logits and taps).
+/// Run each layer and extend the prompt caches; write taps and full logits, merged IDs, or both in check mode.
 pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, context_cap: usize, probe: ?Probe, graphs: ?*Graphs) !void {
     const w = e.w;
     const R = rows.ids.len;
@@ -1150,6 +1143,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         var end = li + 1;
         while (end < w.layers.len and w.layers[end].engram_wkv == null) end += 1;
         if (w.layers[li].engram_wkv != null) {
+            // Engram hashes these rows from seq, which includes the history through the current round.
             if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
             ahead = true;
             try engramLand(e, rd, eh orelse return error.NoEngramTables, &ah, li);
@@ -1275,9 +1269,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
     }
     if (rd.head != .full) {
-        // this rank's own half (hl, its vocabulary columns) as a (value, id) pair a row, the ranks' pairs all-gathered
-        // (8 B a row), and the merge into the round's amax with argmaxRows' choice over [rank 0 half | rank 1 half].
-        // The head GEMM and hl are the full path's; no logit is computed differently.
+        // The same head GEMM produces hl; only the exchange changes to one 8-byte pair per row and rank.
         if (gpu.backend != .hip or e.world != 2 or rd.hpair == 0 or rd.amax == 0) return error.BadHeadMode;
         const bytes = R * @sizeOf(HeadPair);
         const pair = rd.hpair + @as(u64, e.comm.rank) * bytes;

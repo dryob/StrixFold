@@ -20,8 +20,7 @@ fn onStop(_: posix.SIG) callconv(.c) void {
     stop_requested.store(true, .release);
 }
 
-/// Install once in the process entry point, before model loading. The watchdog
-/// stays armed through the caller's engine close and final process exit.
+/// Install before model load; the shutdown watchdog stays armed through engine close and process exit.
 pub fn installSignals() !void {
     const watchdog = try std.Thread.spawn(.{}, watchShutdown, .{});
     watchdog.detach();
@@ -37,8 +36,7 @@ pub fn stopping() bool {
 }
 
 fn watchShutdown() void {
-    // Do not use the server, its IO, a libc exit handler or a logger here:
-    // any of them may have gone away or hold the lock that stalled shutdown.
+    // Avoid the server, its IO, libc exit handlers and logging: they may be gone or holding a shutdown lock.
     const tick: std.c.timespec = .{ .sec = 0, .nsec = 25 * std.time.ns_per_ms };
     while (!stopping()) _ = std.c.nanosleep(&tick, null);
     const deadline = monotonicNs() + shutdown_grace_s * std.time.ns_per_s;

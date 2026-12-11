@@ -79,9 +79,7 @@ pub fn chunkLen(start: usize, len: usize, replay: usize) usize {
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
 pub const frame_protocol = 7;
 
-/// TF_DS_HEAD_ARGMAX: the pair negotiates this setting in the handshake before reading verify frames. OFF keeps
-/// the old frame layout; 1 and check add a byte naming the agreed mode for each round. Check also requires
-/// the follower verdict protocol in lanes.zig.
+/// Negotiated before verify: OFF keeps the legacy frame; enabled modes add a mode byte, and check needs an ACK.
 pub const HeadArgmax = enum { off, on, check };
 
 pub fn headArgmaxFrom(v: ?[]const u8) error{BadSetting}!HeadArgmax {
@@ -272,10 +270,8 @@ pub const Model = struct {
     logits: []f32, // round.max_rows rows of logits on the host
     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
     amax_host: [round.max_rows]u32 = undefined,
-    // TF_DS_HEAD_ARGMAX (off: as before): the setting, and for =check argmaxRows on the full logits each round (its
-    // device buffer, taken only in check mode, and its host copy), compared with the halves' merge
-    head_argmax: HeadArgmax = .off,
-    amax_ref: u64 = 0,
+    head_argmax: HeadArgmax = .off, // negotiated TF_DS_HEAD_ARGMAX
+    amax_ref: u64 = 0, // check only: argmax of the full logits, for comparison with the merged IDs
     amax_ref_host: [round.max_rows]u32 = undefined,
     head_counts: [3]HeadCounts = @splat(.{}),
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
@@ -1567,7 +1563,7 @@ pub const Model = struct {
         // TF_DS_ROUND_TWICE=1 (a test, every rank alike): each round runs again at once, the first run's results
         // dropped: a replayed round must leave what a single one does (the replies' bytes are the single run's)
         if (round_twice == 1) try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
-        // TF_DS_HEAD_ARGMAX=check: argmaxRows on the full logits (the check's reference), after the round's own head work
+        // In check mode, compute the full-logit reference after the round's head work.
         if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, rows.ids.len, m.amax_ref);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
@@ -1612,8 +1608,7 @@ pub const Model = struct {
         if (m.prof) m.t_absorb = m.now() - t1;
     }
 
-    /// TF_DS_HEAD_ARGMAX=check: the halves' merged tokens against argmaxRows on the full logits (both written before the
-    /// stream synchronized); a difference fails the round loudly.
+    /// Fail the checked round if merged and full-logit argmax IDs differ after synchronization.
     fn checkHeadArgmax(m: *Model, R: usize) !void {
         const d = m.ctx.d;
         const merged = m.amax_host[0..R];
@@ -1639,8 +1634,7 @@ pub const Model = struct {
         widths: std.StaticBitSet(round.max_rows) = .empty,
     };
 
-    /// After successful verify, record the final forward's actual gather sizes (including graph replays).
-    /// First observation per width and mode, then every hundred, independently of logits SHA or tracing.
+    /// After successful verify, record the final forward's actual gather sizes, including graph replays.
     fn noteHead(m: *Model, rows: usize) void {
         const payload = m.rd.head_payload;
         const mode = m.rd.head;
@@ -1649,6 +1643,7 @@ pub const Model = struct {
         n.rows += rows;
         n.pairs_bytes += payload.pairs;
         n.full_bytes += payload.full;
+        // Log the first observation per width and mode, then every hundred, regardless of tracing.
         if (!n.widths.isSet(rows - 1) or n.calls % 100 == 0) {
             n.widths.set(rows - 1);
             std.log.info("dsv41: head rank={d} mode={s} rows={d} pairs_bytes={d} full_bytes={d} calls_total={d} rows_total={d} pairs_bytes_total={d} full_bytes_total={d}", .{

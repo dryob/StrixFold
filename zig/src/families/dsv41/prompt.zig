@@ -575,10 +575,10 @@ pub const Chunk = struct {
         return ch;
     }
 
+    /// Reuse only row-block indexer temporaries; attention, other layers and collectives retain private storage.
     fn allocIndexerScratch(ch: *Chunk, a: *Arena, c: *const Config, first: ?*const Chunk) !void {
         const cap = ch.cap;
         const donor = if (first) |f| if (f.cap == cap and f.max_comp == ch.max_comp) f else null else null;
-        // Row-block indexer temporaries only. Attention, other layers and collectives keep their own buffers.
         // The indexer's row blocks keep rows * n_comp under 2^24 (model.py rb), so their keys under key_elems.
         const ke: usize = @min(cap * ch.max_comp, key_elems);
         ch.keys = if (donor) |f| f.keys else try a.take(ke * 8);
@@ -1131,8 +1131,8 @@ fn visBlock(e: *const Engine, ch: *const Chunk, r0: usize, m: usize) !u64 {
 /// queries (idx_wq_b of q's latent, RoPE, fp4_qd's bytes), the heads' weights (x.float() @ idx_proj.t() through cuBLAS,
 /// or aux.gate_logits from the fp16 weight; to bf16, times idx_dim ** -0.5 * idx_heads ** -0.5), each row's int64 keys
 /// of the kv source's index keys and the top-k selection into cidx.
-/// Shared split scratch must stay on the compute stream: Ops and Tri consume it here, never the gather stream.
 fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, wqb: weights.Linear, src: usize, n_comp_end: usize, rope: Rope) !void {
+    // Shared split scratch must stay on the compute stream: Ops and Tri consume it here, never the gather stream.
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;

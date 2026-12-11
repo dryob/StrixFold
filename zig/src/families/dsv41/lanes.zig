@@ -285,8 +285,7 @@ const HeadVerdict = enum(u8) {
     }
 };
 
-/// No result is usable until the follower has verified this exact attempt. Drain its result even if a Tier S redo
-/// is needed locally, so a positive result for the abandoned attempt cannot authorize the redo.
+/// Use checked results only after the follower acknowledges this exact attempt.
 fn verifyOnLeader(m: anytype, peer: ?link.Link, step: u64, rows: round.Rows, absorb: []const bool, wait_ms: u32) !void {
     if (rows.head != .check) return m.verify(rows, absorb);
     const follower = peer orelse return error.PeerDown;
@@ -294,6 +293,7 @@ fn verifyOnLeader(m: anytype, peer: ?link.Link, step: u64, rows: round.Rows, abs
     local catch |err| {
         if (err != error.R9700Failed) return err;
     };
+    // Drain the first ACK before a Tier S redo so it cannot authorize the redo.
     HeadVerdict.recv(follower, step, wait_ms) catch |err| {
         std.log.warn("lanes: step {d} follower head verdict failed ({t})", .{ step, err });
         return err;
