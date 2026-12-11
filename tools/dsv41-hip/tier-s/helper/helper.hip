@@ -72,6 +72,30 @@ __global__ void reply(Slab* slab,const float4* y,int count,const U64* seq){
         gpu_release(&slab->done_seq,*seq);
     }
 }
+// The drafter graphs' copies: receive / reply as above plus GPU wall-clock stamps into a host-mapped Stamps (the helper's
+// counters read them after the graph; 2-3 posted 8-byte writes a request). Layers 0..39 keep receive / reply.
+// Stamps: 0 the input copy starts, 1 the gate starts, 2 the gate is done (the routing starts), 3 the experts are done
+// (the reply starts), 4 the reply is written and fenced, just before the publication.
+__global__ void drx_receive(Slab* slab,uint4* x,int count,U64* seq,U64* st){
+    if(!threadIdx.x)st[0]=wall_clock64();
+    const U64 n=gpu_acquire(&slab->req_seq);
+    if(!threadIdx.x)*seq=n;
+    const auto* src=reinterpret_cast<const uint4*>(slab->x);
+    for(int i=threadIdx.x;i<count;i+=blockDim.x)x[i]=src[i];
+}
+__global__ void drx_reply(Slab* slab,const float4* y,int count,const U64* seq,U64* st){
+    if(!threadIdx.x)st[3]=wall_clock64();
+    auto* dst=reinterpret_cast<float4*>(slab->y);
+    for(int i=threadIdx.x;i<count;i+=blockDim.x)dst[i]=y[i];
+    __threadfence_system();
+    __syncthreads();
+    if(threadIdx.x==0){
+        st[4]=wall_clock64();
+        gpu_release(&slab->status,uint32_t(ok));
+        gpu_release(&slab->done_seq,*seq);
+    }
+}
+static const char* const DRX_SEG[4]={"in","gate","route+experts","out"};
 struct Result {U64 ticks; uint32_t code; U64 publish_ticks;};
 // One budget for arming, copy/publication and reply; readiness is never bypassed.
 __global__ void request(Slab* slab,const uint4* x,uint32_t layer,uint32_t rows,uint32_t epoch,U64 seq,U64 budget,Result* m){
@@ -137,8 +161,9 @@ constexpr int DS=3, NE=128, DE=NE+1, DK=3, DSL=DK+1, DI=tier_s::W;   // stages, 
 constexpr int SKG=4;   // exl3_experts.config(D, I, true)[2]: gate / up's K splits (cands {8,4,4,1}: 5120 % 256 == 0)
 __device__ __forceinline__ float bf16f(uint16_t b){return __uint_as_float(uint32_t(b)<<16);}
 // x bf16 [rows, D] @ gate_w fp16 [NE, D]^T -> lg fp32 [rows, NE]; a wave an expert, the weight row read once for all rows
-__global__ void __launch_bounds__(32) drx_gate(const uint16_t* x,const __half* w,float* lg,int rows){
+__global__ void __launch_bounds__(32) drx_gate(const uint16_t* x,const __half* w,float* lg,int rows,U64* st){
     const int e=blockIdx.x,lane=threadIdx.x;
+    if(st&&!e&&!lane)st[1]=wall_clock64();
     float acc[R];
 #pragma unroll
     for(int i=0;i<R;++i)acc[i]=0.f;
@@ -171,9 +196,10 @@ __global__ void __launch_bounds__(32) drx_gate(const uint16_t* x,const __half* w
 // _sqrt_softplus: F.softplus (threshold 20) then sqrt; below -16 exp(lg / 2) directly
 __device__ __forceinline__ float drx_score(float lg){return lg<-16.f?expf(0.5f*lg):sqrtf(lg>20.f?lg:log1pf(expf(lg)));}
 // a block a row: pick int32 / wts fp32 [rows, DSL]
-__global__ void __launch_bounds__(NE) drx_route(const float* lg,const float* bias,int32_t* pick,float* wts,float scale){
+__global__ void __launch_bounds__(NE) drx_route(const float* lg,const float* bias,int32_t* pick,float* wts,float scale,U64* st){
     __shared__ float sc[NE],sel[NE];
     const int r=blockIdx.x,e=threadIdx.x;
+    if(st&&!r&&!e)st[2]=wall_clock64();
     const float s=drx_score(lg[r*NE+e]);
     sc[e]=s;sel[e]=s+bias[e];
     __syncthreads();
@@ -210,6 +236,8 @@ struct Engine {
     hipGraphExec_t dgraphs[DS][R]{};
     Slab* slab;
     U64 request_seq;
+    // the drafter graphs' GPU stamps (drx_receive): host-mapped, coherent; the server reads them after each graph
+    volatile U64* stamps=nullptr;U64* stamps_dev=nullptr;
     int W=tier_s::W;
     U64 alloc(size_t n,const void* p=nullptr){
         void* q;HIP(hipMalloc(&q,n));memory.push_back(q);
@@ -253,6 +281,8 @@ struct Engine {
         g=alloc(4*R*W);u=alloc(4*R*W);h=alloc(2*R*W);raw=alloc(4*R*D);
         for(auto& c:counters)c=alloc(4*(D/128));
         if(drafter_pack&&*drafter_pack)load_drafter(arch,drafter_pack,kit);
+        {void* sp;HIP(hipHostMalloc(&sp,4096,hipHostMallocMapped|hipHostMallocCoherent));memset(sp,0,4096);
+         stamps=static_cast<volatile U64*>(sp);HIP(hipHostGetDevicePointer(reinterpret_cast<void**>(&stamps_dev),sp,0));}
         // Host->VRAM copies are synchronous; also complete HIP initialization before readiness.
         HIP(hipDeviceSynchronize());
     }
@@ -316,15 +346,16 @@ struct Engine {
         for(auto& per_layer:graphs)for(auto ge:per_layer)if(ge)hipGraphExecDestroy(ge);
         for(auto& per_stage:dgraphs)for(auto ge:per_stage)if(ge)hipGraphExecDestroy(ge);
         for(auto p:memory)hipFree(p);
+        if(stamps)hipHostFree(const_cast<U64*>(stamps));
         if(drx)hipModuleUnload(drx);
         hipModuleUnload(dense);hipModuleUnload(ex);hipStreamDestroy(stream);
     }
     // Drafter.moe of stage j for r rows (r < exact_rows: exl3_experts.decode): y = each row's slots weighted, summed.
-    void moe(int j,int r){
+    void moe(int j,int r,U64* st=nullptr){
         const auto& s=stages[j];
         const int p=r*DSL, maxu=std::min(p,DE), mt=(r+15)/16;
-        hipLaunchKernelGGL(drx_gate,dim3(NE),dim3(32),0,stream,ptr<const uint16_t>(x),ptr<const __half>(s.gate_w),ptr<float>(dlg),r);
-        hipLaunchKernelGGL(drx_route,dim3(r),dim3(NE),0,stream,ptr<const float>(dlg),ptr<const float>(s.gate_b),ptr<int32_t>(dpick),ptr<float>(dmw),dscale);
+        hipLaunchKernelGGL(drx_gate,dim3(NE),dim3(32),0,stream,ptr<const uint16_t>(x),ptr<const __half>(s.gate_w),ptr<float>(dlg),r,st);
+        hipLaunchKernelGGL(drx_route,dim3(r),dim3(NE),0,stream,ptr<const float>(dlg),ptr<const float>(s.gate_b),ptr<int32_t>(dpick),ptr<float>(dmw),dscale,st);
         // decode_prep: groups the picks, rotates gate / up's input rows; its combine of unrouted rows never runs (every
         // row routes DSL slots)
         Prep pp={x,D,dpick,s.suh_g,s.suh_u,dxg,dxu,D,DSL,DE,r,dids,dcount,dmembers,r,dmw,dy,0,y,D,1,depoch};
@@ -381,15 +412,75 @@ struct Engine {
     hipGraphExec_t& graph_of(int l,int r){return l<L?graphs[l][r-1]:dgraphs[l-L][r-1];}
     void capture(int l,int r){
         HIP(hipStreamBeginCapture(stream,hipStreamCaptureModeThreadLocal));
+        if(l>=L){   // a drafter stage: the stamped copies
+            hipLaunchKernelGGL(drx_receive,dim3(1),dim3(256),0,stream,slab,ptr<uint4>(x),r*D/8,ptr<U64>(request_seq),stamps_dev);
+            moe(l-L,r,stamps_dev);
+            hipLaunchKernelGGL(drx_reply,dim3(1),dim3(256),0,stream,slab,ptr<float4>(y),r*D/4,ptr<U64>(request_seq),stamps_dev);
+        } else {    // layers 0..39: as before
         hipLaunchKernelGGL(receive,dim3(1),dim3(256),0,stream,slab,ptr<uint4>(x),r*D/8,ptr<U64>(request_seq));
         run(l,r);
         hipLaunchKernelGGL(reply,dim3(1),dim3(256),0,stream,slab,ptr<float4>(y),r*D/4,ptr<U64>(request_seq));
+        }
         hipGraph_t graph{};HIP(hipStreamEndCapture(stream,&graph));
         HIP(hipGraphInstantiate(&graph_of(l,r),graph,nullptr,nullptr,0));HIP(hipGraphDestroy(graph));
     }
 };
 
-void server(Mapping& m,Engine& e){
+// ---- request counters (always on; printed on SIGTERM / SIGINT before exit and, with TF_P5_STATS_EVERY=N, every N
+// requests) -----------------------------------------------------------------------------------------------------------
+// Per class (0: layers 0..L-1, the target's shared experts; 1: layers L.., the drafter stages) and per rows: requests,
+// the time from the request seen by the poll to the graph's completion seen by hipStreamQuery (an upper bound of
+// "seen to published": the GPU publishes done_seq inside the graph, before the completion signal), mean / p50 / p99 /
+// max (2 us buckets up to 8 ms; p50 / p99 are bucket upper bounds), the CPU time of hipGraphLaunch, and the requests
+// that found the poll sleeping (TF_P5_IDLE_SLEEP_US). The drafter graphs add GPU wall-clock stamps (Engine::stamps):
+// their segments (DRX_SEG names them) and "other" = seen-to-done minus the GPU's first-to-last stamp (the launch, the
+// dispatch and the completion's observation).
+// Cost: two vDSO clock reads more a request (one before hipGraphLaunch, one after it returns), the rest after the
+// completion is seen (the reply is already published by then): a few adds, one histogram line, and for a drafter
+// stage five reads of a host-mapped line. No syscall. TF_P5_STATS_EVERY's print is a write() after a request: a request
+// arriving during it waits for it (tens of us); keep N large or 0 (the default: off).
+struct Hist {
+    static constexpr int NB=4096; static constexpr U64 W=2000;   // 2 us buckets, the last one open-ended
+    U64 n=0,sum=0,max=0; uint32_t b[NB]{};
+    void add(U64 v){++n;sum+=v;max=std::max(max,v);++b[std::min<U64>(v/W,NB-1)];}
+    double pct(int p) const {
+        U64 want=(n*p+99)/100,acc=0;
+        for(int i=0;i<NB;++i){acc+=b[i];if(acc>=want)return i==NB-1?max/1e3:(i+1)*W/1e3;}
+        return max/1e3;
+    }
+};
+struct Seg {U64 sum=0,max=0; void add(U64 v){sum+=v;max=std::max(max,v);}};
+struct Stats {
+    static constexpr int NS=4;
+    Hist total[2][R]; Seg launch[2][R]; U64 slept[2][R]{};
+    Seg gpu[R][NS], other[R]; U64 gpu_n[R]{};
+    U64 bad=0,since=0,start=ns(); int rate_khz=1;
+    void print(const char* why) const {
+        U64 n[2]={0,0};for(int c=0;c<2;++c)for(int r=0;r<R;++r)n[c]+=total[c][r].n;
+        printf("STATS %s uptime_s=%.1f shared=%llu drafter=%llu bad=%llu (us; seen->done mean p50 p99 max | launch mean max | slept)\n",why,
+               (ns()-start)/1e9,(unsigned long long)n[0],(unsigned long long)n[1],(unsigned long long)bad);
+        for(int c=0;c<2;++c)for(int r=0;r<R;++r){
+            const Hist& h=total[c][r];if(!h.n)continue;
+            printf("STATS %s r=%d n=%llu %.1f %.1f %.1f %.1f | %.1f %.1f | %llu",c?"drafter":"shared",r+1,(unsigned long long)h.n,
+                   h.sum/1e3/h.n,h.pct(50),h.pct(99),h.max/1e3,launch[c][r].sum/1e3/h.n,launch[c][r].max/1e3,(unsigned long long)slept[c][r]);
+            if(c&&gpu_n[r]){
+                const double k=1e3/rate_khz,g=double(gpu_n[r]);   // ticks -> us
+                printf(" | gpu");
+                for(int i=0;i<NS;++i)printf(" %s %.1f/%.1f",DRX_SEG[i],gpu[r][i].sum*k/g,gpu[r][i].max*k);
+                printf(" | other %.1f/%.1f",other[r].sum/1e3/g,other[r].max/1e3);
+            }
+            printf("\n");
+        }
+        fflush(stdout);
+    }
+};
+static Stats stats;
+
+void server(Mapping& m,Engine& e,int rate_khz){
+    stats.rate_khz=rate_khz;
+    struct AtExit {~AtExit(){stats.print("exit");}} at_exit;   // SIGTERM / SIGINT end the loop below; errors too
+    const char* every_env=getenv("TF_P5_STATS_EVERY");
+    const U64 every=every_env?strtoull(every_env,nullptr,10):0;
     // Materialize every graph before announcing a usable epoch. Pre-run against no slab
     // request to initialize HIP dispatch and all launch geometries before taking traffic.
     const int layers=e.layers_served();
@@ -419,20 +510,26 @@ void server(Mapping& m,Engine& e){
     while(!stopping){
         const U64 until=ns()+1000000;
         U64 seq;
+        bool slept=false;
         do {
             seq=acquire(&m.cpu->req_seq);
             if(seq>last || stopping)break;
-            if(idle_sleep_ns && idle_spin_ns && ns()-last_active>idle_spin_ns){timespec ts{0,long(idle_sleep_ns)};nanosleep(&ts,nullptr);}
+            slept=idle_sleep_ns && idle_spin_ns && ns()-last_active>idle_spin_ns;
+            if(slept){timespec ts{0,long(idle_sleep_ns)};nanosleep(&ts,nullptr);}
             else for(int i=0;i<16;++i)_mm_pause();
         } while(ns()<until);
         if(stopping)break;
         if(seq<=last){release(&m.cpu->heartbeat_ns,ns());continue;}
+        const U64 seen=ns();
         uint32_t l=m.cpu->layer,r=m.cpu->rows;
-        if(l>=uint32_t(layers) || !r || r>R || seq!=last+1){
+        U64 launched=seen;
+        const bool good=!(l>=uint32_t(layers) || !r || r>R || seq!=last+1);
+        if(!good){
             release(&m.cpu->status,uint32_t(bad_request));release(&m.cpu->done_seq,seq);
         } else {
             try {
                 HIP(hipGraphLaunch(e.graph_of(l,r),e.stream));
+                launched=ns();
                 // Observe completion on CPU without HIP's implicit blocking wait/scheduler.
                 hipError_t rc;
                 do {rc=hipStreamQuery(e.stream);if(rc==hipErrorNotReady)_mm_pause();}while(rc==hipErrorNotReady);
@@ -444,7 +541,23 @@ void server(Mapping& m,Engine& e){
         }
         last=seq;
         last_active=ns();
-        release(&m.cpu->heartbeat_ns,ns());
+        release(&m.cpu->heartbeat_ns,last_active);
+        // the counters: after the reply is published and its completion seen
+        if(!good)++stats.bad;
+        else {
+            const int c=l>=uint32_t(L),k=r-1;
+            stats.total[c][k].add(last_active-seen);stats.launch[c][k].add(launched-seen);stats.slept[c][k]+=slept;
+            if(c){
+                U64 st[Stats::NS+1];for(int i=0;i<=Stats::NS;++i)st[i]=e.stamps[i];
+                bool sane=true;for(int i=0;i<Stats::NS;++i)sane&=st[i+1]>=st[i];
+                if(sane){
+                    for(int i=0;i<Stats::NS;++i)stats.gpu[k][i].add(st[i+1]-st[i]);
+                    const U64 span=(st[Stats::NS]-st[0])*1000000ULL/U64(stats.rate_khz),host=last_active-seen;
+                    stats.other[k].add(host>span?host-span:0);++stats.gpu_n[k];
+                }
+            }
+            if(every && ++stats.since>=every){stats.since=0;stats.print("every");}
+        }
     }
 }
 
@@ -601,7 +714,7 @@ int main(int argc,char** argv){try {
         // drafter stages' whole MoE, with KIT_DIR/drx-ARCH.hsaco. Unset or empty: exactly the 40 layers as before.
         const char* pack=getenv("TF_P5_DRAFTER_PACK");
         Engine e(arch,argv[2],argv[3],m.gpu,pack);
-        if(serve){signal(SIGTERM,stop);signal(SIGINT,stop);server(m,e);}else run_client(m,e,rate,mode);
+        if(serve){signal(SIGTERM,stop);signal(SIGINT,stop);server(m,e,rate);}else run_client(m,e,rate,mode);
     }else{
         auto epoch=acquire(&m.cpu->epoch);require(epoch&&acquire(&m.cpu->magic)==magic,"no previously ready helper");
         hipStream_t s;HIP(hipStreamCreateWithFlags(&s,hipStreamNonBlocking));
