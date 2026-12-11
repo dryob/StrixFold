@@ -101,6 +101,38 @@ Each state's absolute root must be an owned `0700` directory on a separate path 
 
 The only W61 feature inputs are `head-argmax` (`0`, `check`, `1` on its first line; pair the same setting on both hosts), `split-blas-ws` and `prefill-share-indexer` (presence flags), under the corresponding rank's candidate directory. All default off; live copies and inherited feature environment values are ignored. For a host-only check with synthetic fixtures and no engine, run `python3 tools/dsv41-hip/tier-s/test_rank_candidate.py -v` from the repo root.
 
+### Cand6 offline A/B
+
+From the repo root (thresholds are examples; agree and freeze them **before** collecting samples):
+
+```sh
+ab=tools/dsv41-hip/tier-s/cand6_ab.py
+python3 "$ab" plan --ttft-margin-pct 2 --decode-gain-pct 2 > plan.json
+python3 "$ab" request 20k > request-20k.json
+python3 "$ab" request 75k > request-75k.json
+python3 "$ab" evaluate plan.json runs.jsonl > report.json
+python3 tools/dsv41-hip/tier-s/test_cand6_ab.py -v
+```
+
+The helper does not make requests or start services. Use only the already-staged cand6 (`2212441`, kit `bf2d1482`); verify its `SHA256SUMS` for both binaries/kit and the pinned launcher digest on both nodes using the established ops preflight. Keep the preflight/receipts and journals with the evidence. Follow the existing cold/supervised stop, readiness and restore contract (including quiet/rush/UPS, traffic routing, identical topology/power and helper health); the old `qual-w61-cand6.sh` arm loops and old `w61-qual-bench.py` request mix are **not** this schedule.
+
+Each `boots` entry is one fresh supervised pair startup with its own isolated, empty rank state roots, even at same-arm boundaries: three adjacent OFF/ON pairs per flag (`AB`, `BA`, `AB`), no shared OFF controls. Use each rank's exact `rank_files` map, only one switch in ON, none in OFF. After identical readiness with only built-in startup warm-up, issue exactly the two serial requests in the boot's `case_order`; the arm order and length order reverse across pairs, never within a pair. No other inference before or between them. Use the exact request-body bytes emitted above (greedy, fixed seed, draft off, 64 completion tokens). The 20K prompt text matches a prior 20,696-token observation; 75K is an estimate accepted only at 73,500–76,500 **actual** reported prompt tokens, exactly equal within each pair. If calibration lands outside the range, do not stretch the range or edit prompts mid-matrix. Preflight token counts or recalibrate offline before starting; don't count calibration requests.
+
+One JSON object per line in `runs.jsonl`, in **actual boot order**. Keep the raw sources; the evaluator checks normalized records, not hardware or journal authenticity:
+
+| Field | Record from the supervised run |
+|---|---|
+| `run_id`, `rank_files`, `stage`, `stage_verified` | Run ID from the plan; observed per-rank feature file names and literal contents; stage identity as in the plan and `true` only after successful checksum checks on both nodes. |
+| `invocation_ids`, `config_sha256` | Two actual systemd invocation IDs in rank order (32 hex each, captured before stop; not request IDs, PIDs or OS boot IDs). SHA-256 of a stable snapshot of both effective rank configurations and common load/launch settings, excluding only the tested switches and per-boot isolated paths/IDs. Keep the snapshot with the journals. |
+| `startup_only_warmup`, `diagnostics`, `clean_stop` | `true`, `false`, `true` from the actual run. No HEAD `check`, full logits, tracing or phase/collective timers in any timed arm. `clean_stop` also requires normal pair shutdown and no trips, fallback, mismatches or health failures. |
+| `runs` | Two objects in request order: `case`, SHA-256 of the exact UTF-8 prompt text (`prompt_sha256`) and transmitted request body (`request_sha256`), `seed`, `done` (`true` only on SSE `[DONE]`), `sha256` of the response, `finish`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `cached_tokens` and `reasoning_tokens` from final stream usage, plus `ttft` and `span` in seconds. As in the existing benchmark, hash nonempty UTF-8 `reasoning_content` then `content` per SSE delta, in stream order. With a monotonic clock, `ttft` runs from request start to first nonempty text delta and `span` from first to last. Never substitute zero for missing `prompt_tokens_details.cached_tokens`; use `completion_tokens_details.reasoning_tokens` for reasoning usage. |
+| `head_fast` | Fast HEAD only: passive journal records with integer `rank`, `rows`, `pairs_bytes`, `full_bytes`, and string `mode` from both ranks (`argmax`, `8 × rows`, `0` full bytes). Use an empty array for the other arms. Diagnostic-only runs cannot fill timed slots. |
+| `rank1_arena_used_bytes`, `split_cases` | Both BLAS/indexer arms: rank-1 `arena_used` at load (not reserved or physical memory); cases with confirmed split-prefill in order. Verify matched effective split and zip settings for both lengths, including large-context split; confirm the path from effective configuration and chunk behavior, not just prompt length. Preserve path evidence separately if it requires diagnostics. |
+
+Budget from the prior cand6 OFF record: 49.4 s load + prompt tokens / (20,696 / 15.6619 s) + two decode spans extrapolated from the old drafts-OFF stream. Approximately **2 min/boot, 4 min/pair, 38 min/matrix**, before stop/readiness overhead, guards and restore; no 75K timing was measured. One pair is a possible bounded window, not a guarantee: the two requests alone project to ~76 s, near the existing 78 s benchmark cap, and ~57 s for 75K prefill risks the old client's 55 s socket-read timeout if the stream is silent. Keep the 380 s work / 220 s restore split, 120 s pre-start admission check and 10 min serving stop-loss; hold if the workload cannot fit, don't widen limits. Any proposed outage over 10 min needs pre-window qwen38fn per DS41 ops; because the same follower is needed for cand6, use separately bounded paired blocks if the fallback cannot coexist. Do not batch the full matrix into one old window or reuse an incomplete pair.
+
+Evaluation rejects incomplete, reordered, reused-invocation, cache-hit or parity-mismatched results. It reports each flag and length separately: ON-minus-OFF TTFT and decode throughput deltas, min/median/max and OFF range relative to the OFF median. TTFT is end-to-end first text, not kernel prefill time. Neutrality requires **all** absolute paired TTFT deltas and the OFF spread to fit the predeclared margin; large variation stays on hold. HEAD requires each decode gain to exceed both its threshold and OFF decode spread at both lengths. BLAS/indexer require paired rank-1 arena savings at least the documented 32 MiB / 339,746,816 bytes respectively, beyond OFF variation. These are conservative review criteria, not statistical equivalence, rank-0/physical memory claims, or permission to ship; review each flag independently. Exit 0 means a complete report was produced, not that any flag passed.
+
 ## Rollback (no card)
 
 `install.sh disable` on the rank 0 host (turns the units off, re-enables the old user units), remove the rank 1 drop-in, restart the rank 0 host (the card leaves the bus), start the old rank units. The engine and the conf (`serve.conf`) were never changed by this kit.
