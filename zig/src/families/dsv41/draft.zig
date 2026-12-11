@@ -9,6 +9,8 @@
 //! vocabulary split over the ranks, the bias rows of 256 frequent tokens cached, each step's bests gathered) and the
 //! confidence head (one fp32 GEMV as torch issues it). The served L2 prefetch forks move no bytes and are left out; the
 //! RDMA gathers are NCCL all-gathers (the same bytes).
+//! TF_DS_DRAFT_EXPERTS=r9700 (off unless set): a stage's MoE runs on the R9700 helper and its ffn mix is launched in
+//! two halves around the request, so the rank's own work of the stage runs while the helper computes (ffnRemote).
 const std = @import("std");
 const gpu = @import("gpu");
 const prompt = @import("prompt.zig");
@@ -532,6 +534,7 @@ pub const Drafter = struct {
         var pre = dr.pre;
         var pre_f = dr.pre_f;
         var pending: ?u64 = null;
+        var bias_staged = false; // the Markov loop's first bias rows were launched in a stage's wait (ffnRemote)
         for (dr.ds.blocks, 0..) |lay, j| {
             if (try Probe.reanchor(probe, j, h, pre)) pending = null;
             h = try dr.mix(e, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, dr.pre_a, R);
@@ -542,9 +545,16 @@ pub const Drafter = struct {
             if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else try e.gatherF32(e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
             try Probe.check(probe, .attn_gather, j, dr.ga);
             pending = dr.ga;
-            h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
-            try Probe.check(probe, .moe_in, j, dr.x);
-            try dr.moe(e, j, R);
+            if (lay.no_experts and tri_hc.hcDotsOn(d)) {
+                // TF_DS_DRAFT_EXPERTS=r9700: the mix in two halves around the request to the helper (ffnRemote)
+                h = try dr.ffnRemote(e, h, &spare, lay, pre_f, j, N, R, steps + 1, j == 0, probe);
+                pending = null;
+                if (j == 0) bias_staged = true;
+            } else {
+                h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
+                try Probe.check(probe, .moe_in, j, dr.x);
+                try dr.moe(e, j, R);
+            }
             try Probe.check(probe, .moe_out, j, e.sendOf(dr.pm, dr.gm, R * d * 4));
             if (two2d(e)) |tw| try tw.pairGather(e, dr.pm, dr.gm, R, d, 4) else try e.gatherF32(e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
             try Probe.check(probe, .moe_gather, j, dr.gm);
@@ -564,7 +574,7 @@ pub const Drafter = struct {
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
         const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys } else null;
-        try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
+        try dr.mk.stepsFrom(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc, bias_staged);
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
         const rank = c.markov_rank;
@@ -657,25 +667,72 @@ pub const Drafter = struct {
 
     /// TF_DS_DRAFT_EXPERTS=r9700: stage j's MoE on the R9700 helper. No rank runs the gate, the routing or an expert:
     /// each writes zeros to its part of the MoE gather (the block moe() writes), and rank 0 (the rank with the offload,
-    /// Engine.r9) then sends the stage's input rows x (bf16 [R, D], as moe() reads them) to the helper, at most
+    /// Engine.r9) sends the stage's input rows x (bf16 [R, D], as moe() reads them) to the helper, at most
     /// r9700.rows_max a request (rank 0's TF_DS_R9700_ROWS when lower), as layer layers + j, and adds each reply to
     /// its part: the helper's rows are the whole MoE output (every slot, both ranks' halves; fp32 [n, D]), so the
-    /// gather's rank-ordered sum is the helper's rows + 0. The same two kernels as a round's shared-expert offload (round.zig moe), on the pass's stream and in its
-    /// graphs. A request the helper misses or refuses adds nothing (its rows stay zeros) and sets the offload's sticky
-    /// failure, after which the pass's later requests do nothing either: the pass ends as any other on both ranks,
-    /// its drafts are proposals whatever they are, and the caller reads the failure after it (Model.draftOffloadFailed).
+    /// gather's rank-ordered sum is the helper's rows + 0. The same two kernels as a round's shared-expert offload
+    /// (round.zig moe), on the pass's stream and in its graphs. A request the helper misses or refuses adds nothing
+    /// (its rows stay zeros) and sets the offload's sticky failure, after which the pass's later requests do nothing
+    /// either: the pass ends as any other on both ranks, its drafts are proposals whatever they are, and the caller
+    /// reads the failure after it (Model.draftOffloadFailure).
+    /// This is the stage without the mix's split (a width off the split finish's grain): the first request goes out
+    /// before the fill, so the helper works while this rank zeroes its part.
     fn moeRemote(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
+        try dr.remoteSend(e, j, R);
+        try prompt.fill(e, e.sendOf(dr.pm, dr.gm, R * e.c.hidden * 4), 0, R * e.c.hidden * 4);
+        try dr.remoteFinish(e, j, R);
+    }
+
+    /// The rows of a stage's first request to the helper.
+    fn remoteFirst(R: usize) usize {
+        return @min(@min(r9700.rows_max, r9700.rows_cap), R);
+    }
+
+    /// Rank 0: the first request of stage j's R rows goes to the helper (the rows of x from row 0). Nothing on rank 1.
+    fn remoteSend(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
+        const r9 = e.r9 orelse return; // rank 1, or rank 0 without a helper at start (no pass is asked then: lanes.zig)
+        try r9.sendX(e.s, dr.x, remoteFirst(R), e.c.layers + j);
+    }
+
+    /// Rank 0: the first request's reply added to this rank's part (zeros by now), then the stage's other rows, a
+    /// request after the other (the slab holds one request of at most r9700.rows_max rows).
+    fn remoteFinish(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
+        const r9 = e.r9 orelse return;
         const d = e.c.hidden;
         const part = e.sendOf(dr.pm, dr.gm, R * d * 4);
-        try prompt.fill(e, part, 0, R * d * 4);
-        const r9 = e.r9 orelse return; // rank 1, or rank 0 without a helper at start (no pass is asked then: lanes.zig)
-        const most: usize = @min(r9700.rows_max, r9700.rows_cap);
-        var r0: usize = 0;
+        const most = remoteFirst(R);
+        try r9.awaitAdd(e.s, part, most);
+        var r0: usize = most;
         while (r0 < R) : (r0 += most) {
             const n: usize = @min(most, R - r0);
             try r9.sendX(e.s, dr.x + r0 * d * 2, n, e.c.layers + j);
             try r9.awaitAdd(e.s, part + r0 * d * 4, n);
         }
+    }
+
+    /// TF_DS_DRAFT_EXPERTS=r9700: stage j's ffn mix and its MoE on the helper, ordered so that the helper starts as
+    /// early as its input exists and this rank works while it computes. The mix is hc_pre2's with the post alone and
+    /// the split finish (hc_dots' four launches, as a round's mixes with a side stream: the same bits as the fused
+    /// two), all on this stream:
+    ///   1. the post of the attention gather into the streams, and their collapse + RMSNorm: x, the MoE's input rows;
+    ///   2. rank 0: x's first rows to the helper (remoteSend);
+    ///   3. while the helper computes: this rank's part of the MoE gather zeroed, the mixes' dots of the posted streams
+    ///      and the Sinkhorn (pre_out, post and comb: the next mix reads them, the MoE reads none), and in the first
+    ///      stage the Markov loop's first bias rows (they read the streams' last tokens alone);
+    ///   4. rank 0: the reply added, then any rows past the first request (remoteFinish).
+    /// Rank 1 issues 1 and 3 (the same streams and mix state on both ranks; its part stays zeros). Returns the streams.
+    fn ffnRemote(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, lay: weights.Layer, pre_out: u64, j: usize, N: usize, R: usize, ts: usize, bias: bool, probe: ?Probe) !u64 {
+        const c = e.c;
+        const d = c.hidden;
+        const src = try tri_hc.hcPre2Out(e.t, h, lay.hc_ffn[1], lay.hc_ffn[2], dr.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = dr.ga, .world = e.world, .h_out = spare.* }, R, d);
+        spare.* = h;
+        try Probe.check(probe, .moe_in, j, dr.x);
+        try dr.remoteSend(e, j, R);
+        try prompt.fill(e, e.sendOf(dr.pm, dr.gm, R * d * 4), 0, R * d * 4);
+        try tri_hc.hcPre2Mixes(e.t, src, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], pre_out, dr.post, dr.comb, dr.part, c.eps, c.hc_eps, c.hc_iters, R, d);
+        if (bias) try dr.mk.biasFirst(e.t, dr.out, ts, N, dr.msc);
+        try dr.remoteFinish(e, j, R);
+        return src;
     }
 
     /// Model.moe(lay, x, topk) of a pass's rows: the gate's chunk sums (rowmm_gate; past decode_rows rows the gate's fp32

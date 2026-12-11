@@ -181,6 +181,28 @@ pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, nor
     return src;
 }
 
+/// The first half of a posted hc_pre2 whose caller wants `out` as early as it can be had (hc_dots' launches, all on
+/// this stream): the post alone into ps.h_out, then the finish's collapse + RMSNorm of it. `out` is then there; pre_out,
+/// post and comb are still the site before's until hcPre2Mixes, the other half, ran. Returns the src (ps.h_out).
+/// Between the halves the caller may launch whatever reads `out` alone.
+pub fn hcPre2Out(t: Tri, h: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, ps: Posted, rows: usize, d: usize) !u64 {
+    std.debug.assert(ps.h_out != h);
+    if (!hcDotsOn(d)) return error.NoSplitFinish;
+    try t.run("_hc_post_only", .{ u(rows), hc_blocks, 1 }, &.{
+        p("X", "*bf16", h),       p("XO", "*bf16", ps.h_out), p("G", "*fp32", ps.gathered), aot.int("RS", @intCast(rows * d)),
+        p("POST", "*fp32", post), p("COMB", "*fp32", comb),
+    }, &.{ ci("WIDE", 4 * d), ci("D", d), ci("KB", 4 * d / hc_blocks), ci("WORLD", ps.world), t.pdlConst() });
+    try finishSplit(t, ps.h_out, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, true, rows, d);
+    return ps.h_out;
+}
+
+/// The second half: the mixes' dots of the stored streams `src` (hcPre2Out's) and the Sinkhorn, which writes this
+/// site's pre_out, post and comb. On this stream too (no side stream: the caller puts it where its own wait hides it).
+pub fn hcPre2Mixes(t: Tri, src: u64, fn_w: u64, scale: u64, base: u64, pre_out: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize) !void {
+    try mixPart(t, src, null, post, comb, fn_w, part, rows, d);
+    try sinkhorn(t, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
+}
+
 /// hc_mix_pf: a prompt chunk's mixes' partial dots of h, or of the post written to h_out if `posted`; returns the src.
 pub fn hcMixPf(t: Tri, h: u64, fn_w: u64, part: u64, posted: ?Posted, post: u64, comb: u64, rows: usize, d: usize) !u64 {
     if (t.aux) |x| if (x.hc_mix) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and (if (posted) |ps| ps.world <= 2 else true)) {
@@ -462,6 +484,53 @@ test "inline mixes (no sink): 2 launches a site at rows 1-16, posted or not, eac
             });
         }
     }
+}
+
+test "a posted mix in two halves (hcPre2Out, hcPre2Mixes): hc_dots' four launches on one stream, each a kit variant at every pass size" {
+    const a = std.testing.allocator;
+    var log: tri.Log = .{ .gpa = a };
+    defer log.deinit();
+    const t: Tri = .{ .log = &log, .pdl = true }; // served: PDL on
+    const d = 5120;
+    const h = stand(1);
+    const part = stand(2);
+    const ps: Posted = .{ .gathered = stand(3), .world = 2, .h_out = stand(4) };
+    // a drafter pass's rows: five a stream, one to sixteen streams
+    var rows: usize = 5;
+    while (rows <= 80) : (rows += 5) {
+        // the first half: the post into h_out, then its collapse + RMSNorm into out (no Sinkhorn program)
+        try std.testing.expectEqual(ps.h_out, try hcPre2Out(t, h, stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, ps, rows, d));
+        for (log.items.items) |k| if (!try tri.covered(a, k)) {
+            std.debug.print("rows {d}: {s} has no variant\n", .{ rows, k.name });
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expectEqual([3]u32{ u(rows), hc_blocks, 1 }, log.items.items[0].grid);
+        try std.testing.expectEqual([3]u32{ u(rows), 1, 1 }, log.items.items[1].grid);
+        try expectConst(log.items.items[0], "WORLD", 2);
+        try expectConst(log.items.items[1], "SINK", 0);
+        try expectLog(&log, &.{ "_hc_post_only", "_hc_finish_s" }, &.{
+            .{ 0, "X", h },         .{ 0, "XO", ps.h_out },     .{ 0, "G", ps.gathered },  .{ 0, "POST", stand(12) }, .{ 0, "COMB", stand(13) },
+            .{ 1, "X", ps.h_out },  .{ 1, "PRE_IN", stand(8) }, .{ 1, "NW", stand(9) },    .{ 1, "OUT", stand(10) },
+        });
+        // the second half: the dots of the stored streams (no post in them), then the Sinkhorn's pre_out, post, comb
+        try hcPre2Mixes(t, ps.h_out, stand(5), stand(6), stand(7), stand(11), stand(12), stand(13), part, 1e-20, 1e-6, 20, rows, d);
+        for (log.items.items) |k| if (!try tri.covered(a, k)) {
+            std.debug.print("rows {d}: {s} has no variant\n", .{ rows, k.name });
+            return error.TestUnexpectedResult;
+        };
+        const rb = hcRb(rows);
+        try std.testing.expectEqual([3]u32{ tri.cdiv(rows, rb), hc_blocks, 3 }, log.items.items[0].grid);
+        try std.testing.expectEqual([3]u32{ u(rows), 1, 1 }, log.items.items[1].grid);
+        try expectConst(log.items.items[0], "POSTED", 0);
+        try expectConst(log.items.items[0], "WORLD", 1);
+        try expectLog(&log, &.{ "_hc_mix_part", "_hc_sinkhorn" }, &.{
+            .{ 0, "X", ps.h_out },    .{ 0, "XO", ps.h_out },     .{ 0, "G", ps.h_out },     .{ 0, "FN", stand(5) },    .{ 0, "PART", part },
+            .{ 1, "PART", part },     .{ 1, "SCALE", stand(6) },  .{ 1, "BASE", stand(7) },  .{ 1, "PRE_OUT", stand(11) },
+            .{ 1, "POST", stand(12) }, .{ 1, "COMB", stand(13) },
+        });
+    }
+    // a width off the 1024 grain has no split finish
+    try std.testing.expectError(error.NoSplitFinish, hcPre2Out(t, h, stand(6), stand(7), stand(8), stand(9), 1e-20, 1e-6, 20, stand(10), stand(11), stand(12), stand(13), part, ps, 5, 2560));
 }
 
 /// Checks launch `k` passes constexpr `name` as `v`.
