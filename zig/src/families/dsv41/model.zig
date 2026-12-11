@@ -678,7 +678,12 @@ pub const Model = struct {
         try ctx.synchronize(); // the setup's legacy-stream copies too
         // Tier S on rank 0, before it serves: every request the slab carries once against the helper, then the grace
         // deadline from here (r9Warm; rank 1 has no part in a request)
-        if (m.r9_want) try m.r9Warm();
+        // (a warm-up that cannot run fails no start: the rank serves as it would have without one; the grace deadline
+        // begins either way)
+        if (m.r9_want) {
+            m.r9Warm() catch |err| std.log.warn("dsv41: TF_DS_R9700=shared: the warm-up could not run ({t}); the rank serves without it", .{err});
+            if (m.r9) |*x| if (x.grace.begin(r9700.monoNow())) std.log.info("dsv41: TF_DS_R9700=shared: the grace deadline of {d:.0} us holds from here, until its span has passed from the first round or pass", .{x.us(x.grace.ticks())});
+        }
 
         // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers
         if (o.engram_dir) |edir| {
@@ -1607,8 +1612,8 @@ pub const Model = struct {
     /// A failure trips nothing: it is logged, that part of the warm-up ends, and the helper is asked whether it takes
     /// requests again (as a re-arm asks); if it does not, the first round finds the failure as before. A stale
     /// heartbeat: skipped with a line (the first round then serves without the offload, as before).
-    /// Then the grace deadline begins (r9700.Grace): what a warm-up cannot reach (the rounds' and passes' captured
-    /// graphs, which are made as their shapes come up) gets TF_DS_R9700_GRACE_US for TF_DS_R9700_GRACE_S.
+    /// Model.open then begins the grace deadline (r9700.Grace): what a warm-up cannot reach (the rounds' and passes'
+    /// captured graphs, which are made as their shapes come up) gets TF_DS_R9700_GRACE_US for TF_DS_R9700_GRACE_S.
     fn r9Warm(m: *Model) !void {
         const decision = if (m.r9) |*h| r9700.warmDecision(h.warm_ticks != 0, true, h.alive(r9700.monoNow())) else r9700.warmDecision(true, false, false);
         if (decision == .no_helper) {
@@ -1652,7 +1657,6 @@ pub const Model = struct {
                 }
             },
         }
-        if (r.grace.begin(r9700.monoNow())) std.log.info("dsv41: TF_DS_R9700=shared: the grace deadline of {d:.0} us holds from here, until its span has passed from the first round or pass", .{r.us(r.grace.ticks())});
     }
 
     /// What the warm-up's requests took on this rank (ns: a request's send, await and the wait for both).
