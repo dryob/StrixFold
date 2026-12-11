@@ -256,6 +256,7 @@ pub const Built = struct {
     absorb: [max_streams]bool = undefined,
     r: usize = 0,
     n: usize = 0,
+    head: round.HeadMode = .full, // TF_DS_HEAD_ARGMAX: the round's head mode (a redo runs it again the same way)
 
     /// Each window's ids written at its positions in its slot's sequence (the rows past them dropped: the rejected
     /// rows of the last round), then the round's rows in window order.
@@ -263,6 +264,7 @@ pub const Built = struct {
         if (wins.len == 0 or wins.len > max_streams) return error.BadRound;
         b.r = 0;
         b.n = wins.len;
+        b.head = .full;
         for (wins, 0..) |w, i| {
             if (w.slot >= max_streams or w.ids.len == 0) return error.BadRound;
             if (b.r + w.ids.len > max_rows) return error.WindowTooWide;
@@ -289,7 +291,7 @@ pub const Built = struct {
     pub fn last(b: *Built) !round.Rows {
         const R = b.r;
         if (R == 0 or b.n == 0) return error.BadRound;
-        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n] };
+        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n], .head = b.head };
     }
 };
 
@@ -1334,9 +1336,31 @@ pub const Lanes = struct {
                 try self.send(.plain);
             }
         }
+        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
+        var greedy = true;
+        for (windows) |w| {
+            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                greedy = false;
+            };
+        }
+        // TF_DS_HEAD_ARGMAX (off: .full, and the frame as before): the ranks' halves' argmax only when every row is
+        // greedy and no grammar row may read its logits row. With =1 the test gates (TF_DS_LOGITS_SHA) and the
+        // diagnostics that fetch the logits (TRACE_ROUNDS=2, ROUND_LOGITS_SHA) keep the full gather; =check gathers the
+        // full logits anyway (beside the halves' merge, compared each round), so it runs under them: the way to prove
+        // the new path exact on a gated run. Rank 1 takes the same mode from the frame
+        var head: round.HeadMode = .full;
+        const gated = logits_sha or tracedSource(greedy) != .none;
+        if (m.head_argmax != .off and greedy and (m.head_argmax == .check or !gated)) {
+            head = .argmax;
+            for (windows) |w| {
+                const l = self.streams.getPtr(w.stream) orelse continue;
+                if (l.grammar != null) head = .full;
+            }
+        }
         const t0 = m.now();
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
+            if (m.head_argmax != .off) try self.wire.int(gpa, u8, @intFromEnum(head)); // (in the plan: both ranks alike)
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -1349,7 +1373,9 @@ pub const Lanes = struct {
         }
         const t1 = m.now();
         defer r9700.plain_round = false;
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+        var rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+        rows.head = head;
+        self.built.head = head;
         m.verify(rows, self.built.absorb[0..windows.len]) catch |err| {
             if (err != error.R9700Failed) return err;
             // Tier S's fallback: the round's sums lack the shared expert, none of its results was read. The breaker
@@ -1361,13 +1387,6 @@ pub const Lanes = struct {
             std.log.warn("lanes: step {d} rank 0: the shared-expert offload ended; the round ran again without it ({d:.2} ms), the offload stays off", .{ self.step, @as(f64, @floatFromInt(m.now() - f0)) / 1e6 });
         };
         const t2 = m.now();
-        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
-        var greedy = true;
-        for (windows) |w| {
-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                greedy = false;
-            };
-        }
         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
         const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
         const traced: []const f32 = switch (tracedSource(greedy)) {
@@ -2555,6 +2574,13 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .verify => {
                 const nw = try r.int(u32);
                 if (nw == 0 or nw > max_streams) return error.BadFrame;
+                // TF_DS_HEAD_ARGMAX on (both ranks alike: the plan says so): the round's head mode follows the count
+                var head: round.HeadMode = .full;
+                if (m.head_argmax != .off) {
+                    const hv = try r.int(u8);
+                    if (hv > @intFromEnum(round.HeadMode.argmax)) return error.BadFrame; // (rank 0 sends full or argmax)
+                    head = @enumFromInt(hv);
+                }
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
                     const s: usize = try r.int(u32);
@@ -2566,7 +2592,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
                 }
                 try r.end();
-                const rows = try built.build(gpa, &seqs, wins[0..nw]);
+                var rows = try built.build(gpa, &seqs, wins[0..nw]);
+                rows.head = head;
+                built.head = head;
                 defer r9700.plain_round = false;
                 m.verify(rows, built.absorb[0..nw]) catch |err| try refused(m, err);
                 if (m.prof) {

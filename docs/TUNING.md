@@ -29,6 +29,17 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
 - **Link speed barely matters.** Raising the M5 pair's links from 19 to 51 Gb/s (Gen 2 to Gen 3 plus AMD's host-to-host
   setting) gave +1–2% decode and +6% prompt reading. Decode is limited by latency on small exchanges, not bandwidth.
   Details: [BOSGAME-M5.md](BOSGAME-M5.md#the-usb4-links).
+- **A greedy decode round can send 8 bytes a row instead of the head's logits (`HEAD_ARGMAX=1`, off by default).** Each
+  rank takes its own vocabulary half's argmax on the GPU and the ranks all-gather one (value, id) pair a row; they merge
+  it with the same comparison `argmaxRows` makes over `[rank 0 half | rank 1 half]` (the larger value, the lower id on a
+  tie, a NaN never larger, and 0 when the row's first value is NaN). The head GEMM and every logit are unchanged: the
+  round used to all-gather R × 64,640 fp32 (258 KiB a rank at one row, 1.5 MiB at six, 4.1 MiB at sixteen), now it
+  sends R × 8 bytes. A round whose logits something else reads keeps the full gather: a sampled row, a
+  grammar-constrained row, `LOGITS_SHA`, `ROUND_LOGITS_SHA` or `TRACE_ROUNDS=2`, probes. `HEAD_ARGMAX=check` runs both
+  and fails the round, with a log line naming the row and the two ids, if the merged token differs from `argmaxRows`
+  on the full logits; it also runs under `LOGITS_SHA`, which is how a gated run proves the new path exact. Both ranks
+  must agree: the setting is in the handshake's plan text (`head_argmax=1|check`) and changes the verify frame's layout;
+  the prompt cache (sf-disk) is kept across it. From orenaksakal/StrixFold (upstream's default is on; here it is off).
 
 ## TCP retransmits
 

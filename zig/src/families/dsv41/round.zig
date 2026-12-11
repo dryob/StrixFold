@@ -29,6 +29,7 @@ const exl3_experts2d = @import("exl3_experts2d.zig");
 const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
+const sampling = @import("sampling.zig");
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -100,6 +101,9 @@ pub const Rows = struct {
     bases: ?[]const i64 = null,
     ends: ?[]const i64 = null,
     windows: ?[]const Window = null,
+    /// TF_DS_HEAD_ARGMAX (off: always .full): how the round's head ends, the same on every rank (lanes.zig's verify
+    /// frame carries it when the setting is on); Model.verify maps it with the setting (check)
+    head: HeadMode = .full,
 
     fn slotOf(r: Rows, i: usize) i64 {
         return if (r.slots) |v| v[i] else 0;
@@ -114,6 +118,55 @@ pub const Rows = struct {
 
 /// A window of a concurrent round: its first row, its rows, its stream's ids through the window (Engram's n-grams).
 pub const Window = struct { row: usize, n: usize, seq: []const i32 };
+
+/// TF_DS_HEAD_ARGMAX (from orenaksakal/StrixFold 26619c3): how a round's head ends. full = the ranks all-gather the
+/// [R, vocab] fp32 logits (every consumer that reads them; the only mode with the setting off); argmax = each rank's
+/// own vocabulary half's argmax is all-gathered (8 B a row) and merged into the round's amax buffer with argmaxRows'
+/// choice; check = both, and Model.verify compares the merged ids with argmaxRows on the full logits (a mismatch fails
+/// the round).
+pub const HeadMode = enum(u8) { full = 0, argmax = 1, check = 2 };
+
+/// A rank's half-argmax pair: tf_ds_glue_argmax_half's 8-byte output, tf_ds_glue_head_merge's input.
+pub const HeadPair = extern struct { v: f32, id: u32 };
+
+/// The host's copy of tf_ds_glue_argmax_half's choice on one half of a row: the first largest, a NaN never larger;
+/// `first` (the half holds vocabulary index 0) reports a NaN value with id 0 when row[0] is NaN.
+pub fn halfArgmax(row: []const f32, first: bool) HeadPair {
+    var bv: f32 = -std.math.inf(f32);
+    var bi: u32 = 0x7fffffff;
+    for (row, 0..) |v, i| {
+        if (v == v and (v > bv or (v == bv and i < bi))) {
+            bv = v;
+            bi = @intCast(i);
+        }
+    }
+    if (first and row.len > 0 and row[0] != row[0]) return .{ .v = row[0], .id = 0 };
+    return .{ .v = bv, .id = bi };
+}
+
+/// The host's copy of tf_ds_glue_head_merge: out[0..rows] from pairs [world, rows] (a rank's (value, local id) a row),
+/// argmaxRows' answer over [rank 0 half | rank 1 half] (the larger value, the lower global id on a tie, NaN never
+/// larger, 0 when rank 0's row[0] was NaN).
+pub fn mergeHalfArgmax(pairs: []const HeadPair, rows: usize, world: usize, half: usize, out: []u32) void {
+    for (0..rows) |r| {
+        const v0 = pairs[r].v;
+        if (v0 != v0) {
+            out[r] = 0;
+            continue;
+        }
+        var bv = v0;
+        var bi: u32 = pairs[r].id;
+        for (1..world) |k| {
+            const p = pairs[k * rows + r];
+            const id: u32 = @intCast(k * half + @as(usize, p.id));
+            if (p.v > bv or (p.v == bv and id < bi)) {
+                bv = p.v;
+                bi = id;
+            }
+        }
+        out[r] = bi;
+    }
+}
 
 /// The index tensors rounds.py's _ix makes from a round's inputs, by row (int64 [R] each, gi [R, 2]).
 const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
@@ -217,6 +270,13 @@ pub const Round = struct {
     hl: u64, // fp32 [R, columns]
     hg: u64, // fp32 [world, R, columns]
     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
+    // TF_DS_HEAD_ARGMAX (useHeadArgmax; zero with the setting off): the half-argmax pairs' gather [world, R] (8 B a row,
+    // in-place on HIP: this rank's block is its send) and its send buffer; `head` is the round's mode (Model.verify sets
+    // it), `amax` the u32 [R] the merge writes
+    hp: u64 = 0,
+    hpair: u64 = 0,
+    head: HeadMode = .full,
+    amax: u64 = 0,
     taps: u64, // bf16 [R, taps * D]
     // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
     wo_suh: []u64,
@@ -411,8 +471,21 @@ pub const Round = struct {
         rd.pf_fork = null;
         rd.pf_join = null;
         rd.pf_out = false;
+        rd.hp = 0;
+        rd.hpair = 0;
+        rd.head = .full;
+        rd.amax = 0;
         rd.timer = null;
         return rd;
+    }
+
+    /// TF_DS_HEAD_ARGMAX: the half-argmax pairs' buffers (taken only when the setting is on, so a round with it off
+    /// allocates exactly what it did).
+    pub fn useHeadArgmax(rd: *Round, e: *const Engine, a: *prompt.Arena) !void {
+        if (rd.hpair != 0) return;
+        const R = e.round_rows;
+        rd.hp = try a.take(R * @sizeOf(HeadPair));
+        rd.hpair = try a.take(e.world * R * @sizeOf(HeadPair));
     }
 
     /// The mixes' side work (the dots of the stored streams and the Sinkhorn) on a stream of its own, as the served
@@ -985,7 +1058,7 @@ pub const Graphs = struct {
     dropped: u64 = 0,
     tick: u64 = 0,
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: u8 = 0 };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: u8 = 0, head: u8 = 0 };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry, used: u64 = 0 };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -1124,7 +1197,10 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .skip_shared = rd.skip_shared }, e, rd, ch, cs, rings, &cy, li, end);
+            // TF_DS_HEAD_ARGMAX: a round that needs the full logits and one that takes the halves' argmax gather
+            // different bytes: their stretches are different graphs (the key; 0, as before, with the setting off)
+            const head: u8 = if (probe != null or two2d(e) != null) 0 else @intFromEnum(rd.head);
+            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .skip_shared = rd.skip_shared, .head = head }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;
@@ -1228,11 +1304,26 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
     try Probe.check(probe, .head_cols, w.layers.len, hl);
     const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
-    if (two2d(e)) |tw| try tw.quarters(e, hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
-    try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
-    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    // TF_DS_HEAD_ARGMAX: a probe or the 2D split reads (or writes) the full logits, so they keep the full gather
+    // whatever the round's mode; .full (the only mode with the setting off) is the path as it was
+    const head_mode: HeadMode = if (probe != null or two2d(e) != null) .full else rd.head;
+    if (head_mode != .argmax) {
+        if (two2d(e)) |tw| try tw.quarters(e, hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
+        try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+        for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    }
+    if (head_mode == .argmax or head_mode == .check) {
+        // this rank's own half (hl, its vocabulary columns) as a (value, id) pair a row, the ranks' pairs all-gathered
+        // (8 B a row), and the merge into the round's amax with argmaxRows' choice over [rank 0 half | rank 1 half].
+        // The head GEMM and hl are the full path's; no logit is computed differently.
+        if (e.world != 2 or rd.hpair == 0 or rd.amax == 0) return notPorted(@src());
+        const pair = e.sendOf(rd.hp, rd.hpair, R * @sizeOf(HeadPair));
+        try e.ops.argmaxHalf(e.s, hl, hn, hn, R, pair, e.comm.rank == 0);
+        try e.comm.allGather(.at(.round_head_amax, w.layers.len), pair, rd.hpair, R, .u64, e.s);
+        try e.ops.headMerge(e.s, rd.hpair, R, e.world, hh, rd.amax);
+    }
     try rd.mark(e, .head);
-    try Probe.check(probe, .logits, w.layers.len, rd.logits);
+    if (head_mode != .argmax) try Probe.check(probe, .logits, w.layers.len, rd.logits);
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
@@ -1342,6 +1433,53 @@ test "context buckets as graph.py makes them" {
 fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
     return error.NotPortedYet;
+}
+
+test "TF_DS_HEAD_ARGMAX: the halves' argmax and their merge take argmaxRows' choice" {
+    const half = 41;
+    const world = 2;
+    const vocab = world * half;
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const rows = 11;
+    var x: [rows][vocab]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(20261210);
+    for (&x) |*r| {
+        for (r) |*v| v.* = rng.random().floatNorm(f32) * 8;
+    }
+    x[1][5] = 7.0;
+    x[1][half + 9] = 7.0; // equal maxima across the halves: the lower id
+    x[2][half - 1] = -3.0;
+    x[2][half] = -3.0; // equal at the boundary
+    @memset(&x[3], -1.0);
+    x[3][3] = -0.0;
+    x[3][7] = 0.0; // -0.0 before +0.0: equal, the first
+    x[4][0] = nan;
+    x[4][half + 1] = 1e9; // a leading NaN: 0, whatever the rest
+    x[5][11] = nan;
+    x[5][half + 4] = nan; // NaNs never win
+    @memset(&x[6], -inf); // all -inf: 0
+    @memset(&x[7], nan); // all NaN: 0
+    x[8][12] = inf;
+    x[8][half + 2] = inf; // +inf twice: the lower id
+    @memset(&x[9], 3.5); // all equal: 0
+    @memset(x[10][half..], nan); // rank 1's half all NaN: nothing from it can win
+    var pairs: [world * rows]HeadPair = undefined; // [rank, rows]
+    for (0..rows) |r| {
+        pairs[r] = halfArgmax(x[r][0..half], true);
+        pairs[rows + r] = halfArgmax(x[r][half..], false);
+    }
+    var got: [rows]u32 = undefined;
+    mergeHalfArgmax(&pairs, rows, world, half, &got);
+    for (0..rows) |r| try std.testing.expectEqual(@as(u32, @intCast(sampling.argmax(&x[r]))), got[r]);
+}
+
+test "TF_DS_HEAD_ARGMAX off: a round's head mode and its graph key are as before" {
+    const k: Graphs.Key = .{ .rows = 6, .bucket = 512, .stretch = 1 };
+    try std.testing.expectEqual(@as(u8, 0), k.head);
+    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(HeadMode.full));
+    const r: Rows = .{ .ids = &.{}, .pos = &.{} };
+    try std.testing.expectEqual(HeadMode.full, r.head);
 }
 
 test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream is refused" {

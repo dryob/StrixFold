@@ -77,6 +77,9 @@ if [ -s "$here/engram-readers" ]; then er=$(tr -cd 0-9 < "$here/engram-readers" 
 [ "$RANK" = 0 ] && [ -e "$here/coll-time" ] && extra+=(TF_DS_COLL_TIME=1)
 # a test's gate (rank 0): each prompt's logits' sha256 in the log
 [ "$RANK" = 0 ] && [ -e "$here/logits-sha" ] && extra+=(TF_DS_LOGITS_SHA=1)
+# the head halves' argmax exchange (TF_DS_HEAD_ARGMAX=1 or check, EVERY rank alike: the same file content on both hosts or
+# no file on either; the handshake refuses a pair that differs): the first word of $here/head-argmax
+if [ -s "$here/head-argmax" ]; then ha=$(head -n 1 "$here/head-argmax" | tr -cd 'a-z0-9' | head -c 8); case $ha in 1|check) extra+=(TF_DS_HEAD_ARGMAX="$ha");; esac; fi
 # Tier H's ceiling probe (the w61-tierh build, every rank alike): R9_HOTSKIP = a placement file's name in this directory
 [ -n "${R9_HOTSKIP:-}" ] && extra+=(TF_DS_R9700_HOTSKIP="$here/$R9_HOTSKIP")
 exec flock -n /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"
