@@ -173,6 +173,9 @@ pub const Options = struct {
 /// forward runs twice; 2 = every round runs whole (forward and absorb) with every shared expert left out, its results
 /// dropped, then again as it should: what Tier S's fallback does after a failed offload, on every round.
 var round_twice: u8 = 0;
+/// TF_COLL_DECODE_WAIT names mwaitx and the CPU has it (Model.open): the lanes thread's waits for a round's stream
+/// poll with the primitive (syncStream). Unset: false, and a round's stream waits look up no plan.
+var decode_mwaitx: bool = false;
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
@@ -318,6 +321,7 @@ pub const Model = struct {
         round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch return error.BadSetting else 0;
         if (round_twice > 2) return error.BadSetting;
         if (round_twice != 0) std.log.info("dsv41: TF_DS_ROUND_TWICE={d}: every decode round runs twice (a replay test)", .{round_twice});
+        decode_mwaitx = if (std.c.getenv("TF_COLL_DECODE_WAIT") != null) host_wait.decodePlan().mwaitx else false;
         r9700.shared = if (std.c.getenv("TF_DS_R9700")) |v| (if (std.mem.eql(u8, std.mem.span(v), "shared")) true else if (std.mem.span(v).len == 0) false else return error.BadSetting) else false; // every rank alike
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
@@ -1745,10 +1749,11 @@ pub const Model = struct {
     /// The lanes thread's decode wait for the GPU. With TF_COLL_DECODE_WAIT=mwaitx it polls the stream's completion
     /// with an MWAITX timer pause between queries instead of the driver's blocking synchronize; a query that succeeds
     /// means what synchronize's return means (every queued item finished, its results visible), so the work, its order
-    /// and every value are unchanged. The default (spin) keeps the blocking call exactly as it was.
+    /// and every value are unchanged. The default (spin) keeps the blocking call exactly as it was: the setting is read
+    /// once, at open (decode_mwaitx), so a round without it looks up no plan.
     fn syncStream(m: *Model) !void {
+        if (!decode_mwaitx) return m.stream.synchronize();
         const p = host_wait.decodePlan();
-        if (!p.mwaitx) return m.stream.synchronize();
         while (!(try m.stream.done())) host_wait.pauseNs(p, p.poll_ns);
     }
 

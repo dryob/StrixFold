@@ -399,7 +399,7 @@ pub const TcpProxy = struct {
     }
 
     fn proxyLoop(t: *TcpProxy) void {
-        host_wait.nameThread("tf-proxy");
+        if (t.decode.gated()) host_wait.nameThread("tf-proxy"); // (spin, the default: the thread as it was, unnamed)
         pin(t.proxy_cpu);
         const core: Core = .{
             .shared = t.shared,
@@ -421,7 +421,7 @@ pub const TcpProxy = struct {
     }
 
     fn secondLoop(t: *TcpProxy) void {
-        host_wait.nameThread("tf-proxy2");
+        if (t.decode.gated()) host_wait.nameThread("tf-proxy2");
         pin(t.proxy_cpu2);
         const code = t.second.run();
         if (code != 0) t.poison(code);
@@ -588,10 +588,12 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         th.join();
     };
     t.thread = try std.Thread.spawn(.{}, TcpProxy.proxyLoop, .{t});
+    // (the line as it was before TF_COLL_DECODE_WAIT unless that leaves spin; a decode wait is spin or mwaitx)
+    const waits: []const u8 = if (t.decode.gated()) "; decode-phase waits mwaitx" else "";
     if (t.w2 != null) {
-        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy threads on CPUs {d} and {d}, gathers of {d} KiB and more split over both cables; larger gathers through tcp_host; decode-phase waits {s}", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu, proxy_cpu2, stripe_kib, @tagName(t.decode.mode) });
+        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy threads on CPUs {d} and {d}, gathers of {d} KiB and more split over both cables; larger gathers through tcp_host{s}", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu, proxy_cpu2, stripe_kib, waits });
     } else {
-        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy thread on CPU {d}; larger gathers through tcp_host; decode-phase waits {s}", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu, @tagName(t.decode.mode) });
+        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy thread on CPU {d}; larger gathers through tcp_host{s}", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu, waits });
     }
     return t.coll_();
 }

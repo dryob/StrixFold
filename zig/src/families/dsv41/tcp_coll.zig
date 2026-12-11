@@ -703,7 +703,13 @@ pub fn openHost(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, ran
     t.* = .{ .gpa = gpa, .ctx = ctx, .d = d, .rank = rank, .w = w, .io = io, .wait = opt.wait, .decode = opt.decode, .staged = staged, .uploaded = uploaded, .gpu_wait_ns = s.gpu_wait_ns, .gpu_warn_ns = s.gpu_warn_ns, .staging = s.staging, .copy = copy, .start = start, .chunk_ready = ready, .pipe_min = s.pipe_min, .chunk = s.chunk };
     // the exchange worker only with TF_COLL_LINK_THREADS: without it gatherEnd runs the chunks itself, as before
     if (opt.link_threads) t.worker = std.Thread.spawn(.{}, TcpColl.workerLoop, .{t}) catch null;
-    std.log.info("collectives: tcp_host over {d} data link(s) from port {d}, stripe >= {d} MiB, RTO floor {d} us, progress deadline {d} ms (a peer's arrival: {d} ms), GPU waits fail after {d} s (logged past {d} s), {s} staging, gathers >= {d} MiB pipelined in {d} MiB chunks, async_worker={}, prompt-phase waits {s}, decode-phase waits {s}", .{ se.links, s.data_port + port_offset, s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.opt.arrival_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, s.gpu_warn_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20, t.worker != null, @tagName(t.wait.mode), @tagName(t.decode.mode) });
+    // (the line as it was before those settings unless one of them is on)
+    var tail_buf: [96]u8 = undefined;
+    const tail: []const u8 = if (t.worker != null or t.wait.gated() or t.decode.gated())
+        std.fmt.bufPrint(&tail_buf, ", async_worker={}, prompt-phase waits {s}, decode-phase waits {s}", .{ t.worker != null, @tagName(t.wait.mode), @tagName(t.decode.mode) }) catch ""
+    else
+        "";
+    std.log.info("collectives: tcp_host over {d} data link(s) from port {d}, stripe >= {d} MiB, RTO floor {d} us, progress deadline {d} ms (a peer's arrival: {d} ms), GPU waits fail after {d} s (logged past {d} s), {s} staging, gathers >= {d} MiB pipelined in {d} MiB chunks{s}", .{ se.links, s.data_port + port_offset, s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.opt.arrival_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, s.gpu_warn_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20, tail });
     return t;
 }
 

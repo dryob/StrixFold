@@ -2504,7 +2504,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
     var passes: Passes = .{}; // the prompt pass paused (fill_pause) for the other streams' rounds, or for a cut-in
     var prompt_gap = false; // the last frame was a prompt pass's: the next arrives a chunk of GPU work later
     // only when TF_COLL_PROMPT_WAIT leaves spinning (mwaitx or block); spin, the default, polls every frame as before
-    const prompt_parks = host_wait.promptPlan().gated();
+    const prompt_parks = if (std.c.getenv("TF_COLL_PROMPT_WAIT") != null) host_wait.promptPlan().gated() else false;
     while (true) {
         // the next primitive, polled for 20 ms before the read blocks (rank 0 sends it a fraction of a millisecond
         // after this rank's GPU goes idle in a decode; a sleeping thread would add its core's wake-up to every frame).
