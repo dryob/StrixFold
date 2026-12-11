@@ -352,7 +352,7 @@ struct Engine {
     U64 x,y,xg,xu,xd,z,ids,count,members,epoch,ready,readycnt,gucnt,dcnt,pick;
     U64 g,u,h,raw,counters[3];
     // the drafter's decode scratch (exl3_experts.DecodeScratch at R rows of DSL slots), logits, picks and weights
-    U64 dxr,dyo,dpart,dfcnt,dpick,dmw,dxg,dxu,dxd,dz,dy,dcnt_gu,dcnt_d,depoch,dready,dready_cnt,dids,dcount,dmembers;
+    U64 dseq,dxr,dyo,dpart,dfcnt,dpick,dmw,dxg,dxu,dxd,dz,dy,dcnt_gu,dcnt_d,depoch,dready,dready_cnt,dids,dcount,dmembers;
     hipGraphExec_t graphs[L][R]{};
     hipGraphExec_t dgraphs[2*DS][R]{};   // [stage][rows]; DS.. : the routed-only requests
     hipGraphExec_t heads[2*DS][R]{};     // the armed heads (TF_P5_DRX_ARM): drx_wait, then the same stage
@@ -470,6 +470,7 @@ struct Engine {
         constexpr int P=R*DSL, MAXU=P<DE?P:DE;
         dxr=alloc(2*size_t(R)*D);   // the drafter's own copy of the request rows (decode_prep reads it): never the
                                     // shared graphs' x, so a drafter chain on dstream and a shared graph never share a buffer
+        dseq=alloc(8);   // the drafter graphs' request sequence (the shared graphs keep request_seq)
         dyo=alloc(4*size_t(R)*D);   // TF_P5_DRX_REPLY=copy: the combine's rows before their copy (not the shared y)
         dpart=alloc(4*size_t(R)*KC*NE);dfcnt=alloc(4);dpick=alloc(4*P);dmw=alloc(4*P);
         dxg=alloc(2*size_t(P)*D);dxu=alloc(2*size_t(P)*D);dxd=alloc(2*size_t(P)*DI);
@@ -504,7 +505,7 @@ struct Engine {
         const int p=r*slots, maxu=std::min(p,DE), mt=(r+15)/16;
         hipLaunchKernelGGL(drx_front,dim3(KC),dim3(FT),0,stream,static_cast<const uint4*>(src),ptr<uint4>(dxr),
                            ptr<const __half>(s.gate_w),ptr<float>(dpart),ptr<const float>(s.gate_b),ptr<int32_t>(dpick),
-                           ptr<float>(dmw),dscale,r,ptr<int>(dfcnt),sl,ptr<U64>(request_seq),st,ptr<const int>(gp),sl?acq:1,slots);
+                           ptr<float>(dmw),dscale,r,ptr<int>(dfcnt),sl,ptr<U64>(dseq),st,ptr<const int>(gp),sl?acq:1,slots);
         Prep pp={dxr,D,dpick,s.suh_g,s.suh_u,dxg,dxu,D,slots,DE,r,dids,dcount,dmembers,r,0,dy,0,out,D,1,depoch};
         Group v={dxg,dxu,s.tp[0],s.tp[1],s.k2[0],s.k2[1],dids,dcount,dmembers,dz,D,DI,p,skg,r,slots,{}};
         v.ep.pick=dpick;v.ep.E=DE;v.ep.svh_g=s.svh_g;v.ep.svh_u=s.svh_u;v.ep.suh_d=s.suh_d;v.ep.xd=dxd;v.ep.limit=dlimit;
@@ -570,7 +571,7 @@ struct Engine {
         if(head)hipLaunchKernelGGL(drx_wait,dim3(1),dim3(32),0,stream,slab,arm_dev,ptr<int>(go),st,uint32_t(l),uint32_t(r));
         moe(stage_of(l),r,ptr<void>(sx),drx_direct?sy:dyo,slab,st,slots_of(l),head?go:0);
         const auto& sg=stages[stage_of(l)];
-        hipLaunchKernelGGL(drx_reply,dim3(1),dim3(256),0,stream,slab,ptr<float4>(dyo),drx_direct?0:r*D/4,ptr<U64>(request_seq),st,
+        hipLaunchKernelGGL(drx_reply,dim3(1),dim3(256),0,stream,slab,ptr<float4>(dyo),drx_direct?0:r*D/4,ptr<U64>(dseq),st,
                            ptr<const int32_t>(dids),ptr<const int32_t>(dcount),ptr<const int32_t>(sg.k2[0]),ptr<const int32_t>(sg.k2[1]),
                            ptr<const int32_t>(sg.k2[2]),publish,ptr<const int>(head?go:0));
     }
@@ -669,7 +670,7 @@ void server(Mapping& m,Engine& e,int rate_khz){
     stats.rate_khz=rate_khz;
     struct AtExit {~AtExit(){stats.print("exit");}} at_exit;   // SIGTERM / SIGINT end the loop below; errors too
     // an armed head must not outlive the loop (an error included): its drx_wait would spin until the next request
-    struct Cancel {Engine& e;~Cancel(){if(e.arm)__atomic_store_n(&e.arm->cancel,1u,__ATOMIC_RELEASE);}} cancel_on_exit{e};
+    struct Cancel {Engine& e;~Cancel(){if(e.arm){__atomic_store_n(&e.arm->cancel,1u,__ATOMIC_RELEASE);hipStreamSynchronize(e.dstream);}}} cancel_on_exit{e};
     const char* every_env=getenv("TF_P5_STATS_EVERY");
     const U64 every=every_env?strtoull(every_env,nullptr,10):0;
     // Materialize every graph before announcing a usable epoch. Pre-run against no slab
