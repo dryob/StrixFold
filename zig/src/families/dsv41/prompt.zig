@@ -190,6 +190,12 @@ pub const Engine = struct {
         return e.c.top_k + 1;
     }
 
+    fn shareSplitIndexer(e: *const Engine, flag: ?[]const u8, zip: bool, phase_timer: bool) bool {
+        // Only the HIP TP2 zipped path is audited. Its indexer mixes Tri and Ops launches on one FIFO.
+        return gpu.backend == .hip and e.world == 2 and zip and !phase_timer and
+            e.s.handle == e.t.stream.handle and std.mem.eql(u8, flag orelse "", "1");
+    }
+
     /// A sequence's window ring for one layer: bf16 [window + RING_EXTRA, head_dim].
     pub fn ringBytes(e: *const Engine) usize {
         return (e.c.window + ring_extra) * e.c.head_dim * 2;
@@ -349,6 +355,16 @@ pub const Chunk = struct {
     }
 
     pub fn init(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !Chunk {
+        return initWithIndexer(e, a, cap, tokens, null);
+    }
+
+    /// The second half of Model.fillSplit; `first` was allocated from the same engine and arena.
+    pub fn initSplitHalf(e: *const Engine, a: *Arena, cap: usize, tokens: usize, first: *const Chunk, zip: bool, phase_timer: bool) !Chunk {
+        const flag = if (std.c.getenv("TF_DS_PREFILL_SHARE_INDEXER")) |v| std.mem.span(v) else null;
+        return initWithIndexer(e, a, cap, tokens, if (e.shareSplitIndexer(flag, zip, phase_timer)) first else null);
+    }
+
+    fn initWithIndexer(e: *const Engine, a: *Arena, cap: usize, tokens: usize, first: ?*const Chunk) !Chunk {
         const c = e.c;
         const d = c.hidden;
         const hc = c.hc;
@@ -445,32 +461,13 @@ pub const Chunk = struct {
             ch.iw = try a.take(cap * c.index_heads * 2);
             ch.vis = try a.take(cap * 8);
             ch.vis_blk = try a.take(cap * 8);
-            // the indexer's row blocks keep rows * n_comp under 2^24 (model.py rb), so their keys under key_elems
-            const ke: usize = @min(cap * ch.max_comp, key_elems); // (typed: @min with a comptime bound narrows)
-            ch.keys = try a.take(ke * 8);
-            ch.score = try a.take(ke * 4);
-            ch.tmax = try a.take((ke / tri_index.tile + cap) * 8);
-            ch.cidx = try a.take(cap * c.index_topk * 8);
-            ch.ktop = try a.take(cap * c.index_topk * 8);
-            ch.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
-            // the pool: only past candidate_blocks blocks, so a row block holds at most key_elems / 2048 rows there
-            const cb = c.candidate_block;
-            ch.pool_ms = (ch.max_comp + cb - 1) / cb;
-            if (ch.pool_ms > c.candidate_blocks) {
-                ch.pool = try a.take(cap * ch.pool_ms);
-                ch.bmax = try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
-                ch.pidx = try a.take(cap * c.candidate_blocks * 8);
-            }
-            ch.every = try a.take(cap * 8);
+            try ch.allocIndexerScratch(a, c, first);
             {
                 const ev = try std.heap.page_allocator.alloc(i64, cap);
                 defer std.heap.page_allocator.free(ev);
                 @memset(ev, tri_index.every_vis);
                 try upload(e, ch.every, ev.ptr, cap * 8);
                 try e.s.synchronize(); // (the host copy is freed next)
-            }
-            if (tri_index.prunes(ch.max_comp, c.index_topk)) {
-                ch.pbufs = .{ .tpos = try a.take(pruned_rows * c.index_topk * 8), .cand = try a.take(pruned_rows * c.index_topk * tri_index.tile * 8), .every = ch.every };
             }
         }
         for (e.w.layers) |lay| {
@@ -562,6 +559,40 @@ pub const Chunk = struct {
         exl3_prefill.hadamard(&had);
         try upload(e, ch.ws.h, &had, had.len * 2);
         return ch;
+    }
+
+    fn allocIndexerScratch(ch: *Chunk, a: *Arena, c: *const Config, first: ?*const Chunk) !void {
+        const cap = ch.cap;
+        const donor = if (first) |f| if (f.cap == cap and f.max_comp == ch.max_comp) f else null else null;
+        // Row-block indexer temporaries only. Attention, other layers and collectives keep their own buffers.
+        // The indexer's row blocks keep rows * n_comp under 2^24 (model.py rb), so their keys under key_elems.
+        const ke: usize = @min(cap * ch.max_comp, key_elems);
+        ch.keys = if (donor) |f| f.keys else try a.take(ke * 8);
+        ch.score = if (donor) |f| f.score else try a.take(ke * 4);
+        ch.tmax = if (donor) |f| f.tmax else try a.take((ke / tri_index.tile + cap) * 8);
+        ch.cidx = try a.take(cap * c.index_topk * 8);
+        ch.ktop = try a.take(cap * c.index_topk * 8);
+        ch.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
+        // the pool: only past candidate_blocks blocks, so a row block holds at most key_elems / 2048 rows there
+        const cb = c.candidate_block;
+        ch.pool_ms = (ch.max_comp + cb - 1) / cb;
+        ch.pool = 0;
+        ch.bmax = 0;
+        ch.pidx = 0;
+        if (ch.pool_ms > c.candidate_blocks) {
+            ch.pool = try a.take(cap * ch.pool_ms);
+            ch.bmax = try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
+            ch.pidx = try a.take(cap * c.candidate_blocks * 8);
+        }
+        ch.every = try a.take(cap * 8);
+        ch.pbufs = .{ .tpos = 0, .cand = 0, .every = 0 };
+        if (tri_index.prunes(ch.max_comp, c.index_topk)) {
+            ch.pbufs = .{
+                .tpos = if (donor) |f| f.pbufs.tpos else try a.take(pruned_rows * c.index_topk * 8),
+                .cand = if (donor) |f| f.pbufs.cand else try a.take(pruned_rows * c.index_topk * tri_index.tile * 8),
+                .every = ch.every,
+            };
+        }
     }
 };
 
@@ -1054,6 +1085,7 @@ fn visBlock(e: *const Engine, ch: *const Chunk, r0: usize, m: usize) !u64 {
 /// queries (idx_wq_b of q's latent, RoPE, fp4_qd's bytes), the heads' weights (x.float() @ idx_proj.t() through cuBLAS,
 /// or aux.gate_logits from the fp16 weight; to bf16, times idx_dim ** -0.5 * idx_heads ** -0.5), each row's int64 keys
 /// of the kv source's index keys and the top-k selection into cidx.
+/// Shared split scratch must stay on the compute stream: Ops and Tri consume it here, never the gather stream.
 fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, wqb: weights.Linear, src: usize, n_comp_end: usize, rope: Rope) !void {
     const lay = e.w.layers[li];
     const c = e.c;
@@ -1784,6 +1816,56 @@ pub fn endLayer(ch: *Chunk) void {
 
 test "hd ** -0.5 as the served build passes it" {
     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
+}
+
+test "split indexer scratch aliases only ephemeral buffers on the opted-in compute stream" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const testing = std.testing;
+    // Synthetic device addresses: both sets of allocations fit this arena block without entering the driver.
+    var a: Arena = .{ .d = undefined, .n = 1, .cur = 0 };
+    a.blocks[0] = .{ .d = undefined, .ptr = 0x1000_0000, .len = Arena.block };
+    var e: Engine = undefined;
+    e.s = .{ .d = undefined, .handle = @ptrFromInt(1) };
+    e.t = .{ .stream = e.s };
+    e.world = 2;
+
+    var c: Config = undefined;
+    c.index_topk = 32;
+    c.candidate_block = 64;
+    c.candidate_blocks = 8;
+    var first: Chunk = undefined;
+    first.cap = 64;
+    first.max_comp = 32769;
+    try first.allocIndexerScratch(&a, &c, null);
+    try testing.expect(first.pbufs.cand != 0);
+
+    var second: Chunk = undefined;
+    second.cap = first.cap;
+    second.max_comp = first.max_comp;
+    try second.allocIndexerScratch(&a, &c, if (e.shareSplitIndexer(null, true, false)) &first else null);
+    for ([_]u64{ first.keys, first.score, first.tmax, first.pbufs.tpos, first.pbufs.cand }, [_]u64{ second.keys, second.score, second.tmax, second.pbufs.tpos, second.pbufs.cand }) |x, y| try testing.expect(x != y);
+
+    try testing.expect(!e.shareSplitIndexer("0", true, false));
+    try testing.expect(!e.shareSplitIndexer("true", true, false));
+    try testing.expect(!e.shareSplitIndexer("1", false, false));
+    try testing.expect(!e.shareSplitIndexer("1", true, true));
+    e.world = 4;
+    try testing.expect(!e.shareSplitIndexer("1", true, false));
+    e.world = 2;
+    e.t.stream.handle = @ptrFromInt(2);
+    try testing.expect(!e.shareSplitIndexer("1", true, false));
+    e.t.stream = e.s;
+    const private_bytes = a.used;
+    try second.allocIndexerScratch(&a, &c, if (e.shareSplitIndexer("1", true, false)) &first else null);
+    try testing.expectEqualSlices(u64, &.{ first.keys, first.score, first.tmax, first.pbufs.tpos, first.pbufs.cand }, &.{ second.keys, second.score, second.tmax, second.pbufs.tpos, second.pbufs.cand });
+    for ([_]u64{ first.cidx, first.cidxp, first.ktop, first.pool, first.bmax, first.pidx, first.every }, [_]u64{ second.cidx, second.cidxp, second.ktop, second.pool, second.bmax, second.pidx, second.every }) |x, y| try testing.expect(x != y);
+    try testing.expectEqual(second.every, second.pbufs.every);
+    // The omitted bytes are exactly keys, score, tile maxima, tile positions and tile candidates.
+    try testing.expectEqual(@as(usize, 33_948_936), private_bytes / 2 - (a.used - private_bytes));
+
+    second.max_comp += 1;
+    try second.allocIndexerScratch(&a, &c, &first);
+    try testing.expect(first.keys != second.keys and first.pbufs.cand != second.pbufs.cand);
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
