@@ -499,12 +499,18 @@ pub const Model = struct {
         // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
         // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
         // over the links
+        const engram_startup = gpu.backend == .hip and o.world == 2 and m.split_min > 0 and m.split_zip and
+            m.engram_rows and c.engram_layers.slice().len > 0;
         m.fan = try fan_mod.Fan.open(io, o.master, o.port, o.rank, o.world);
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
             var plan: [512]u8 = undefined;
-            const id = try m.identity(o, &plan);
+            var id = try m.identity(o, &plan);
             m.plan_text = try a.dupe(u8, id.plan);
+            // Refuse mixed binaries at the identity handshake; the startup frame does not change the disk plan.
+            const ready_flag = " engram_startup=1";
+            var handshake_plan: [plan.len + ready_flag.len]u8 = undefined;
+            if (engram_startup) id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}", .{ id.plan, ready_flag });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
@@ -699,6 +705,8 @@ pub const Model = struct {
             }
         }
         if (o.side) try m.rd.useSide(&m.eng);
+        errdefer m.rd.dropSide(&m.eng);
+        errdefer m.rd.dropPrefetch();
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
         if (o.drafts) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
@@ -727,6 +735,10 @@ pub const Model = struct {
         }
 
         // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers
+        errdefer if (m.tables) |*t| t.close();
+        errdefer if (m.epool) |p| p.deinit(gpa);
+        errdefer if (m.aio) |x| x.deinit();
+        errdefer if (m.paio) |x| x.deinit();
         if (o.engram_dir) |edir| {
             const map_text = try std.Io.Dir.cwd().readFileAlloc(io, o.token_map orelse return error.NoTokenMap, a, .limited(1 << 26));
             const map = try std.json.parseFromSliceLeaky([]i32, a, map_text, .{});
@@ -763,6 +775,7 @@ pub const Model = struct {
         } else if (c.engram_layers.slice().len > 0) return error.NoEngramTables;
 
         // a vision checkpoint's image routing bias (without it a prompt with images is refused; text runs as ever)
+        errdefer if (m.img_buf) |*b| b.free();
         if (gpu.features.vision and c.vision and o.modalities == .text_image) {
             const path = o.vision_bias orelse try std.fs.path.join(a, &.{ o.kit_dir, "vision", "gate_bias_vl.safetensors" });
             // HIP: both ranks need it (a rank without it would refuse the spans its peer routes): none starts without
@@ -772,7 +785,16 @@ pub const Model = struct {
         }
 
         // fillSplit's Engram rows exchange: the peer's projection of this rank's columns (both ranks alike)
-        if (m.split_min > 0 and m.split_zip and m.engram_rows and m.eh != null and prompt.engramHalves(&m.eng)) try prompt.engramPeerLoad(&m.eng, &m.arena);
+        if (engram_startup) {
+            // Readiness includes the local setup and warm-up above. Do not spend the GPU gather's peer-arrival
+            // deadline waiting for any of that work on the other rank.
+            const control = m.fan.links[0] orelse return error.NoControlLink;
+            control.engramStartupReady(io, fan_mod.link_wait_s * std.time.ns_per_s) catch |err| {
+                std.log.warn("dsv41: rank {d} Engram startup readiness failed ({t})", .{ o.rank, err });
+                return err;
+            };
+            try prompt.engramPeerLoad(&m.eng, &m.arena);
+        }
         m.host_pos = try a.alloc(i64, chunk_rows);
         m.ids64 = try a.alloc(i64, chunk_rows);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
