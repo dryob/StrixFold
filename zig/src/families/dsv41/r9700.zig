@@ -8,6 +8,9 @@
 //! the round with R9700Failed. The fallback is lanes.zig's: the breaker trips (`tripped`), rank 0 tells rank 1 (a redo
 //! frame) and both run that round again without the offload, as every round after it (a decode round leaves the same
 //! state when it runs twice: TF_DS_ROUND_TWICE's test).
+//! A start: before the rank serves, every request the slab can carry is run once against the helper with a long
+//! deadline, its results dropped and a failure no trip (model.zig r9Warm), and for a while after the offload opens and
+//! after each re-arm the await's deadline is a longer one (Grace): the first requests after a start were seen late.
 //! The report (the log's "r9700:" lines: at a trip, when the model closes, and every TF_DS_R9700_REPORT replies) is
 //! split by what a request was for (Class): the kernels count every request alike in State, whose layout is the
 //! kit's, so the host takes the counters' change after each round and after each drafter pass (harvest).
@@ -96,6 +99,80 @@ pub fn rearmDue(now_ns: u64) bool {
     return shared and tripped and rearm_ns != 0 and trips <= rearm_max and now_ns -% tripped_at >= rearm_ns;
 }
 
+/// The await's deadline in wall-clock ticks: `normal`, or `long` while a grace period runs: TF_DS_R9700_GRACE_S seconds
+/// from the first round or pass after the offload opens and after each re-arm (TF_DS_R9700_GRACE_US). The span runs
+/// from that first request, not from the open: what is cold after a start is cold until traffic comes, however long
+/// the rank sat idle. Times are the host's monotonic ns. A captured graph holds the deadline it was captured with, so
+/// round.Graphs and draft.PassGraphs key their captures by `on` and drop the grace ones when it ends (model.zig
+/// r9GraceTick).
+pub const Grace = struct {
+    normal: u64,
+    long: u64 = 0,
+    span_ns: u64 = 0, // 0: no grace period
+    until: u64 = 0,
+    on: bool = false,
+    waiting: bool = false, // begun, and no round or pass since: the span starts at the first one (use)
+
+    /// A grace period begins (the offload opened, or was re-armed); false when there is none to begin (off, or the
+    /// grace deadline is no longer than the normal one).
+    pub fn begin(g: *Grace, now_ns: u64) bool {
+        if (g.span_ns == 0 or g.long <= g.normal) return false;
+        g.on = true;
+        g.waiting = true;
+        g.until = now_ns +| g.span_ns;
+        return true;
+    }
+
+    /// A round or a pass is about to be launched: the first one after a begin starts the span.
+    pub fn use(g: *Grace, now_ns: u64) void {
+        if (!g.on or !g.waiting) return;
+        g.waiting = false;
+        g.until = now_ns +| g.span_ns;
+    }
+
+    /// True once, when the running grace period is over at `now_ns`: the deadline is the normal one from here.
+    pub fn tick(g: *Grace, now_ns: u64) bool {
+        if (!g.on or g.waiting or now_ns < g.until) return false;
+        g.on = false;
+        return true;
+    }
+
+    /// The deadline an await launched now carries.
+    pub fn ticks(g: Grace) u64 {
+        return if (g.on) g.long else g.normal;
+    }
+};
+
+/// Whether the warm-up runs before the rank serves: only against a helper that was opened and whose heartbeat is fresh.
+pub const Warm = enum { run, off, no_helper, stale };
+
+pub fn warmDecision(enabled: bool, helper: bool, alive: bool) Warm {
+    if (!helper) return .no_helper;
+    if (!enabled) return .off;
+    if (!alive) return .stale;
+    return .run;
+}
+
+/// The warm-up's requests: for every row count a request may carry (1 .. rows), each shared-expert layer and each
+/// drafter stage the helper runs (stages: 0 without TF_DS_DRAFT_EXPERTS=r9700).
+pub fn warmRequests(rows: usize, layers: usize, stages: usize) usize {
+    return @min(rows, rows_max) * (layers + stages);
+}
+
+/// CLOCK_MONOTONIC in ns (the helper's heartbeat clock, and the grace period's); 0 if the clock cannot be read.
+pub fn monoNow() u64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// A number setting: `default` when unset or empty.
+fn envU64(name: [*:0]const u8, default: u64) error{BadSetting}!u64 {
+    const v = std.c.getenv(name) orelse return default;
+    if (std.mem.span(v).len == 0) return default;
+    return std.fmt.parseInt(u64, std.mem.span(v), 10) catch error.BadSetting;
+}
+
 /// This one round runs as without the offload on both ranks (its rows are more than the slab holds): set by lanes.zig
 /// around the round on rank 0, and on rank 1 by rank 0's `plain` frame. Nothing trips.
 pub var plain_round: bool = false;
@@ -123,8 +200,8 @@ pub fn reportSetting() error{BadSetting}!?u64 {
 
 /// What a request was for, in the report: a decode round's shared-expert layers, or a drafter pass's stages
 /// (TF_DS_DRAFT_EXPERTS=r9700: layers 40 and up).
-pub const Class = enum(u1) { shared, drafter };
-const class_names = [_][]const u8{ "shared-expert layers", "drafter stages" };
+pub const Class = enum(u2) { shared, drafter, warm };
+const class_names = [_][]const u8{ "shared-expert layers", "drafter stages", "warm-up requests" };
 
 /// One class's counters on the host, in wall-clock ticks as State's: replies, those whose exposed wait passed the
 /// soft bound, the exposed wait (the await's own wait) and the time from the publish to the reply seen, each as a sum
@@ -156,16 +233,18 @@ pub const R9700 = struct {
     state_dev: u64,
     send: SendK,
     wait: AwaitK,
-    deadline_ticks: u64,
+    grace: Grace, // the await's deadline: the normal one, or the grace one for a while after the open and a re-arm
+    warm_ticks: u64, // the warm-up requests' deadline (TF_DS_R9700_WARMUP_US; 0: no warm-up)
     hz: u64,
     logged_ok: u64 = 0,
     told: bool = false,
     stale_ns: u64 = 1_500_000_000,
     // the report's split (harvest): State's sums as the last harvest read them, and each class's counters
     seen: Counters = .{},
-    by: [2]Counters = .{ .{}, .{} },
+    by: [3]Counters = .{ .{}, .{}, .{} },
     report_every: u64 = 20000, // TF_DS_R9700_REPORT: replies between two reports while serving
     reports: u64 = 0, // reports logged so far (model.zig adds its draft-pass lines to each)
+    warm_told: bool = false, // the warm-up's lines were in a report (they are logged once)
 
     fn word(comptime T: type, map: []const u8, at: usize) T {
         return @atomicLoad(T, @as(*const T, @ptrCast(@alignCast(map.ptr + at))), .acquire);
@@ -223,9 +302,20 @@ pub const R9700 = struct {
         std.log.info("dsv41: TF_DS_R9700=shared: rounds of up to {d} rows are offloaded; a heartbeat older than {d} ms ends the offload", .{ rows_cap, stale_ms });
         // TF_DS_R9700_REPORT=N (rank 0's own; unset, empty or 0: 20000, as before): the report is logged every N
         // replies while serving, besides at a trip and when the model closes
+        // TF_DS_R9700_GRACE_S (default 120; 0: none) and TF_DS_R9700_GRACE_US (default 50000): the await's deadline for
+        // that long from the first round or pass after the offload opens and after each re-arm (Grace). TF_DS_R9700_WARMUP_US (default 2000000; 0: none):
+        // the deadline of the warm-up's requests before the rank serves. Rank 0's own (rank 1 launches no await)
+        const grace_s = try envU64("TF_DS_R9700_GRACE_S", 120);
+        const grace_us = try envU64("TF_DS_R9700_GRACE_US", 50000);
+        const warm_us = try envU64("TF_DS_R9700_WARMUP_US", 2_000_000);
+        if (grace_s > 86400 or grace_us > 10_000_000 or warm_us > 60_000_000) return error.BadSetting;
+        const grace: Grace = .{ .normal = ticks(wall_clock_hz, deadline_us), .long = ticks(wall_clock_hz, grace_us), .span_ns = grace_s * std.time.ns_per_s };
+        if (grace.span_ns != 0 and grace.long > grace.normal) {
+            std.log.info("dsv41: TF_DS_R9700=shared: for {d} s from the first request after the offload opens and after each re-arm the deadline is {d} us (TF_DS_R9700_GRACE_S, TF_DS_R9700_GRACE_US)", .{ grace_s, grace_us });
+        } else std.log.info("dsv41: TF_DS_R9700=shared: no grace deadline (TF_DS_R9700_GRACE_S {d}, TF_DS_R9700_GRACE_US {d} against the deadline's {d} us)", .{ grace_s, grace_us, deadline_us });
         const every: u64 = (try reportSetting()) orelse 20000;
         if (every != 20000) std.log.info("dsv41: TF_DS_R9700_REPORT={d}: the offload's report is logged every {d} replies", .{ every, every });
-        return .{ .report_every = every, .stale_ns = stale_ms * std.time.ns_per_ms, .map = map, .slab = slab, .slab_dev = try slab.device(), .state_buf = state_buf, .state = st, .state_dev = try state_buf.device(), .send = send, .wait = wait, .deadline_ticks = ticks(wall_clock_hz, deadline_us), .hz = wall_clock_hz };
+        return .{ .report_every = every, .stale_ns = stale_ms * std.time.ns_per_ms, .map = map, .slab = slab, .slab_dev = try slab.device(), .state_buf = state_buf, .state = st, .state_dev = try state_buf.device(), .send = send, .wait = wait, .grace = grace, .warm_ticks = ticks(wall_clock_hz, warm_us), .hz = wall_clock_hz };
     }
 
     pub fn close(r: *R9700) void {
@@ -244,13 +334,20 @@ pub const R9700 = struct {
         try r.send.launch(s, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, .{ .slab = r.slab_dev, .x = x, .state = r.state_dev, .rows = @intCast(rows), .layer = @intCast(layer) });
     }
 
-    /// out (fp32 [rows, dims]) += the helper's rows, once they are there (bounded).
+    /// out (fp32 [rows, dims]) += the helper's rows, once they are there (bounded: the deadline now, Grace.ticks; a
+    /// capture holds that value, a kernel parameter).
     pub fn awaitAdd(r: *const R9700, s: gpu.Stream, out: u64, rows: usize) !void {
-        if (gpu.backend != .hip) return error.Unsupported;
-        try r.wait.launch(s, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, .{ .slab = r.slab_dev, .out = out, .state = r.state_dev, .rows = @intCast(rows), .deadline = r.deadline_ticks });
+        return r.awaitAddWithin(s, out, rows, r.grace.ticks());
     }
 
-    fn us(r: *const R9700, ticks: u64) f64 {
+    /// awaitAdd with a deadline of its own (the warm-up's).
+    pub fn awaitAddWithin(r: *const R9700, s: gpu.Stream, out: u64, rows: usize, deadline_ticks: u64) !void {
+        if (gpu.backend != .hip) return error.Unsupported;
+        try r.wait.launch(s, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, .{ .slab = r.slab_dev, .out = out, .state = r.state_dev, .rows = @intCast(rows), .deadline = deadline_ticks });
+    }
+
+    /// Wall-clock ticks as microseconds.
+    pub fn us(r: *const R9700, ticks: u64) f64 {
         return @as(f64, @floatFromInt(ticks)) * 1e6 / @as(f64, @floatFromInt(r.hz));
     }
 
@@ -294,8 +391,10 @@ pub const R9700 = struct {
         if (ok == 0 or (!final and ok - r.logged_ok < r.report_every)) return false;
         r.logged_ok = ok;
         r.reports += 1;
+        // (sent and ok count every request; the times are the rounds' and passes': the warm-up's requests, cold by
+        // design, have their own lines)
         var all: Counters = .{};
-        for (r.by) |c| {
+        for (r.by[0..2]) |c| {
             all.ok += c.ok;
             all.late += c.late;
             all.wait_sum += c.wait_sum;
@@ -309,8 +408,12 @@ pub const R9700 = struct {
             r.us(all.wait_sum) / n,               r.us(all.wait_max),
             r.us(all.total_sum) / n,              r.us(all.total_max),
         });
-        for (r.by, class_names) |c, name| {
+        for (r.by, class_names, 0..) |c, name, ci| {
             if (c.ok == 0) continue;
+            if (ci == @intFromEnum(Class.warm)) {
+                if (r.warm_told) continue;
+                r.warm_told = true;
+            }
             const cn: f64 = @floatFromInt(c.ok);
             std.log.info("r9700: {s}: {d} replies, {d} late; exposed wait mean {d:.2} us max {d:.1} us; publish-to-seen mean {d:.1} us max {d:.1} us", .{
                 name,                     c.ok,               c.late,
@@ -341,18 +444,58 @@ pub const R9700 = struct {
     /// After a trip, between rounds (the stream idle): whether the helper takes requests again (a fresh heartbeat, a
     /// ready header, nothing outstanding); then the device state is cleared for it, its epoch and sequence taken anew.
     pub fn rearm(r: *R9700, mono_ns: u64) bool {
-        if (!r.alive(mono_ns)) return false;
+        return r.rearmWhy(mono_ns) == null;
+    }
+
+    /// rearm; null when the offload is armed again, else why the helper does not take requests yet.
+    pub fn rearmWhy(r: *R9700, mono_ns: u64) ?[]const u8 {
+        if (!r.alive(mono_ns)) return "its heartbeat is stale";
         const epoch = word(u32, r.map, off.epoch);
         const req = word(u64, r.map, off.req_seq);
         const done = word(u64, r.map, off.done_seq);
-        if (word(u64, r.map, off.magic_) != magic or word(u32, r.map, off.abi_) != abi or epoch == 0 or req != done) return false;
+        if (word(u64, r.map, off.magic_) != magic or word(u32, r.map, off.abi_) != abi or epoch == 0) return "the slab's header is not a ready helper's";
+        if (req != done) return "a request is still outstanding in the slab";
         const st = r.state;
         st.epoch = epoch;
         st.seq = req;
         st.reason = 0;
         @atomicStore(u32, &st.failed, 0, .release);
         r.told = false;
-        return true;
+        return null;
+    }
+
+    /// The warm-up, after a request of it failed (the stream synchronized): the failure cleared as a re-arm clears it,
+    /// once the helper takes requests again; it is asked for up to two seconds (a late reply still has to land). False:
+    /// the failure stays.
+    pub fn warmClear(r: *R9700) bool {
+        var tries: usize = 0;
+        while (tries < 40) : (tries += 1) {
+            if (r.rearmWhy(monoNow()) == null) return true;
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        return false;
+    }
+
+    /// With the stream synchronized: why the offload's sticky failure is set, null when it is not (nothing logged, the
+    /// failure left as it is).
+    pub fn failedWhy(r: *const R9700) ?[]const u8 {
+        if (@atomicLoad(u32, &r.state.failed, .acquire) == 0) return null;
+        return reason_names[@min(@atomicLoad(u32, &r.state.reason, .acquire), reason_names.len - 1)];
+    }
+
+    /// One line at a failure, for its cause: whether the reply was there when the host looked (a reply that came after
+    /// the deadline, or an await that could not run, against a request nobody answered), the helper's heartbeat's age
+    /// and the deadline the await carried.
+    fn failureFacts(r: *const R9700) void {
+        const seq = @atomicLoad(u64, &r.state.seq, .acquire);
+        const done = word(u64, r.map, off.done_seq);
+        const hb = word(u64, r.map, off.heartbeat_ns);
+        const mono = monoNow();
+        std.log.info("r9700: at the failure: request {d}, the slab's done_seq {d} ({s}); the helper's heartbeat {d:.1} ms old; the deadline {d:.0} us ({s})", .{
+            seq,                                                                    done,                   if (done == seq) "its reply is there now" else "no reply yet",
+            @as(f64, @floatFromInt(mono -| hb)) / 1e6,                              r.us(r.grace.ticks()), if (r.grace.on) "the grace one" else "the normal one",
+        });
     }
 
     /// After a drafter pass's stream synchronized (TF_DS_DRAFT_EXPERTS=r9700): why a request of it failed, null when
@@ -362,6 +505,7 @@ pub const R9700 = struct {
         const why = @atomicLoad(u32, &r.state.reason, .acquire);
         if (!r.told) {
             r.told = true;
+            r.failureFacts();
             _ = r.report(true);
         }
         return reason_names[@min(why, reason_names.len - 1)];
@@ -374,6 +518,7 @@ pub const R9700 = struct {
                 r.told = true;
                 const why = @atomicLoad(u32, &r.state.reason, .acquire);
                 std.log.warn("r9700: the offload failed ({s}) after {d} requests: the round runs again without it; the offload is off until it is re-armed or the pair restarts", .{ reason_names[@min(why, reason_names.len - 1)], @atomicLoad(u64, &r.state.sent, .acquire) });
+                r.failureFacts();
                 _ = r.report(true);
             }
             return error.R9700Failed;
@@ -388,10 +533,11 @@ test "harvest: the kernels' counters go to the class whose requests ran since th
     var r: R9700 = undefined;
     r.state = &st;
     r.seen = .{};
-    r.by = .{ .{}, .{} };
+    r.by = .{ .{}, .{}, .{} };
     r.hz = 100_000_000;
     r.logged_ok = 0;
     r.reports = 0;
+    r.warm_told = false;
     r.report_every = 20000;
     // a round of 40 one-row requests
     st.sent = 40;
@@ -450,4 +596,51 @@ test "harvest: the kernels' counters go to the class whose requests ran since th
     try std.testing.expect(!r.report(false));
     st.ok += 2;
     try std.testing.expect(r.report(false));
+}
+
+test "the grace deadline: the long one from a begin, its span from the first request after it; one tick ends it" {
+    const sec = std.time.ns_per_s;
+    var g: Grace = .{ .normal = 500_000, .long = 5_000_000, .span_ns = 120 * sec };
+    try std.testing.expectEqual(@as(u64, 500_000), g.ticks()); // before any begin: the normal deadline
+    try std.testing.expect(!g.tick(1));
+    // the offload opens at 10 s; the rank then sits idle for an hour: the grace waits for its first request
+    try std.testing.expect(g.begin(10 * sec));
+    try std.testing.expectEqual(@as(u64, 5_000_000), g.ticks());
+    try std.testing.expect(!g.tick(3610 * sec));
+    try std.testing.expect(g.on);
+    // the first round at 3610 s starts the span; later rounds do not move it
+    g.use(3610 * sec);
+    g.use(3700 * sec);
+    try std.testing.expect(!g.tick(3730 * sec - 1));
+    try std.testing.expectEqual(@as(u64, 5_000_000), g.ticks());
+    try std.testing.expect(g.tick(3730 * sec)); // the end, told once
+    try std.testing.expectEqual(@as(u64, 500_000), g.ticks());
+    try std.testing.expect(!g.tick(3731 * sec));
+    g.use(3732 * sec); // (no grace running: nothing)
+    try std.testing.expect(!g.on);
+    // a re-arm begins another one; its round follows at once
+    try std.testing.expect(g.begin(5000 * sec));
+    g.use(5000 * sec);
+    try std.testing.expect(!g.tick(5119 * sec));
+    try std.testing.expect(g.tick(5120 * sec));
+    // off: no span, or a grace deadline no longer than the normal one
+    var none: Grace = .{ .normal = 500_000, .long = 5_000_000, .span_ns = 0 };
+    try std.testing.expect(!none.begin(5));
+    try std.testing.expectEqual(@as(u64, 500_000), none.ticks());
+    var short: Grace = .{ .normal = 500_000, .long = 500_000, .span_ns = 120 * sec };
+    try std.testing.expect(!short.begin(5));
+    try std.testing.expect(!short.on);
+}
+
+test "the warm-up runs only against an opened helper with a fresh heartbeat, and covers every request the slab carries" {
+    try std.testing.expectEqual(Warm.run, warmDecision(true, true, true));
+    try std.testing.expectEqual(Warm.no_helper, warmDecision(true, false, true));
+    try std.testing.expectEqual(Warm.no_helper, warmDecision(false, false, false));
+    try std.testing.expectEqual(Warm.off, warmDecision(false, true, true));
+    try std.testing.expectEqual(Warm.stale, warmDecision(true, true, false));
+    // 16 row counts: 40 shared-expert layers, and the drafter's 3 stages with TF_DS_DRAFT_EXPERTS=r9700
+    try std.testing.expectEqual(@as(usize, 640), warmRequests(16, 40, 0));
+    try std.testing.expectEqual(@as(usize, 688), warmRequests(16, 40, 3));
+    try std.testing.expectEqual(@as(usize, 344), warmRequests(8, 40, 3)); // TF_DS_R9700_ROWS=8
+    try std.testing.expectEqual(@as(usize, 688), warmRequests(48, 40, 3)); // never more rows than the slab's
 }

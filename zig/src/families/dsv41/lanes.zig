@@ -1396,6 +1396,8 @@ pub const Lanes = struct {
         }
         // Tier S after a trip: once the cooldown is over the helper is asked again; if it answers, both ranks go back
         // to the offload from this round on (rank 1 hears it before the round's frame)
+        // (first the grace deadline's end, if it is over: the graphs captured under it go before this round's)
+        if (r9700.shared) _ = try m.r9GraceTick();
         if (r9700.rearmDue(m.now())) {
             if (m.r9Rearm()) {
                 r9700.tripped = false;

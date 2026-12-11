@@ -23,6 +23,11 @@
 //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
 //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT
 //!   TF_DS_FIX_K=K                               a measurement: every drafted stream verifies K drafts a round
+//!   TF_DS_R9700_WARMUP_US=N                     rank 0 with TF_DS_R9700=shared (default 2000000; 0: none): before it
+//!                                               serves, every request the slab carries runs once against the helper
+//!                                               with this deadline, its results dropped, a failure no trip
+//!   TF_DS_R9700_GRACE_S=N, TF_DS_R9700_GRACE_US=N  rank 0 (defaults 120 and 50000; 0 s: none): the await's deadline
+//!                                               for N seconds after the offload opens and after each re-arm
 //!   TF_DS_R9700_REPORT=N                        a measurement (each rank its own; unset: off): rank 0 logs the
 //!                                               offload's report (by request class and rows) every N replies, and
 //!                                               each rank its drafter passes' times with it (rank 1: every N passes)
