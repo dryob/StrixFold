@@ -23,7 +23,9 @@ class RankScratchTest(unittest.TestCase):
             wrappers = root / "wrappers"
             wrappers.mkdir()
             mocks = {
-                "flock": '[[ "$1" == -n && "$2" == /var/tmp/halo-gpu.lock && "$3" == taskset ]] || exit 97\nshift 2\nexec "$@"\n',
+                # The baseline launch forks under flock; the integrated launch uses --no-fork.
+                "flock": '[[ "$1" == -n ]] || exit 97\nshift\nif [[ "$1" == -F ]]; then shift; fi\n'
+                         '[[ "$1" == /var/tmp/halo-gpu.lock && "$2" == taskset ]] || exit 97\nshift\nexec "$@"\n',
                 "taskset": '[[ "$1" == -c && "$2" == 0 && "$3" == env && "$4" == -i ]] || exit 98\nshift 2\nexec "$@"\n',
             }
             for name, body in mocks.items():
