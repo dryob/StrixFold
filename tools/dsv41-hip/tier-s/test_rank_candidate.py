@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline smoke: staged launcher + actual serve_lib and env -i, fake ranks/lock."""
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -18,43 +19,43 @@ INDEXER = "TF_DS_PREFILL_SHARE_INDEXER"
 HTTP, CONTROL, DATA = "41880", "42900", "42916"
 
 
-class CandidateSmoke(unittest.TestCase):
-    def test_staged_pair_and_refusals(self):
-        with tempfile.TemporaryDirectory(prefix="rank-candidate-") as tmp:
-            root = Path(tmp)
-            home = root / "synthetic home"
-            live = home / "tier-s"
-            deploy = home / "tfp/deploy/current"
-            tools = deploy / "tools/dsv41-hip"
-            conf = home / "tfp/run/conf/my.conf"
-            live_cache = root / "live-cache"
-            live_parent = root / "live-prefix-parent"
-            old_prefix = live_parent / "prefix-r9-l21"
-            protected_alias = root / "live-prefix-target"
-            state = root / "cold-state"
-            stage = root / "candidate-stage"
-            kit = stage / "kit/gfx1151/dsv41"
-            wrappers = root / "wrappers"
-            for directory in (live, tools, conf.parent, live_cache, old_prefix, protected_alias, kit, wrappers):
-                directory.mkdir(parents=True, mode=0o700)
-            state.mkdir(mode=0o700)
-            live_cache.chmod(0o750)  # A stray serve_env chmod must be observable.
-            (tools / "serve_lib.sh").write_text('echo "live lib sourced" >&2; exit 90\n')
-            (deploy / "DEPLOY.json").write_text('{"commit":"production-fixture"}')
-            (live_cache / "state").write_text("live cache sentinel")
-            (live_cache / "namespace").mkdir(mode=0o700)
-            (old_prefix / "state").write_text("rollback cache sentinel")
-            (old_prefix.parent / "prefix-alias").symlink_to(protected_alias, target_is_directory=True)
-            (live / "prefix-root").write_text(f"{live_parent}\n")
-            for feature in ("skip", "skip.t", "skip.e", "split-blas-ws", "prefill-share-indexer"):
-                (live / feature).touch()
-            (live / "head-argmax").write_text("check\n")
-            (live / "engine-cpus").write_text("0-3,8\n")
-            (live / "keep-grain").write_text("256\n")
-            (live / "engram-dir").write_text("host-engram\n")
-            (live / "draft-experts").touch()
-            # All network fields are inert fixture values; the fake engine opens no sockets.
-            conf.write_text((HERE.parent / "serve.conf").read_text() + f"""
+@contextmanager
+def staged_candidate():
+    with tempfile.TemporaryDirectory(prefix="rank-candidate-") as tmp:
+        root = Path(tmp)
+        home = root / "synthetic home"
+        live = home / "tier-s"
+        deploy = home / "tfp/deploy/current"
+        tools = deploy / "tools/dsv41-hip"
+        conf = home / "tfp/run/conf/my.conf"
+        live_cache = root / "live-cache"
+        live_parent = root / "live-prefix-parent"
+        old_prefix = live_parent / "prefix-r9-l21"
+        protected_alias = root / "live-prefix-target"
+        state = root / "cold-state"
+        stage = root / "candidate-stage"
+        kit = stage / "kit/gfx1151/dsv41"
+        wrappers = root / "wrappers"
+        for directory in (live, tools, conf.parent, live_cache, old_prefix, protected_alias, kit, wrappers):
+            directory.mkdir(parents=True, mode=0o700)
+        state.mkdir(mode=0o700)
+        live_cache.chmod(0o750)  # A stray serve_env chmod must be observable.
+        (tools / "serve_lib.sh").write_text('echo "live lib sourced" >&2; exit 90\n')
+        (deploy / "DEPLOY.json").write_text('{"commit":"production-fixture"}')
+        (live_cache / "state").write_text("live cache sentinel")
+        (live_cache / "namespace").mkdir(mode=0o700)
+        (old_prefix / "state").write_text("rollback cache sentinel")
+        (old_prefix.parent / "prefix-alias").symlink_to(protected_alias, target_is_directory=True)
+        (live / "prefix-root").write_text(f"{live_parent}\n")
+        for feature in ("skip", "skip.t", "skip.e", "split-blas-ws", "prefill-share-indexer"):
+            (live / feature).touch()
+        (live / "head-argmax").write_text("check\n")
+        (live / "engine-cpus").write_text("0-3,8\n")
+        (live / "keep-grain").write_text("256\n")
+        (live / "engram-dir").write_text("host-engram\n")
+        (live / "draft-experts").touch()
+        # All network fields are inert fixture values; the fake engine opens no sockets.
+        conf.write_text((HERE.parent / "serve.conf").read_text() + f"""
 SERVE_HOST=0.0.0.0
 SERVE_PORT=40880
 MASTER_IP=fixture-master
@@ -68,43 +69,53 @@ PROMPT_DISK_GIB=2
 PROMPT_DISK_DIR='{live_cache}'
 ENGINE_CPUS=9-10
 HEAD_ARGMAX=1
+SSE_KEEPALIVE=30
 RUN='$HOME/live-run'
 """)
-            conf.chmod(0o400)
-            ds_kit = deploy / "ds-kit"
-            ds_kit.mkdir()
-            for rope in ("plain-cos", "plain-sin", "compressed-cos", "compressed-sin"):
-                with (ds_kit / f"rope-{rope}.f32").open("wb") as table:
-                    table.truncate(16384 * 128)
-            (kit / "manifest.json").write_text("{}")
-            (stage / "bin").mkdir()
-            shutil.copyfile(HERE.parent / "serve_lib.sh", stage / "serve_lib.sh")
-            launcher = stage / "rank-candidate.sh"
-            shutil.copyfile(HERE / launcher.name, launcher)
-            for binary in ("tensorfold-native", "tf-dsv41-lanes"):
-                fake = stage / "bin" / binary
-                fake.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
-                                "print(json.dumps([sys.argv, dict(os.environ), os.getcwd()]))\n")
-                fake.chmod(0o700)
-            for name, body in {
-                "flock": '[[ "$1 $2 $3 $4" == "-n -F /var/tmp/halo-gpu.lock taskset" ]] || exit 97\nshift 3',
-                "taskset": '[[ "$1 $2 $3 $4" == "-c $EXPECT_CPU env -i" ]] || exit 98\nshift 2',
-            }.items():
-                wrapper = wrappers / name
-                wrapper.write_text(f'#!/bin/bash\n{body}\nexec "$@"\n')
-                wrapper.chmod(0o700)
+        conf.chmod(0o400)
+        ds_kit = deploy / "ds-kit"
+        ds_kit.mkdir()
+        for rope in ("plain-cos", "plain-sin", "compressed-cos", "compressed-sin"):
+            with (ds_kit / f"rope-{rope}.f32").open("wb") as table:
+                table.truncate(16384 * 128)
+        (kit / "manifest.json").write_text("{}")
+        (stage / "bin").mkdir()
+        shutil.copyfile(HERE.parent / "serve_lib.sh", stage / "serve_lib.sh")
+        launcher = stage / "rank-candidate.sh"
+        shutil.copyfile(HERE / launcher.name, launcher)
+        for binary in ("tensorfold-native", "tf-dsv41-lanes"):
+            fake = stage / "bin" / binary
+            fake.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                            "print(json.dumps([sys.argv, dict(os.environ), os.getcwd()]))\n")
+            fake.chmod(0o700)
+        for name, body in {
+            "flock": '[[ "$1 $2 $3 $4" == "-n -F /var/tmp/halo-gpu.lock taskset" ]] || exit 97\nshift 3',
+            "taskset": '[[ "$1 $2 $3 $4" == "-c $EXPECT_CPU env -i" ]] || exit 98\nshift 2',
+        }.items():
+            wrapper = wrappers / name
+            wrapper.write_text(f'#!/bin/bash\n{body}\nexec "$@"\n')
+            wrapper.chmod(0o700)
 
-            def launch(rank, http=HTTP, control=CONTROL, data=DATA, target=state, **overrides):
-                parent = {"HOME": str(home), "PATH": f"{wrappers}:/usr/bin:/bin",
-                          "EXPECT_CPU": "0-3,8", "R9_PROD": "1", "R9_L2": "1",
-                          "R9_DEADLINE_US": "5000", "TF_SERVE_CONF": "/ignored",
-                          "TF_DS_PROMPT_DISK_DIR": str(live_cache), "PARENT_ONLY": "present",
-                          HEAD: "1", BLAS: "1", INDEXER: "1", **overrides}
-                args = ["/bin/bash", str(launcher), str(rank), "r9", http, control, data]
-                if target is not None:
-                    args.append(str(target))
-                return subprocess.run(args, env=parent, cwd=root, text=True, capture_output=True, timeout=10)
+        def launch(rank, http=HTTP, control=CONTROL, data=DATA, target=state, **overrides):
+            parent = {"HOME": str(home), "PATH": f"{wrappers}:/usr/bin:/bin",
+                      "EXPECT_CPU": "0-3,8", "R9_PROD": "1", "R9_L2": "1",
+                      "R9_DEADLINE_US": "5000", "TF_SERVE_CONF": "/ignored",
+                      "TF_DS_PROMPT_DISK_DIR": str(live_cache), "PARENT_ONLY": "present",
+                      HEAD: "1", BLAS: "1", INDEXER: "1", **overrides}
+            args = ["/bin/bash", str(launcher), str(rank), "r9", http, control, data]
+            if target is not None:
+                args.append(str(target))
+            return subprocess.run(args, env=parent, cwd=root, text=True, capture_output=True, timeout=10)
 
+        yield (launch, state, home, live, deploy, conf, live_cache, live_parent, protected_alias,
+               stage, kit, ds_kit, old_prefix)
+
+
+class CandidateSmoke(unittest.TestCase):
+    def test_staged_pair_and_refusals(self):
+        with staged_candidate() as fixture:
+            (launch, state, home, live, deploy, conf, live_cache, live_parent, protected_alias,
+             stage, kit, ds_kit, old_prefix) = fixture
             def snapshot():
                 return {p: (p.read_bytes() if p.is_file() else None, p.stat().st_mode, p.stat().st_ctime_ns)
                         for directory in (live, live_cache, live_parent, deploy, conf.parent)
