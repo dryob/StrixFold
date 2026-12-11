@@ -664,6 +664,11 @@ pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
 /// (row stride ldos[i], dtype types[i]); programmatic dependent launches, split-K partials dropped from L2 (the served
 /// TF_EXL3_PDL and TF_EXL3_L2_DISCARD).
 pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !void {
+    return groupedZ(e, ch, ch.gz, m, ls, xs, ldxs, outs, ldos, types);
+}
+
+/// grouped with the split-K partials in `gz` (TF_DS_ATTN_SIDE: the attention side stream's own, round.zig).
+pub fn groupedZ(e: *const Engine, ch: *const Chunk, gz: u64, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !void {
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
     var calls: [8]exl3_linear.Call = undefined;
     var off: usize = 0;
@@ -672,7 +677,7 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
         off += m * l.k;
     }
     try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, true);
-    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, ch.gz, true, true);
+    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, gz, true, true);
 }
 
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):

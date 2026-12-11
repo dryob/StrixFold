@@ -105,6 +105,8 @@ serve_load() {
   case ${LOAD_RING:-} in ""|0|1) ;; *) die "LOAD_RING must be empty, 0 or 1, not $LOAD_RING";; esac
   case ${TOKENIZER_THREAD:-} in ""|0|1) ;; *) die "TOKENIZER_THREAD must be empty, 0 or 1, not $TOKENIZER_THREAD";; esac
   # the head halves' argmax exchange (both ranks alike; empty or 0: off, nothing exported)
+  # the attention side stream (each rank its own, bit-exact; empty or 0: off, nothing exported)
+  case ${ATTN_SIDE:-} in ""|0|1) ;; *) die "ATTN_SIDE must be empty, 0 or 1, not $ATTN_SIDE";; esac
   case ${HEAD_ARGMAX:-} in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1 or check, not $HEAD_ARGMAX";; esac
   case ${HEAD_ARGMAX_SAMPLED:-} in ""|0) ;; 1) case ${HEAD_ARGMAX:-} in 1|check) ;; *) die "HEAD_ARGMAX_SAMPLED=1 needs HEAD_ARGMAX 1 or check";; esac;;
     *) die "HEAD_ARGMAX_SAMPLED must be empty, 0 or 1, not $HEAD_ARGMAX_SAMPLED";; esac
@@ -262,7 +264,9 @@ serve_env() {
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's forked stream overlaps the graph's main branch only with HIP's segment scheduling (a debug variable)
-  [ "$L2_PREFETCH" = 1 ] && SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1)
+  # (ATTN_SIDE's forked kv source work likewise; one export when both are on)
+  if [ "$L2_PREFETCH" = 1 ] || [ "${ATTN_SIDE:-}" = 1 ]; then SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1); fi
+  [ "$RANK" = 0 ] && [ "${ATTN_SIDE:-}" = 1 ] && SERVE_ENV+=(TF_DS_ATTN_SIDE=1)
   # the split doubles Chunk's cap-independent buffers (+474 MB at 16K, +0.62-0.68 GiB per rank at 63,488): serve.conf keeps it on (PREFILL_SPLIT_LARGE=1); LARGE=0 clears it above 16384
   if [ -n "${PREFILL_SPLIT:-}" ] && [ "$PREFILL_SPLIT" != 0 ] && [ "$CONTEXT" -gt 16384 ] && [ "${PREFILL_SPLIT_LARGE:-0}" != 1 ]; then
     echo "serve_lib: PREFILL_SPLIT off at CONTEXT $CONTEXT (> 16384, arena cost unmeasured; PREFILL_SPLIT_LARGE=1 keeps it)" >&2
@@ -322,6 +326,7 @@ serve_lanes_cmd() {
     --pool "$POOL" --context "$CONTEXT" --streams "$STREAMS" --round-rows "$ROUND_ROWS" --drafts "$DRAFTS"
     --engram "$ENGRAM_DIR" --token-map "$TOKEN_MAP" --modalities "$MODALITIES" --hip-kit "$KIT"
     --arena-gib "$ARENA_GIB" --graphs "$GRAPHS" --side "$HC_SIDE" --aio "$ENGRAM_AIO" --prefetch "$L2_PREFETCH")
+  [ "${ATTN_SIDE:-}" = 1 ] && SERVE_CMD+=(--attn-side 1)  # (rank 1's TF_DS_ATTN_SIDE; off: not on the argv)
   [ -n "$ROUND_MS" ] && SERVE_CMD+=(--round-ms "$ROUND_MS")
   [ -n "$DRAFT_MS" ] && SERVE_CMD+=(--draft-ms "$DRAFT_MS")
   if [ "$MODALITIES" = text_image ] && [ -n "$MAX_IMAGE_TOKENS" ]; then SERVE_CMD+=(--image-tokens "$MAX_IMAGE_TOKENS"); fi

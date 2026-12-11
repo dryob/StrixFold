@@ -19,6 +19,8 @@ serve_load "$RANK"
 # --prefetch (rank 1), exactly as the conf's own value would.
 case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; esac
 pd=$here/prefix-$MODE${R9_L2:+-l2$R9_L2}
+# the attention side stream (TF_DS_ATTN_SIDE / --attn-side 1, each rank its own, bit-exact): the file attn-side
+[ -e "$here/attn-side" ] && ATTN_SIDE=1
 # this host's prompt-cache directory elsewhere (a roomier filesystem the container mounts): its parent's path in $here/prefix-root
 [ -s "$here/prefix-root" ] && pd=$(head -n 1 "$here/prefix-root")/prefix-$MODE${R9_L2:+-l2$R9_L2}
 serve_env
