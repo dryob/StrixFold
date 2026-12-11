@@ -63,11 +63,31 @@ pub fn main(init: std.process.Init) !u8 {
     var code: u8 = 0;
     var leaving = false; // only once serve.run has returned; an earlier exit (a bad flag, a failed open) is unchanged
     defer if (leaving) leave.leave(code);
-    const text = hf_text.HfText.load(gpa, io, dir, a, &problem) catch |e| return fail(if (problem.len > 0) problem else @errorName(e));
-    defer text.deinit();
+    // TF_TOKENIZER_THREAD=1: the tokenizer and the grammar tables (CPU and file work over the checkpoint's JSON,
+    // independent of the engine's GPU and weight work) load on a thread of their own, under a thread-safe allocator,
+    // while the engine opens, and are joined before the first request. Unset or 0: loaded first, as before.
+    const tok_thread_on = if (std.c.getenv("TF_TOKENIZER_THREAD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    const t_tok = std.Io.Timestamp.now(io, .awake);
+    var tok: TokenizerLoad = .{ .io = io, .dir = dir };
+    defer if (tok.text) |t| t.deinit(); // (after the join below: the thread may still be writing it)
+    var tok_thread: ?std.Thread = null;
+    defer if (tok_thread) |th| th.join();
+    if (tok_thread_on) {
+        tok_thread = std.Thread.spawn(.{}, TokenizerLoad.run, .{&tok}) catch null;
+        if (tok_thread == null) TokenizerLoad.run(&tok);
+    } else {
+        tok.text = hf_text.HfText.load(gpa, io, dir, a, &problem) catch |e| return fail(if (problem.len > 0) problem else @errorName(e));
+    }
     const model_type = modelType(a, io, dir);
     const opened = try engines.open(a, gpa, io, dir, model_type, args, &problem) orelse return fail(problem);
     defer opened.close(opened.ctx);
+    if (tok_thread) |th| {
+        th.join();
+        tok_thread = null;
+    }
+    if (tok.err) |e| return fail(if (tok.problem.len > 0) tok.problem else @errorName(e));
+    const text = tok.text.?;
+    if (tok_thread_on) std.log.info("startup: tokenizer: its own {d:.2} s, {d:.2} s from spawn to join (concurrent with the engine open)", .{ @as(f64, @floatFromInt(tok.ns)) / 1e9, @as(f64, @floatFromInt(t_tok.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9 });
     code = serve.run(gpa, io, args, .{
         .engine = opened.engine,
         .text = text.text(),
@@ -79,6 +99,26 @@ pub fn main(init: std.process.Init) !u8 {
     leaving = opened.raw_exit;
     return code;
 }
+
+/// The tokenizer and chat template the server needs before its first request (TF_TOKENIZER_THREAD=1: loaded on its own
+/// thread while the engine opens, under a thread-safe allocator separate from the engine's).
+const TokenizerLoad = struct {
+    io: std.Io,
+    dir: []const u8,
+    text: ?*hf_text.HfText = null,
+    problem: []const u8 = "",
+    err: ?anyerror = null,
+    ns: u64 = 0, // the thread's own wall time
+
+    fn run(t: *TokenizerLoad) void {
+        const t0 = std.Io.Timestamp.now(t.io, .awake);
+        t.text = hf_text.HfText.load(std.heap.smp_allocator, t.io, t.dir, std.heap.smp_allocator, &t.problem) catch |e| {
+            t.err = e;
+            return;
+        };
+        t.ns = @intCast(t0.durationTo(std.Io.Timestamp.now(t.io, .awake)).nanoseconds);
+    }
+};
 
 fn fail(message: []const u8) u8 {
     log_time.print("tensorfold: {s}\n", .{message});
