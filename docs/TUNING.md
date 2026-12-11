@@ -30,6 +30,45 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
   setting) gave +1–2% decode and +6% prompt reading. Decode is limited by latency on small exchanges, not bandwidth.
   Details: [BOSGAME-M5.md](BOSGAME-M5.md#the-usb4-links).
 
+## Greedy decode head exchange
+
+`HEAD_ARGMAX=1` (HIP TP2) keeps the head GEMM but exchanges each rank's best `(f32 logit, u32 local id)`: eight
+payload bytes per rank per row, excluding transport framing. The merge prefers the lower global token id on a tie
+and agrees with the full-head argmax on signed zeros, infinities and NaNs (including a leading NaN returning token 0).
+Any sampled or grammar-constrained window keeps the entire round on the full-head path. `LOGITS_SHA=1`,
+`ROUND_LOGITS_SHA=1` and `TRACE_ROUNDS=2` also force full logits in mode `1`; `TRACE_ROUNDS=1` does not.
+
+`HEAD_ARGMAX=check` runs both gathers for eligible greedy windows, including with full-logit diagnostics. Both ranks
+compare every merged id against their full-head result. `HeadArgmaxMismatch` names the rank, row and two ids and
+fails the round and the pair. Unset, empty or `0` is OFF: no new records, verify-frame bytes or plan token. Both ranks
+must agree on the setting before the first frame. Changing only the mode on the same build/kit does not change the
+sf-disk namespace or chain seed; a different deployment or kit manifest can still invalidate the cache. Enabled
+modes need the `glue.argmax_half` and `glue.head_merge` kit entries.
+
+### Runtime parity on a common window
+
+Use the same input bundle, kit, deterministic greedy request bytes, seed, token limit, cache preparation and routing
+for every arm. Serialize requests when comparing logs, and hold graphs, draft width/schedule and shared-expert mode
+fixed. Use `TRACE_ROUNDS=1` to capture input and drawn token ids. Use both one-row rounds (e.g. `FIX_K=0` with drafts
+enabled) and multirow windows (e.g. a nonzero `FIX_K`); verify the actual widths in the logs. Keep a greedy constrained
+case that masks the unconstrained winner separate from the compact-window test.
+
+| Arm | Diagnostic settings | Required result |
+| --- | --- | --- |
+| OFF baseline | `LOGITS_SHA=1`, `ROUND_LOGITS_SHA=1`, `TRACE_ROUNDS=1` | Save prompt SHA, per-row decode SHA, window input/drawn ids, reply bytes, finish reason and usage. |
+| `check` | Same as OFF | The same records on the common windows. Both ranks report `mode=check`, `pairs_bytes=8*rows` and a nonzero `full_bytes`; no mismatch. |
+| `1` with logits diagnostics | Same as OFF | The same records, but both ranks report `mode=full`, `pairs_bytes=0`. This is fallback, not fast-path evidence. |
+| `1` without logits diagnostics | `TRACE_ROUNDS=1` only; clear `LOGITS_SHA` and `ROUND_LOGITS_SHA` | The same drawn tokens, reply bytes, finish reason and usage. Both ranks report `mode=argmax`, `pairs_bytes=8*rows`, `full_bytes=0`, including on multirow windows. The constrained case stays `mode=full`. |
+
+Compare full-logit hashes only for windows with identical positions and input ids; a changed or missing window is
+not a match. The head records report per-rank gather payload after successful verify, for the first window of each
+width/mode and every 100 successful verifies per mode (`calls_total`, `rows_total`, and byte totals). Check that
+`pairs_bytes_total=8*rows_total` for `argmax` and `check`. Exercise graph hits with repeated widths and buckets, and
+include a compact and a full window of the same width/bucket in one `1` start so the final-stretch graph keys cannot
+alias. In a separate start, use differing mode overrides with an identical config on the two ranks and require a
+`head_argmax` handshake refusal before any verify. Run the GPU glue test's `head_argmax` case for deterministic ties
+and edge values; ordinary generated windows need not contain a tie.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the

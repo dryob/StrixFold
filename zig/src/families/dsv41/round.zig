@@ -100,6 +100,8 @@ pub const Rows = struct {
     bases: ?[]const i64 = null,
     ends: ?[]const i64 = null,
     windows: ?[]const Window = null,
+    /// TF_DS_HEAD_ARGMAX: how the round's head ends, as agreed in the verify frame.
+    head: HeadMode = .full,
 
     fn slotOf(r: Rows, i: usize) i64 {
         return if (r.slots) |v| v[i] else 0;
@@ -114,6 +116,18 @@ pub const Rows = struct {
 
 /// A window of a concurrent round: its first row, its rows, its stream's ids through the window (Engram's n-grams).
 pub const Window = struct { row: usize, n: usize, seq: []const i32 };
+
+/// TF_DS_HEAD_ARGMAX (from orenaksakal/StrixFold 26619c3): how a round's head ends. full = the ranks all-gather the
+/// [R, vocab] fp32 logits (every consumer that reads them; the only mode with the setting off); argmax = each rank's
+/// own vocabulary half's argmax is all-gathered (8 B a row) and merged into the round's amax buffer with argmaxRows'
+/// choice; check = both, and Model.verify compares the merged ids with argmaxRows on the full logits (a mismatch fails
+/// the round).
+pub const HeadMode = enum(u8) { full = 0, argmax = 1, check = 2 };
+
+/// A rank's half-argmax pair: tf_ds_glue_argmax_half's 8-byte output, tf_ds_glue_head_merge's input.
+pub const HeadPair = extern struct { v: f32, id: u32 };
+
+const HeadPayload = struct { full: usize = 0, pairs: usize = 0 };
 
 /// The index tensors rounds.py's _ix makes from a round's inputs, by row (int64 [R] each, gi [R, 2]).
 const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
@@ -217,6 +231,11 @@ pub const Round = struct {
     hl: u64, // fp32 [R, columns]
     hg: u64, // fp32 [world, R, columns]
     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
+    // TF_DS_HEAD_ARGMAX: in-place HIP gather [world, R] of HeadPair, and the merge's u32 [R] output.
+    hpair: u64 = 0,
+    head: HeadMode = .full,
+    amax: u64 = 0,
+    head_payload: HeadPayload = .{},
     taps: u64, // bf16 [R, taps * D]
     // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
     wo_suh: []u64,
@@ -411,8 +430,18 @@ pub const Round = struct {
         rd.pf_fork = null;
         rd.pf_join = null;
         rd.pf_out = false;
+        rd.hpair = 0;
+        rd.head = .full;
+        rd.amax = 0;
+        rd.head_payload = .{};
         rd.timer = null;
         return rd;
+    }
+
+    /// Allocate only for enabled HIP TP2; OFF keeps the same arena allocations.
+    pub fn useHeadArgmax(rd: *Round, e: *const Engine, a: *prompt.Arena, amax: u64) !void {
+        rd.hpair = try a.take(e.world * e.round_rows * @sizeOf(HeadPair));
+        rd.amax = amax;
     }
 
     /// The mixes' side work (the dots of the stored streams and the Sinkhorn) on a stream of its own, as the served
@@ -959,6 +988,7 @@ const Carry = struct {
     kk: usize = 0,
     has_cand: bool = false,
     has_cblk: bool = false,
+    head_payload: HeadPayload = .{},
 };
 
 /// The rounds' stretches as CUDA graphs (the served graph.py: one capture a rows and context bucket, the round cut
@@ -985,7 +1015,7 @@ pub const Graphs = struct {
     dropped: u64 = 0,
     tick: u64 = 0,
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: u8 = 0 };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: u8 = 0, head: HeadMode = .full };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry, used: u64 = 0 };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -1079,15 +1109,17 @@ fn skipMode() u8 {
     return mode;
 }
 
-/// A round of these rows through every layer and the head: rd.logits [R, vocab] and rd.taps. The caches (ring, the
-/// compressed rows, the positional store) are the prompt's, extended by the rows; eh: the Engram host (the rows' n-grams
-/// hashed from `seq`, the whole sequence's ids through the rows'). With `graphs` each stretch runs as its graph and a
-/// probe sees only the round's end (its logits and taps).
+/// A round through every layer and the head: rd.logits [R, vocab] or rd.amax [R] (both in check), and rd.taps.
+/// The caches (ring, the compressed rows, the positional store) are the prompt's, extended by the rows.
+/// `eh` hashes the rows' n-grams from `seq`, the whole sequence through these rows. With `graphs`, each stretch runs
+/// as its graph and a probe sees only the round's end (its logits and taps).
 pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, context_cap: usize, probe: ?Probe, graphs: ?*Graphs) !void {
     const w = e.w;
     const R = rows.ids.len;
     if (R == 0 or R > e.round_rows or rows.pos.len != R) return error.BadRound;
     rd.r = R;
+    // Probe consumers and the four-rank split always use the full head.
+    rd.head = if (probe != null or two2d(e) != null) .full else rows.head;
     // kernels.round_rows(): up to the round's bound its rows take the row-invariant decode kernels
     const bound = tri.decode_rows;
     tri.decode_rows = e.round_rows;
@@ -1124,7 +1156,9 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .skip_shared = rd.skip_shared }, e, rd, ch, cs, rings, &cy, li, end);
+            // Only the last stretch executes the head; pre-head graphs are shared by every mode.
+            const head = if (end == w.layers.len) rd.head else .full;
+            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .skip_shared = rd.skip_shared, .head = head }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;
@@ -1134,6 +1168,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         ahead = true;
         li = end;
     }
+    rd.head_payload = cy.head_payload;
     if (graphs != null) {
         try Probe.check(probe, .logits, w.layers.len, rd.logits);
         if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
@@ -1228,11 +1263,31 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
     try Probe.check(probe, .head_cols, w.layers.len, hl);
     const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
-    if (two2d(e)) |tw| try tw.quarters(e, hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
-    try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
-    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    if (rd.head != .argmax) {
+        if (two2d(e)) |tw| {
+            try tw.quarters(e, hl, rd.hg, R, tw.hw, 4);
+        } else {
+            const count = R * hn;
+            try e.gatherF32(hl, rd.hg, count, .at(.round_head, w.layers.len));
+            cy.head_payload.full = count * @sizeOf(f32);
+        }
+        try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+        for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    }
+    if (rd.head != .full) {
+        // this rank's own half (hl, its vocabulary columns) as a (value, id) pair a row, the ranks' pairs all-gathered
+        // (8 B a row), and the merge into the round's amax with argmaxRows' choice over [rank 0 half | rank 1 half].
+        // The head GEMM and hl are the full path's; no logit is computed differently.
+        if (gpu.backend != .hip or e.world != 2 or rd.hpair == 0 or rd.amax == 0) return error.BadHeadMode;
+        const bytes = R * @sizeOf(HeadPair);
+        const pair = rd.hpair + @as(u64, e.comm.rank) * bytes;
+        try e.ops.argmaxHalf(e.s, hl, hn, hn, R, pair, e.comm.rank == 0);
+        try e.comm.allGather(.at(.round_head_amax, w.layers.len), pair, rd.hpair, bytes, .u8, e.s);
+        cy.head_payload.pairs = bytes;
+        try e.ops.headMerge(e.s, rd.hpair, R, e.world, hh, rd.amax);
+    }
     try rd.mark(e, .head);
-    try Probe.check(probe, .logits, w.layers.len, rd.logits);
+    if (rd.head != .argmax) try Probe.check(probe, .logits, w.layers.len, rd.logits);
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
