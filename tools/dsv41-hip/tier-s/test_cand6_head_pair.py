@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One offline adapter smoke: complete pair, then one injected SSE/cache failure."""
+"""Offline adapter smoke: canonical HEAD pairs and one injected SSE/cache failure."""
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -231,31 +231,62 @@ serve_env() {
                 worker = threading.Thread(target=server.serve_forever)
                 worker.start()
                 try:
-                    for name in ('good', 'bad'):
+                    def invoke(out, *options):
+                        return subprocess.run([sys.executable, '-B', str(entry), str(site_path), str(plan_path),
+                                               str(req), str(out), *options], env=env, text=True,
+                                              capture_output=True, timeout=50)
+
+                    seen = set()
+                    for name, options, pair, arms, cases in (
+                        ('good', (), ('01-head-r1-off', '02-head-r1-on'), ('off', 'on'), ('20k', '75k')),
+                        ('reversed', ('--pair', 'head-r2'), ('03-head-r2-on', '04-head-r2-off'),
+                         ('on', 'off'), ('75k', '20k')),
+                        ('third', ('--pair', 'head-r3'), ('05-head-r3-off', '06-head-r3-on'),
+                         ('off', 'on'), ('20k', '75k')),
+                        ('bad', (), ('01-head-r1-off', '02-head-r1-on'), ('off',), ('20k',)),
+                    ):
                         out = root / name
+                        calls.clear()
+                        (root / 'events').write_text('')
                         if name == 'bad':
                             (root / 'inject').touch()
-                        result = subprocess.run([sys.executable, '-B', str(entry), str(site_path), str(plan_path),
-                                                 str(req), str(out)], env=env, text=True,
-                                                capture_output=True, timeout=50)
-                        debug = (result.stdout + result.stderr + (out / 'window.log').read_text() +
+                        result = invoke(out, *options)
+                        log = out / 'window.log'
+                        debug = (result.stdout + result.stderr + (log.read_text() if log.is_file() else '') +
                                  '\n'.join(p.read_text() for p in out.rglob('*.stderr') if p.stat().st_size))
                         self.assertEqual(result.returncode, int(name == 'bad'), debug)
+                        receipt = json.loads((out / 'window.json').read_text())
+                        self.assertEqual(receipt['pair'], list(pair))
+                        self.assertEqual(receipt['work_deadline'], receipt['start_monotonic'] + 380)
+                        self.assertEqual(receipt['restore_deadline'], receipt['start_monotonic'] + 600)
                         self.assertTrue(json.loads((out / 'restore.json').read_text())['production_healthy'])
                         self.assertEqual((root / 'route').read_text(), 'production')
                         self.assertEqual((root / 'power-state').read_text(), 'auto')
                         self.assertFalse((root / 'hold').exists())
+                        self.assertEqual(calls, [(arm, case) for arm in arms for case in cases])
+                        self.assertEqual((root / 'events').read_text().splitlines(),
+                                         [f'{rank} {arm}' for arm in (*arms, 'original') for rank in (1, 0)])
                         for rank in (0, 1):
                             home = root / str(rank)
                             self.assertEqual((home / 'live/rank.sh').read_bytes(), raw)
                             self.assertEqual((home / 'status').read_text().split()[::2], ['active', 'original'])
-                        first, second = [b['run_id'] for b in plan['boots'][:2]]
+                        first, second = pair
                         records = out / 'records.jsonl'
-                        if name == 'good':
+                        if name != 'bad':
                             rows = list(map(json.loads, records.read_text().splitlines()))
                             self.assertEqual([r['run_id'] for r in rows], [first, second])
-                            self.assertEqual(len({i for r in rows for i in r['invocation_ids']}), 4)
+                            ids = {i for r in rows for i in r['invocation_ids']}
+                            self.assertEqual(len(ids), 4)
+                            self.assertFalse(seen & ids)
+                            seen.update(ids)
                             self.assertTrue(all(r['synthetic'] for r in rows))
+                        else:
+                            self.assertFalse(records.exists())
+                            self.assertFalse((out / second).exists())
+                            failed = json.loads((out / first / 'measurement.jsonl').read_text().splitlines()[-1])
+                            self.assertIn('invalid or cached usage', failed['error'])
+                            self.assertTrue((out / first / 'rank1.journal.jsonl').is_file())
+                        if name == 'good':
                             first_raw, second_raw = [(out / run / 'rank0.effective.txt').read_text()
                                                      for run in (first, second)]
                             self.assertIn('start_time=[Fri 2026-12-11 21:02:15 JST]', first_raw)
@@ -270,18 +301,14 @@ serve_env() {
                                 'ExecStop': '{ path=/usr/bin/podman ; argv[]=/usr/bin/podman stop --time 30 rank ; '
                                             'ignore_errors=no }',
                             })
-                        else:
-                            self.assertFalse(records.exists())
-                            self.assertFalse((out / second).exists())
-                            failed = json.loads((out / first / 'measurement.jsonl').read_text().splitlines()[-1])
-                            self.assertIn('invalid or cached usage', failed['error'])
-                            self.assertTrue((out / first / 'rank1.journal.jsonl').is_file())
+                    rejected = root / 'non-head'
+                    result = invoke(rejected, '--pair', 'blas-r1')
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn('not a canonical HEAD pair', result.stderr)
+                    self.assertFalse(rejected.exists())
                 finally:
                     server.shutdown()
                     worker.join()
-            self.assertEqual(calls, [('off', '20k'), ('off', '75k'), ('on', '20k'), ('on', '75k'), ('off', '20k')])
-            self.assertEqual((root / 'events').read_text().splitlines(), ['1 off', '0 off', '1 on', '0 on',
-                             '1 original', '0 original', '1 off', '0 off', '1 original', '0 original'])
 
 
 if __name__ == '__main__':

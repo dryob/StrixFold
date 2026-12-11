@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parent-side adapter for exactly the first supervised cand6 HEAD pair."""
+"""Parent-side adapter for one supervised cand6 HEAD pair per invocation."""
 import argparse
 from contextlib import contextmanager
 from io import BytesIO
@@ -19,6 +19,7 @@ import cand6_collect as collect
 from cand6_ab import CASES, STAGE, make_plan, require
 
 HERE = Path(__file__).resolve().parent
+FIRST_PAIR = 'head-r1'
 PINS = {
     'rank-candidate.sh': STAGE['launcher_sha256'],
     'bin/tensorfold-native': '5cab160f0e7b3c64b36c324d11d7a3f4d948a9fd2f787b1fc85f3ab78c734399',
@@ -89,13 +90,12 @@ def write(path, obj):
         collect.row(output, obj)
 
 
-def pair_inputs(plan_path, requests):
+def pair_inputs(plan_path, requests, pair_id=FIRST_PAIR):
     raw = plan_path.read_bytes()
     plan = collect.receipt(raw)
     require(plan == make_plan(plan['ttft_margin_pct'], plan['decode_gain_pct']), 'not a canonical cand6 plan')
-    boots = plan['boots'][:2]
-    require([(boot['flag'], boot['arm']) for boot in boots] == [('head', 'off'), ('head', 'on')],
-            'expected the first ordered HEAD OFF/ON pair')
+    boots = [boot for boot in plan['boots'] if boot['flag'] == 'head' and boot['pair_id'] == pair_id]
+    require(len(boots) == 2, f'{pair_id!r}: not a canonical HEAD pair')
     bodies = {case: (requests / f'{case}.json').read_bytes() for case in CASES}
     for case, body in bodies.items():
         require(collect.sha(body) == plan['cases'][case]['request_sha256'], f'{case}: wrong request bytes')
@@ -586,6 +586,8 @@ def main(argv=None, *, synthetic_port=None, entry=None):
     parser.add_argument('plan', type=Path)
     parser.add_argument('requests', type=Path)
     parser.add_argument('out', type=Path, help='new local evidence directory (parent must already exist)')
+    parser.add_argument('--pair', default=FIRST_PAIR, metavar='PAIR_ID',
+                        help='canonical HEAD pair ID (head-r1, head-r2 or head-r3; default: %(default)s)')
     parser.add_argument('--worker', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     os.umask(0o077)
@@ -600,9 +602,9 @@ def main(argv=None, *, synthetic_port=None, entry=None):
                 os.dup2(log.fileno(), 1)
                 os.dup2(log.fileno(), 2)
                 window = Window(site, out, f'cand6-head-{args.worker}', synthetic_port=synthetic_port)
-                window.run(*pair_inputs(out / 'plan.json', out / 'requests'))
+                window.run(*pair_inputs(out / 'plan.json', out / 'requests', args.pair))
             return 0
-        plan, boots, requests = pair_inputs(args.plan, args.requests)
+        plan, boots, requests = pair_inputs(args.plan, args.requests, args.pair)
         token = uuid.uuid4().hex
         window = Window(site, out, f'cand6-head-{token}', synthetic_port=synthetic_port)
         out.mkdir(mode=0o700)
@@ -615,7 +617,7 @@ def main(argv=None, *, synthetic_port=None, entry=None):
                    UPSWATCH_LOG=str(out / 'upswatch.log'), OUTAGE_MIN='10', QUIET_MIN='3')
         args_for_worker = [str(x) for x in (args.site.resolve(), out / 'plan.json', out / 'requests', out)]
         rc, interrupted = supervise([*site['gate'], sys.executable, '-B', str(entry or __file__), *args_for_worker,
-                                     '--worker', token], env)
+                                     '--pair', args.pair, '--worker', token], env)
         try:
             window.cmd(site['route_restored'], save='routing-restored.txt', cap=15)
             restore = out / 'pair-restored.json'
