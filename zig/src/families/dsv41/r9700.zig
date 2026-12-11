@@ -99,6 +99,15 @@ pub fn rearmDue(now_ns: u64) bool {
     return shared and tripped and rearm_ns != 0 and trips <= rearm_max and now_ns -% tripped_at >= rearm_ns;
 }
 
+/// Rank 0: a re-arm that was due found the helper not ready (R9700.rearmWhy). It is asked again rearm_retry_ns later,
+/// not a whole cooldown later: the cooldown is the wait after a trip, and a helper that is ready a moment after it
+/// would else stay unused for another one (each refusal restarted it, with no line in the log).
+pub var rearm_retry_ns: u64 = std.time.ns_per_s;
+
+pub fn rearmRefused(now_ns: u64) void {
+    tripped_at = now_ns -% rearm_ns +% @min(rearm_retry_ns, rearm_ns);
+}
+
 /// The await's deadline in wall-clock ticks: `normal`, or `long` while a grace period runs: TF_DS_R9700_GRACE_S seconds
 /// from the first round or pass after the offload opens and after each re-arm (TF_DS_R9700_GRACE_US). The span runs
 /// from that first request, not from the open: what is cold after a start is cold until traffic comes, however long
@@ -643,4 +652,36 @@ test "the warm-up runs only against an opened helper with a fresh heartbeat, and
     try std.testing.expectEqual(@as(usize, 688), warmRequests(16, 40, 3));
     try std.testing.expectEqual(@as(usize, 344), warmRequests(8, 40, 3)); // TF_DS_R9700_ROWS=8
     try std.testing.expectEqual(@as(usize, 688), warmRequests(48, 40, 3)); // never more rows than the slab's
+}
+
+test "a refused re-arm is asked again a second later, not a cooldown later; a trip waits the whole cooldown" {
+    const saved = .{ shared, tripped, tripped_at, trips, rearm_ns, rearm_max, rearm_retry_ns };
+    defer {
+        shared = saved[0];
+        tripped = saved[1];
+        tripped_at = saved[2];
+        trips = saved[3];
+        rearm_ns = saved[4];
+        rearm_max = saved[5];
+        rearm_retry_ns = saved[6];
+    }
+    const sec = std.time.ns_per_s;
+    shared = true;
+    tripped = false;
+    trips = 0;
+    rearm_ns = 30 * sec;
+    rearm_max = 20;
+    rearm_retry_ns = sec;
+    trip(1000 * sec);
+    try std.testing.expect(!rearmDue(1029 * sec));
+    try std.testing.expect(rearmDue(1030 * sec));
+    // the helper was not ready at 1030 s: due again at 1031 s (before: at 1060 s)
+    rearmRefused(1030 * sec);
+    try std.testing.expect(!rearmDue(1030 * sec + sec / 2));
+    try std.testing.expect(rearmDue(1031 * sec));
+    try std.testing.expectEqual(@as(u32, 1), trips); // a refusal is no trip
+    // a cooldown shorter than the retry: the cooldown
+    rearm_ns = sec / 4;
+    rearmRefused(2000 * sec);
+    try std.testing.expect(rearmDue(2000 * sec + sec / 4));
 }
