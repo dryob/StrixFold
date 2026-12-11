@@ -30,7 +30,9 @@ Path('subset.hip').write_text(out+grouped+'TF_DS_EXL3_GROUPED(2, 10)\n')
 # engine's MTP set (2, 16) (routed K2 8, the shared expert's K2 12), in a module of its own so that subset.hip and the
 # kernels of layers 0-39 stay byte for byte as before.
 assert s.count('TF_DS_EXL3_GROUPED(2, 16)')==1
-Path('drx.hip').write_text(out+grouped+'TF_DS_EXL3_GROUPED(2, 16)\n')
+# (8, 12): the same kernels for exactly the pack's K2 set (routed 8, shared 12; TF_P5_DRX_K2=8_12): its K2 switch
+# compiles 5 cases instead of 15 and its ring is sized for K2 12, so its register and LDS use may be lower.
+Path('drx.hip').write_text(out+grouped+'TF_DS_EXL3_GROUPED(2, 16)\nTF_DS_EXL3_GROUPED(8, 12)\n')
 PY
 flags=(-O3 -std=c++20 -fno-gpu-rdc -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -Isrc)
 for arch in gfx1151 gfx1201; do
