@@ -769,6 +769,7 @@ pub const Lanes = struct {
     prof: ?Profile = null,
     fix_k: ?usize = null, // a measurement (tf-dsv41-lanes --fix-k): K drafts a stream, chances 1 to K and 0 past it
     drafts_off: bool = false, // TF_DS_DRAFT_EXPERTS=r9700: noDrafts' last answer (a change is logged once)
+    rearm_refused: u32 = 0, // Tier S: the re-arms the helper refused since the last trip (the first is logged)
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, least recently used first (made, or last resumed)
@@ -1315,11 +1316,19 @@ pub const Lanes = struct {
         // (first the grace deadline's end, if it is over: the graphs captured under it go before this round's)
         if (r9700.shared) _ = try m.r9GraceTick();
         if (r9700.rearmDue(m.now())) {
-            if (m.r9Rearm()) {
+            if (m.r9RearmWhy()) |why| {
+                // not ready: asked again a second later. (Before, a whole cooldown later and without a line: a helper
+                // that was ready a moment after the cooldown, one that had just restarted say, kept the offload, and
+                // with TF_DS_DRAFT_EXPERTS=r9700 drafting, off for another 30 s at each refusal.)
+                r9700.rearmRefused(m.now());
+                self.rearm_refused += 1;
+                if (self.rearm_refused == 1) std.log.warn("lanes: step {d} rank 0: the shared-expert offload's re-arm is due, but the helper does not take requests ({s}); it is asked again every {d:.1} s", .{ self.step, why, @as(f64, @floatFromInt(@min(r9700.rearm_retry_ns, r9700.rearm_ns))) / 1e9 });
+            } else {
                 r9700.tripped = false;
                 try self.send(.offload_on);
-                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d})", .{ self.step, r9700.trips, r9700.rearm_max });
-            } else r9700.tripped_at = m.now(); // (not ready: asked again a cooldown later)
+                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d}; the helper refused {d} re-arms before it; the grace deadline runs again if one is set)", .{ self.step, r9700.trips, r9700.rearm_max, self.rearm_refused });
+                self.rearm_refused = 0;
+            }
         }
         // Tier S, before the round's frame: the mode both ranks run it in. An unusable helper (none at start, a stale
         // heartbeat) ends the offload for good; a round of more rows than the slab holds runs plain, this once
