@@ -53,6 +53,7 @@ pub const sampling = @import("sampling.zig");
 pub const model = @import("model.zig");
 pub const lanes = @import("lanes.zig");
 pub const stop_marker = @import("stop_marker.zig");
+pub const follower_stop = @import("follower_stop.zig");
 pub const pair_exit = @import("pair_exit.zig");
 pub const coll = @import("coll.zig");
 pub const fan = @import("fan.zig");
