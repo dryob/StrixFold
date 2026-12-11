@@ -676,6 +676,9 @@ pub const Model = struct {
         }
         try m.stream.synchronize();
         try ctx.synchronize(); // the setup's legacy-stream copies too
+        // Tier S on rank 0, before it serves: every request the slab carries once against the helper, then the grace
+        // deadline from here (r9Warm; rank 1 has no part in a request)
+        if (m.r9_want) try m.r9Warm();
 
         // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers
         if (o.engram_dir) |edir| {
@@ -1590,6 +1593,110 @@ pub const Model = struct {
         return r.alive(monoNs() orelse return true);
     }
 
+    /// Rank 0 with the offload opened, once before it serves (Model.open): the first requests after a start were seen
+    /// late on this rank's side (one reply 53.9 ms after its publish, against a helper that took 3.6 ms), and one late
+    /// request trips the offload and, with TF_DS_DRAFT_EXPERTS=r9700, drafting with it. So for every row count a
+    /// request carries (1 .. TF_DS_R9700_ROWS) each shared-expert layer, and then each drafter stage the helper runs
+    /// (a pass's three, in a pass's order), is sent and awaited once with r9700.send and r9700.await as the rounds and
+    /// passes launch them (the same stream, slab and state): zero rows in, the reply added to a scratch buffer and
+    /// dropped, a deadline of TF_DS_R9700_WARMUP_US (2 s; 0: no warm-up). That pays here what a first request pays:
+    /// the two kernels' first launches, the slab's and the state's first use from this GPU, every row count's launch
+    /// geometry, and on the helper each graph's first launch against a real request. Rank 1 takes no part (it sends
+    /// and awaits nothing), so no frame goes out and the ranks stay in step: nothing of the model's state is read or
+    /// written.
+    /// A failure trips nothing: it is logged, that part of the warm-up ends, and the helper is asked whether it takes
+    /// requests again (as a re-arm asks); if it does not, the first round finds the failure as before. A stale
+    /// heartbeat: skipped with a line (the first round then serves without the offload, as before).
+    /// Then the grace deadline begins (r9700.Grace): what a warm-up cannot reach (the rounds' and passes' captured
+    /// graphs, which are made as their shapes come up) gets TF_DS_R9700_GRACE_US for TF_DS_R9700_GRACE_S.
+    fn r9Warm(m: *Model) !void {
+        const decision = if (m.r9) |*h| r9700.warmDecision(h.warm_ticks != 0, true, h.alive(r9700.monoNow())) else r9700.warmDecision(true, false, false);
+        if (decision == .no_helper) {
+            std.log.warn("dsv41: TF_DS_R9700=shared: no warm-up: no helper was opened (the rank serves without the offload{s})", .{if (weights.draft_experts_r9700) " and without drafts" else ""});
+            return;
+        }
+        const r = &m.r9.?;
+        const c = &m.cfg;
+        const stages: usize = if (weights.draft_experts_r9700) c.draft_layers else 0;
+        const rows: usize = @min(r9700.rows_cap, r9700.rows_max);
+        switch (decision) {
+            .off => std.log.info("dsv41: TF_DS_R9700=shared: no warm-up (TF_DS_R9700_WARMUP_US=0)", .{}),
+            .stale => std.log.warn("dsv41: TF_DS_R9700=shared: no warm-up: the helper's heartbeat is stale (the first round finds it and serves without the offload)", .{}),
+            .no_helper => {},
+            .run => {
+                const d = m.ctx.d;
+                var x = try gpu.DeviceBuffer.alloc(d, r9700.rows_max * r9700.dims * 2);
+                defer x.free();
+                var y = try gpu.DeviceBuffer.alloc(d, r9700.rows_max * r9700.dims * 4);
+                defer y.free();
+                try gpu.fill8Async(d, m.stream.handle, x.ptr, 0, x.len);
+                try gpu.fill8Async(d, m.stream.handle, y.ptr, 0, y.len);
+                try m.stream.synchronize();
+                const t0 = m.now();
+                var w: Warmed = .{};
+                // the shared-expert layers first, then the drafter stages: a helper without the drafter's pack refuses
+                // those, which must not cut the layers' warm-up short
+                const shared_ok = try m.r9WarmPart(r, x.ptr, y.ptr, rows, 0, c.layers, &w);
+                if (shared_ok and stages > 0) _ = try m.r9WarmPart(r, x.ptr, y.ptr, rows, c.layers, stages, &w);
+                r.harvest(.warm);
+                const wm = r.by[@intFromEnum(r9700.Class.warm)];
+                std.log.info("dsv41: TF_DS_R9700=shared: warm-up: {d} of {d} requests ({d} row counts x {d} shared-expert layers and {d} drafter stages) in {d:.0} ms; the first request {d:.2} ms, the first drafter one {d:.2} ms, the slowest {d:.2} ms; publish-to-seen at most {d:.0} us", .{
+                    w.sent,                                      r9700.warmRequests(rows, c.layers, stages), rows,                                       c.layers,           stages,
+                    @as(f64, @floatFromInt(m.now() - t0)) / 1e6, @as(f64, @floatFromInt(w.first)) / 1e6,     @as(f64, @floatFromInt(w.first_draft)) / 1e6,
+                    @as(f64, @floatFromInt(w.slowest)) / 1e6,    r.us(wm.total_max),
+                });
+                if (w.failed) {
+                    if (r.warmClear()) {
+                        std.log.info("dsv41: TF_DS_R9700=shared: the helper takes requests again after the warm-up's failure: the offload starts on", .{});
+                    } else std.log.warn("dsv41: TF_DS_R9700=shared: the helper takes no requests after the warm-up's failure: the first round ends the offload", .{});
+                }
+            },
+        }
+        if (r.grace.begin(r9700.monoNow())) std.log.info("dsv41: TF_DS_R9700=shared: the grace deadline of {d:.0} us holds from here, until its span has passed from the first round or pass", .{r.us(r.grace.ticks())});
+    }
+
+    /// What the warm-up's requests took on this rank (ns: a request's send, await and the wait for both).
+    const Warmed = struct { sent: usize = 0, first: u64 = 0, first_draft: u64 = 0, slowest: u64 = 0, failed: bool = false };
+
+    /// The warm-up's requests of layers [layer0, layer0 + count) for 1 .. rows rows, a row count after the other and
+    /// its layers in order. False at the first failure (logged; the rest of this part is left out).
+    fn r9WarmPart(m: *Model, r: *r9700.R9700, x: u64, y: u64, rows: usize, layer0: usize, count: usize, w: *Warmed) !bool {
+        for (1..rows + 1) |n| {
+            for (layer0..layer0 + count) |layer| {
+                const q0 = m.now();
+                try r.sendX(m.stream, x, n, layer);
+                try r.awaitAddWithin(m.stream, y, n, r.warm_ticks);
+                try m.stream.synchronize();
+                const took = m.now() - q0;
+                w.sent += 1;
+                if (w.sent == 1) w.first = took;
+                if (layer >= m.cfg.layers and w.first_draft == 0) w.first_draft = took;
+                w.slowest = @max(w.slowest, took);
+                if (r.failedWhy()) |why| {
+                    w.failed = true;
+                    std.log.warn("dsv41: TF_DS_R9700=shared: the warm-up's request {d} (layer {d}, {d} rows) failed ({s}) after {d:.1} ms: no trip, this part of the warm-up ends here", .{ w.sent, layer, n, why, @as(f64, @floatFromInt(took)) / 1e6 });
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Rank 0, between rounds (lanes.zig, before a round's frame): the grace deadline's span and its end. From then the awaits carry
+    /// the normal deadline; the stretches and passes captured under the grace one are dropped (they hold it as a kernel
+    /// argument) and are captured again when they next come up. True when it ended now.
+    pub fn r9GraceTick(m: *Model) !bool {
+        const r = if (m.r9) |*x| x else return false;
+        const mono = r9700.monoNow();
+        const ended = r.grace.tick(mono);
+        r.grace.use(mono); // (a round follows: the first one after a begin starts the span)
+        if (!ended) return false;
+        const stretches = if (m.graphs) |*g| try g.dropGrace(m.stream) else 0;
+        const passes = if (m.pgraphs) |*g| try g.dropGrace(m.stream) else 0;
+        std.log.info("dsv41: TF_DS_R9700=shared: the grace deadline ended: the deadline is {d:.0} us from here ({d} round stretches and {d} drafter passes captured under it are captured again)", .{ r.us(r.grace.ticks()), stretches, passes });
+        return true;
+    }
+
     /// Rank 0 with TF_DS_DRAFT_EXPERTS=r9700: whether a drafter pass can be asked now: the offload is on and not
     /// tripped, a helper was there at start and its heartbeat is fresh. (Rank 1 runs no round loop and never asks.)
     pub fn draftOffloadUsable(m: *const Model) bool {
@@ -1603,10 +1710,19 @@ pub const Model = struct {
         return r.passFailure();
     }
 
-    /// Rank 0, tripped: the helper is asked to take requests again (r9700.R9700.rearm); false without a helper.
+    /// Rank 0, tripped: the helper is asked to take requests again (r9700.R9700.rearmWhy): null when the offload is
+    /// armed again (a grace period then begins), else why not.
+    pub fn r9RearmWhy(m: *Model) ?[]const u8 {
+        const r = if (m.r9) |*x| x else return "no helper was there at start";
+        const mono = monoNs() orelse return "the monotonic clock cannot be read";
+        if (r.rearmWhy(mono)) |why| return why;
+        _ = r.grace.begin(mono);
+        return null;
+    }
+
+    /// r9RearmWhy as a yes or no.
     pub fn r9Rearm(m: *Model) bool {
-        const r = if (m.r9) |*x| x else return false;
-        return r.rearm(monoNs() orelse return false);
+        return m.r9RearmWhy() == null;
     }
 
     /// CLOCK_MONOTONIC in ns (the helper's heartbeat clock).
@@ -1668,6 +1784,7 @@ pub const Model = struct {
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
+        if (m.r9) |*x| x.grace.use(r9700.monoNow()); // (a stream's first pass comes before its first round)
         const t0 = m.now();
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, keys, null);
         m.passTimed(tokens.len, m.now() - t0);

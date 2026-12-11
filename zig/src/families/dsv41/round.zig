@@ -985,7 +985,8 @@ pub const Graphs = struct {
     dropped: u64 = 0,
     tick: u64 = 0,
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: u8 = 0 };
+    /// grace: captured while the offload's grace deadline ran (r9700.Grace: the awaits in it hold that deadline).
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: u8 = 0, grace: bool = false };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry, used: u64 = 0 };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -1036,6 +1037,28 @@ pub const Graphs = struct {
         g.captured += 1;
         if (g.captured % 32 == 0) std.log.info("dsv41: graphs: {d} captured, {d} kept, {d} dropped (TF_DS_GRAPHS_MAX {d})", .{ g.captured, g.map.count(), g.dropped, g.cap });
         try exec.launchOn(e.s);
+    }
+
+    /// The offload's grace period ended: the stretches captured under it go (their awaits hold the grace deadline; the
+    /// next rounds capture them again with the normal one). The stream is synchronized first, as for any drop.
+    /// Returns how many went.
+    pub fn dropGrace(g: *Graphs, s: gpu.Stream) !usize {
+        var n: usize = 0;
+        while (true) {
+            var found: ?Key = null;
+            var it = g.map.keyIterator();
+            while (it.next()) |key| if (key.grace) {
+                found = key.*;
+                break;
+            };
+            const k = found orelse break;
+            if (n == 0) try s.synchronize();
+            var gone = g.map.fetchRemove(k).?;
+            gone.value.exec.deinit();
+            g.dropped += 1;
+            n += 1;
+        }
+        return n;
     }
 
     /// Drops the stretch used longest ago. The stream is synchronized first: a launch of it may still be running
@@ -1124,7 +1147,9 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .skip_shared = rd.skip_shared }, e, rd, ch, cs, rings, &cy, li, end);
+            // (a stretch whose awaits carry the grace deadline is a capture of its own)
+            const graced = if (r9700.active()) (if (e.r9) |r| r.grace.on else false) else false;
+            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .skip_shared = rd.skip_shared, .grace = graced }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;
