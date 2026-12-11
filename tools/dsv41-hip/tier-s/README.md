@@ -159,6 +159,18 @@ Source preflight for engine `2212441`: `server/server.zig:211–217` and `server
 
 Focused CPU fixture: `python3 tools/dsv41-hip/tier-s/test_cand6_collect.py -v`.
 
+#### First HEAD pair: parent ops adapter
+
+`python3 -B tools/dsv41-hip/tier-s/cand6_head_pair.py SITE.json PLAN REQ NEW_OUT` accepts only the first canonical HEAD pair (OFF then fast). It owns one `speedrun.sh` window; do not nest another gate around it or invoke its worker directly. Use only in a separately authorized ops window. It retains each run's scratch/evidence roots for inspection, leaves the staged artifacts/configs/units alone, and never changes the retired FN stack. The adapter checks both launchers against backup, the artifact pins and staged manifests, candidate port availability, both installed supervisor entries, and the keepalive through the pinned staged library. It uses the original stop/start order, atomic launcher replacement/restoration, power and watchdog hold, and publishes `records.jsonl` only after the existing collector gate and production/routing read-back. This pair alone is not a performance verdict.
+
+`SITE.json` is trusted local ops wiring (keep it out of Git); commands are argv arrays except the per-host health snippets. Set:
+
+- `gate`: the existing `speedrun.sh` command prefix (the adapter sets `SPEED_LOG`, `UPSWATCH_LOG`, `OUTAGE_MIN=10`, `QUIET_MIN=3`). `route_restored`: local read-back command verifying the original routing after the outer gate exits; zero means restored. It must also verify an unchanged route if the gate never opened.
+- `root0`: existing rank-0 root helper command accepting a Bash script on stdin; `power0`: existing remote power-command prefix, called through that helper with `peak` or `auto`. `hold`: absolute local watchdog hold path. `control_port`, `data_port`: existing isolated TP ports; the collector fixes HTTP to `127.0.0.1:18870`.
+- `hosts`: exactly two entries in rank order. Each `remote` argv prefix accepts one shell command argument and passes stdin unmodified (batch/noninteractive SSH with keepalives). `unit` is the installed rank service (rank 1 uses the user manager); `stage`, `live`, `backup`, `config`, `launch_cwd`, `scratch` are absolute per-rank paths. `config` and `launch_cwd` are the exact config and deploy working directory read/used by staged `rank-candidate.sh`; `scratch` must be an existing writable directory on the same host, visible inside its existing Podman mounts and outside staging, deployment and live/cache trees. The remote user must be the rank engine user with permission to inspect its host `/proc` and unit journals. `health` is the existing production health check (on rank 0 include helper, production HTTP and companion HTTP); `helper_health` is the during-candidate check (helper and companion health, no candidate inference; use `:` only on a host without additional checks).
+
+A failed receipt/check prevents the next slot or publication. Inspect `window.log`, retained receipts and command stderr; exit 90 means restoration could not be proven. CPU-only smoke with fake ops commands and real collector/SSE (one complete synthetic pair and one injected cache failure): `python3 -B tools/dsv41-hip/tier-s/test_cand6_head_pair.py -v`.
+
 ## Rollback (no card)
 
 `install.sh disable` on the rank 0 host (turns the units off, re-enables the old user units), remove the rank 1 drop-in, restart the rank 0 host (the card leaves the bus), start the old rank units. The engine and the conf (`serve.conf`) were never changed by this kit.
