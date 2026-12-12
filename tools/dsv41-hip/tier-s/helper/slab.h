@@ -18,6 +18,7 @@ struct alignas(4096) Slab {
     alignas(64) uint32_t rows;
     alignas(64) uint32_t status;
     alignas(64) uint64_t heartbeat_ns;
+    alignas(64) uint64_t deadline_seq; // rank 0's most recent timeout; diagnostic only
     alignas(4096) uint16_t x[R*D];
     alignas(4096) float y[R*D];
 };
@@ -25,5 +26,6 @@ static_assert(offsetof(Slab, magic)==0 && offsetof(Slab, abi)==64 && offsetof(Sl
 static_assert(offsetof(Slab, req_seq)==192 && offsetof(Slab, done_seq)==256);
 static_assert(offsetof(Slab, layer)==320 && offsetof(Slab, rows)==384 && offsetof(Slab, status)==448);
 static_assert(offsetof(Slab, heartbeat_ns)==512 && offsetof(Slab, x)==4096 && offsetof(Slab, y)==167936);
+static_assert(offsetof(Slab, deadline_seq)==576);
 static_assert(sizeof(Slab)==495616);
 }
