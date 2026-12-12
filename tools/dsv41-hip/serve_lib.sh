@@ -236,6 +236,7 @@ serve_env() {
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
   [ -n "${COPY_NO_HEAD:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_COPY_NO_HEAD="$COPY_NO_HEAD")
+  [ "${COPY_ADAPTIVE_DEPTH:-}" = 1 ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_COPY_ADAPTIVE_DEPTH=1)
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_SLICE_MS="$FILL_SLICE_MS")
   [ -n "${QUEUE_MAX:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MAX="$QUEUE_MAX")

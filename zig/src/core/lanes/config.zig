@@ -13,6 +13,7 @@ pub const default_prior = [_]f64{ 0.85, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.5, 0.
 /// What a backend reports about its loaded model: the attributes the Python engine reads at setup.
 pub const Model = struct {
     exact_width: u32 = 1, // the widest window that reproduces one-token steps bit for bit
+    copy_only_rows: u32 = 0, // opt-in ceiling for a verified greedy copy chain (pending row included)
     first_copy_rows: u32 = 0, // a lone stream's first copy window (0: the exact width)
     gpu_tokens: bool = false, // one-token rounds may run a step ahead (pipelined)
     mtp: bool = false, // a draft head is loaded
@@ -37,6 +38,7 @@ pub const Model = struct {
 pub const Config = struct {
     family_width: u32,
     max_copy: u32,
+    max_adaptive_copy: u32 = 0, // drafts only, beyond max_copy; does not change any head or normal window limit
     first_copy: u32,
     base_width: u32,
     family_mtp: bool,
@@ -105,6 +107,10 @@ pub const Config = struct {
         return .{
             .family_width = width,
             .max_copy = max_copy,
+            .max_adaptive_copy = if (m.speculate and !m.speculate_early and !m.gpu_tokens and !m.head_trees)
+                @min(m.copy_only_rows, max_rows, batch_rows) -| 1
+            else
+                0,
             .first_copy = first_copy,
             .base_width = @min(width, first_copy + 1),
             .family_mtp = m.mtp and width >= 2 and m.speculate,

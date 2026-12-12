@@ -14,6 +14,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 BLAS = "TF_DS_SPLIT_BLAS_WS"
 INDEXER = "TF_DS_PREFILL_SHARE_INDEXER"
+COPY_ADAPTIVE = "TF_DS_COPY_ADAPTIVE_DEPTH"
 
 
 class RankScratchTest(unittest.TestCase):
@@ -59,7 +60,7 @@ class RankScratchTest(unittest.TestCase):
                 out = subprocess.run(
                     ["/bin/bash", str(script), str(rank)],
                     env={"HOME": str(homes[rank]), "PATH": f"{wrappers}:/usr/bin:/bin",
-                         BLAS: "inherited", INDEXER: "inherited", "PARENT_ONLY": "not forwarded"},
+                         BLAS: "inherited", INDEXER: "inherited", COPY_ADAPTIVE: "1", "PARENT_ONLY": "not forwarded"},
                     text=True, capture_output=True, check=True, timeout=10,
                 )
                 return json.loads(out.stdout)
@@ -70,7 +71,21 @@ class RankScratchTest(unittest.TestCase):
                     self.assertEqual(launch(rank, Path(prior).resolve()), baseline[rank])
             for argv, env in baseline.values():
                 self.assertTrue(argv)
-                self.assertFalse({BLAS, INDEXER, "PARENT_ONLY"} & env.keys())
+                self.assertFalse({BLAS, INDEXER, COPY_ADAPTIVE, "PARENT_ONLY"} & env.keys())
+            for rank, home in homes.items():
+                conf = home / "tfp/run/conf/my.conf"
+                original = conf.read_text()
+                for value in ("0", "01", "1"):
+                    with self.subTest(rank=rank, copy_adaptive_depth=value):
+                        conf.write_text(original + f"\nCOPY_ADAPTIVE_DEPTH={value}\n")
+                        argv, env = launch(rank)
+                        expected = baseline[rank][1].copy()
+                        expected["TF_DS_CONF"] = env["TF_DS_CONF"]  # hash follows the edited config
+                        if rank == 0 and value == "1":
+                            expected[COPY_ADAPTIVE] = "1"
+                        self.assertEqual(baseline[rank][0], argv)
+                        self.assertEqual(expected, env)
+                conf.write_text(original)
             for arms in (((True, False), (False, True)), ((False, True), (True, False)),
                          ((True, True), (True, True)), ((False, False), (False, False))):
                 for rank, (blas, indexer) in enumerate(arms):

@@ -592,3 +592,97 @@ test "copy_no_head off (the default) and on give the same replies" {
         }
     }
 }
+
+const AdaptiveCase = struct {
+    enabled: bool = true,
+    drafts: bool = true,
+    corpus: bool = false,
+    miss: bool = false,
+    selected: u32 = 0, // 0: lone; otherwise two live, this many selected
+    sampling: ?Sampling = null,
+    batch_rows: u32 = 16,
+    verify_rows: u32 = 16,
+    max_new: u32 = 68,
+};
+
+fn runAdaptive(c: AdaptiveCase, widths: [3]usize) !void {
+    const prefix = [_]u32{ 80, 81, 82, 83, 84, 85, 86, 87 };
+    var pattern: [64]u32 = undefined;
+    for (&pattern, 0..) |*id, i| id.* = @intCast(10 + i);
+    const match = prefix ++ pattern;
+    if (c.miss) pattern[9] = 79; // inside the first wide round
+    const own = match ++ prefix;
+    const prompt: []const u32 = if (c.corpus) &prefix else &own;
+    var corpus = @import("proposer.zig").Corpus.init(gpa, 1024);
+    defer corpus.deinit();
+    if (c.corpus) try corpus.add(&match);
+    var cfg = try Config.init(gpa, .{
+        .exact_width = 6,
+        .copy_only_rows = if (c.enabled) 48 else 0,
+        .mtp = true,
+        .speculate = true,
+        .speculate_early = false,
+        .drafts = 5,
+        .hidden_rows = true,
+        .batch_rows = c.batch_rows,
+        .max_streams = @max(1, c.selected),
+        .draft_streams = true,
+    }, c.verify_rows, 5);
+    defer cfg.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 6), cfg.family_width);
+    try std.testing.expectEqual(@as(u32, 5), cfg.most_drafts);
+    var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = prompt.len, .pattern = &pattern };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var log = ev.Log.init(gpa);
+    defer log.deinit();
+    engine.log = &log;
+    var proposer = try SuffixLookup.init(gpa, .{ .corpus = if (c.corpus) &corpus else null });
+    defer proposer.deinit();
+    var a = try sm.Stream.init(gpa, .{ .id = "a", .prompt = prompt, .max_new = c.max_new, .drafts = c.drafts, .sampling = c.sampling, .proposer = proposer.proposer() });
+    defer a.deinit(gpa);
+    var b = try sm.Stream.init(gpa, .{ .id = "b", .prompt = prompt, .max_new = 128, .drafts = false, .sampling = .{ .seed = 5, .temperature = 0.7 } });
+    defer b.deinit(gpa);
+    try engine.addStream(&a);
+    if (c.selected != 0) try engine.addStream(&b);
+    while (engine.activeCount() > 0) try engine.step();
+
+    // Independent plain target sequence, the same with adaptive ON/OFF.
+    try std.testing.expectEqual(@as(usize, c.max_new), a.emitted().len);
+    for (a.emitted(), 0..) |id, j| try std.testing.expectEqual(pattern[j % pattern.len], id);
+    if (c.selected != 0) {
+        try std.testing.expectEqual(@as(usize, c.selected), target.max_verify_streams);
+        try std.testing.expect(engine.shared_rounds > 0);
+        for (b.emitted(), 0..) |id, j| try std.testing.expectEqual(pattern[j % pattern.len], id);
+    }
+    if (c.corpus and c.drafts) try std.testing.expect(proposer.corpus_proposals > 0);
+    try std.testing.expect(target.max_draft_depth <= 5);
+    var i: usize = 0;
+    for (log.events.items) |event| {
+        if (!std.mem.eql(u8, field(event, "ev").?.str, "round")) continue;
+        if (!std.mem.eql(u8, field(event, "stream").?.str, "a")) continue;
+        try std.testing.expectEqual(widths[i], field(event, "window").?.u32s.len);
+        if (c.miss and c.enabled and i == 1) try std.testing.expectEqual(@as(usize, 3), field(event, "path").?.u32s.len);
+        i += 1;
+        if (i == widths.len) break;
+    }
+    try std.testing.expectEqual(widths.len, i);
+}
+
+test "adaptive copy: verified same-request and corpus matches grow in lone and single-selected rounds" {
+    try runAdaptive(.{}, .{ 6, 12, 16 });
+    try runAdaptive(.{ .corpus = true, .selected = 1 }, .{ 6, 12, 16 });
+    try runAdaptive(.{ .batch_rows = 13 }, .{ 6, 12, 13 });
+    try runAdaptive(.{ .verify_rows = 14 }, .{ 6, 12, 14 });
+    try runAdaptive(.{ .enabled = false, .corpus = true, .selected = 1 }, .{ 6, 6, 6 });
+}
+
+test "adaptive copy: first miss, short tail, sampled, actual multi-window and drafts off" {
+    try runAdaptive(.{ .miss = true }, .{ 6, 12, 3 }); // first miss breaks the match; the normal head resumes
+    try runAdaptive(.{ .max_new = 15 }, .{ 6, 6, 2 });
+    try runAdaptive(.{ .sampling = .{ .seed = 3, .temperature = 0.8 } }, .{ 6, 6, 6 });
+    try runAdaptive(.{ .selected = 2 }, .{ 6, 6, 6 });
+    try runAdaptive(.{ .drafts = false }, .{ 1, 1, 1 });
+}
