@@ -207,11 +207,12 @@ const Host = struct {
             served.tower_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         };
         h.host = api.LaneHost.init(h.gpa, io, &h.core, served);
+        h.host.copy_proposer_fixes = if (getenv("TF_DS_COPY_PROPOSER_FIXES")) |v| std.mem.eql(u8, v, "1") else false;
         // the copy drafter's cross-request corpus: the last TENSORFOLD_COPY_CORPUS generated tokens (unset, empty or 0:
         // off, the default; 1048576: ~40 MB with its index). Drafts only: the target still decides every token
         const corpus_tokens = (envNumber(getenv("TENSORFOLD_COPY_CORPUS")) catch return error.InvalidCopyCorpus) orelse 0;
         if (corpus_tokens > 0) {
-            h.corpus = lanes.Corpus.init(h.gpa, corpus_tokens);
+            h.corpus = if (h.host.copy_proposer_fixes) lanes.Corpus.initRanked(h.gpa, corpus_tokens) else lanes.Corpus.init(h.gpa, corpus_tokens);
             h.host.corpus = &h.corpus.?;
         }
         errdefer if (h.corpus) |*cp| {

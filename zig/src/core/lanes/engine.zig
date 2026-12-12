@@ -265,6 +265,7 @@ pub const Engine = struct {
         const rows = windows[0].rows();
         var out = [_]be.Verified{.{ .sampled = try a.alloc(u32, rows), .drafts = try a.alloc(u32, rows - 1) }};
         try e.backend.verify(&windows, &out);
+        plan.accountCopy();
         const tokens = try win.tokens(e, windows[0], out[0]);
         const parents = try win.rowParents(e, windows[0]);
         const o = try e.conclude(s, plan, out[0].sampled, tokens, parents, windows[0].positions);
@@ -333,6 +334,7 @@ pub const Engine = struct {
         const outcomes = try a.alloc(Outcome, plans.len);
         const paths = try a.alloc([]const u32, plans.len);
         for (plans, windows, out, outcomes, paths) |p, w, o, *oc, *path| {
+            p.accountCopy();
             const tokens = try win.tokens(e, w, o);
             oc.* = try e.conclude(p.stream, p, o.sampled, tokens, try win.rowParents(e, w), w.positions);
             path.* = oc.path;
