@@ -1422,18 +1422,18 @@ pub const Lanes = struct {
         // to the offload from this round on (rank 1 hears it before the round's frame)
         // (first the grace deadline's end, if it is over: the graphs captured under it go before this round's)
         if (r9700.shared) _ = try m.r9GraceTick();
-        if (r9700.rearmDue(m.now())) {
-            if (m.r9RearmWhy()) |why| {
+        if (r9700.rearmDue(m.now())) |rearm| {
+            if (m.r9RearmWhy(rearm)) |why| {
                 // not ready: asked again a second later. (Before, a whole cooldown later and without a line: a helper
                 // that was ready a moment after the cooldown, one that had just restarted say, kept the offload, and
                 // with TF_DS_DRAFT_EXPERTS=r9700 drafting, off for another 30 s at each refusal.)
-                r9700.rearmRefused(m.now());
+                r9700.rearmRefused(m.now(), rearm);
                 self.rearm_refused += 1;
                 if (self.rearm_refused == 1) std.log.warn("lanes: step {d} rank 0: the shared-expert offload's re-arm is due, but the helper does not take requests ({s}); it is asked again every {d:.1} s", .{ self.step, why, @as(f64, @floatFromInt(@min(r9700.rearm_retry_ns, r9700.rearm_ns))) / 1e9 });
             } else {
                 r9700.tripped = false;
                 try self.send(.offload_on);
-                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d}; the helper refused {d} re-arms before it; the grace deadline runs again if one is set)", .{ self.step, r9700.trips, r9700.rearm_max, self.rearm_refused });
+                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d}; the helper refused {d} re-arms before it; the grace deadline runs again if one is set){s}", .{ self.step, r9700.trips, r9700.rearm_max, self.rearm_refused, if (rearm == .fast_draft) " [fast drafter re-arm]" else "" });
                 self.rearm_refused = 0;
             }
         }
@@ -1443,7 +1443,7 @@ pub const Lanes = struct {
             var total: usize = 0;
             for (wins[0..windows.len]) |w| total += w.ids.len;
             if (!m.r9Usable()) {
-                r9700.trip(m.now());
+                r9700.trip(m.now(), .normal);
                 try self.send(.offload_off);
                 std.log.warn("lanes: step {d} rank 0: the shared-expert helper is not there (none at start, or its heartbeat is stale); the offload is off until the pair restarts", .{self.step});
             } else if (!r9700.fits(total)) {
@@ -1475,7 +1475,7 @@ pub const Lanes = struct {
             // Tier S's fallback: the round's sums lack the shared expert, none of its results was read. The breaker
             // trips for good, rank 1 hears it, and both ranks run the same round again as without the offload
             const f0 = m.now();
-            r9700.trip(f0);
+            r9700.trip(f0, .normal);
             const redo_step = self.step;
             if (try self.begin(.redo)) try self.flush();
             try verifyOnLeader(m, self.peer, redo_step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms);
@@ -1635,10 +1635,10 @@ pub const Lanes = struct {
         // the pass ended as any other on both ranks. The breaker trips as after a round's failed offload and rank 1
         // hears it; nothing runs again (the drafts are proposals: the next rounds ask for none and verify one row a
         // stream, so these are never read), and the offload and drafting come back when the breaker re-arms
-        if (weights.draft_experts_r9700 and !r9700.tripped) if (m.draftOffloadFailure()) |why| {
-            r9700.trip(m.now());
+        if (weights.draft_experts_r9700 and !r9700.tripped) if (m.draftOffloadFailure()) |failure| {
+            r9700.trip(m.now(), failure.trip);
             try self.send(.offload_off);
-            std.log.warn("lanes: step {d} rank 0: a drafter pass's request to the R9700 helper failed ({s}): the pass ended with zeros in its place, its drafts are not used, and the shared-expert offload and drafting are off until the offload is re-armed", .{ self.step, why });
+            std.log.warn("lanes: step {d} rank 0: a drafter pass's request to the R9700 helper failed ({s}): the pass ended with zeros in its place, its drafts are not used, and the shared-expert offload and drafting are off until the offload is re-armed", .{ self.step, failure.why });
         };
         const pass_ms = @as(f64, @floatFromInt(m.now() - t0)) / 1e6;
         for (asked[0..n]) |l| l.tel.draft.add(pass_ms);

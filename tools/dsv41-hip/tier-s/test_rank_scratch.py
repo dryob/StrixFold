@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 BLAS = "TF_DS_SPLIT_BLAS_WS"
 INDEXER = "TF_DS_PREFILL_SHARE_INDEXER"
 COPY_ADAPTIVE = "TF_DS_COPY_ADAPTIVE_DEPTH"
+FAST_DRAFT_REARM = "TF_DS_R9700_FAST_DRAFT_REARM"
 
 
 class RankScratchTest(unittest.TestCase):
@@ -56,11 +57,12 @@ class RankScratchTest(unittest.TestCase):
                 fake.write_text(f"#!{sys.executable}\nimport json, os, sys\nprint(json.dumps([sys.argv, dict(os.environ)]))\n")
                 fake.chmod(0o700)
 
-            def launch(rank, script=LAUNCHER):
+            def launch(rank, script=LAUNCHER, extra_env=None):
                 out = subprocess.run(
                     ["/bin/bash", str(script), str(rank)],
                     env={"HOME": str(homes[rank]), "PATH": f"{wrappers}:/usr/bin:/bin",
-                         BLAS: "inherited", INDEXER: "inherited", COPY_ADAPTIVE: "1", "PARENT_ONLY": "not forwarded"},
+                         BLAS: "inherited", INDEXER: "inherited", COPY_ADAPTIVE: "1", "PARENT_ONLY": "not forwarded",
+                         **(extra_env or {})},
                     text=True, capture_output=True, check=True, timeout=10,
                 )
                 return json.loads(out.stdout)
@@ -71,7 +73,15 @@ class RankScratchTest(unittest.TestCase):
                     self.assertEqual(launch(rank, Path(prior).resolve()), baseline[rank])
             for argv, env in baseline.values():
                 self.assertTrue(argv)
-                self.assertFalse({BLAS, INDEXER, COPY_ADAPTIVE, "PARENT_ONLY"} & env.keys())
+                self.assertFalse({BLAS, INDEXER, COPY_ADAPTIVE, FAST_DRAFT_REARM, "PARENT_ONLY"} & env.keys())
+            for rank in homes:
+                for value in ("0", "1"):
+                    argv, env = launch(rank, extra_env={FAST_DRAFT_REARM: value})
+                    expected = baseline[rank][1].copy()
+                    if rank == 0 and value == "1":
+                        expected[FAST_DRAFT_REARM] = "1"
+                    self.assertEqual(baseline[rank][0], argv)
+                    self.assertEqual(expected, env)
             for rank, home in homes.items():
                 conf = home / "tfp/run/conf/my.conf"
                 original = conf.read_text()

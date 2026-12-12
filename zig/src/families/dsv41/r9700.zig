@@ -30,6 +30,7 @@ const off = struct {
     const epoch = 128;
     const req_seq = 192;
     const done_seq = 256;
+    const status = 448;
     const heartbeat_ns = 512;
 };
 
@@ -89,17 +90,31 @@ pub var tripped_at: u64 = 0;
 pub var trips: u32 = 0;
 pub var rearm_ns: u64 = 30 * std.time.ns_per_s;
 pub var rearm_max: u32 = 20;
+pub var fast_draft_rearm: bool = false;
+pub const Trip = enum { normal, drafter_deadline };
+pub const Rearm = enum { normal, fast_draft };
+pub const PassFailure = struct { why: []const u8, trip: Trip };
+const deadline_reason = 3; // r9700.hip's sticky State.reason for an await timeout
+const fast_draft_rearm_ns = std.time.ns_per_s;
+var trip_kind: Trip = .normal;
+var rearm_retry_at: u64 = 0;
 
 /// Rank 0: the breaker trips.
-pub fn trip(now_ns: u64) void {
+pub fn trip(now_ns: u64, kind: Trip) void {
     tripped = true;
     tripped_at = now_ns;
+    trip_kind = kind;
+    rearm_retry_at = now_ns;
     trips += 1;
 }
 
 /// Rank 0: whether a re-arm is due.
-pub fn rearmDue(now_ns: u64) bool {
-    return shared and tripped and rearm_ns != 0 and trips <= rearm_max and now_ns -% tripped_at >= rearm_ns;
+pub fn rearmDue(now_ns: u64) ?Rearm {
+    if (!shared or !tripped or rearm_ns == 0 or trips > rearm_max or now_ns < rearm_retry_at) return null;
+    const elapsed = now_ns -| tripped_at;
+    if (elapsed >= rearm_ns) return .normal;
+    if (fast_draft_rearm and trip_kind == .drafter_deadline and elapsed >= fast_draft_rearm_ns) return .fast_draft;
+    return null;
 }
 
 /// Rank 0: a re-arm that was due found the helper not ready (R9700.rearmWhy). It is asked again rearm_retry_ns later,
@@ -107,8 +122,9 @@ pub fn rearmDue(now_ns: u64) bool {
 /// would else stay unused for another one (each refusal restarted it, with no line in the log).
 pub var rearm_retry_ns: u64 = std.time.ns_per_s;
 
-pub fn rearmRefused(now_ns: u64) void {
-    tripped_at = now_ns -% rearm_ns +% @min(rearm_retry_ns, rearm_ns);
+pub fn rearmRefused(now_ns: u64, mode: Rearm) void {
+    rearm_retry_at = now_ns +| @min(rearm_retry_ns, rearm_ns);
+    if (mode == .fast_draft) rearm_retry_at = @min(rearm_retry_at, tripped_at +| rearm_ns);
 }
 
 /// The await's deadline in wall-clock ticks: `normal`, or `long` while a grace period runs: TF_DS_R9700_GRACE_S seconds
@@ -291,7 +307,7 @@ pub const R9700 = struct {
             return error.R9700HelperNotReady;
         }
         if (req != done) {
-            std.log.err("TF_DS_R9700=shared: the slab has a request outstanding (req {d}, done {d}): restart the helper", .{ req, done });
+            std.log.err("TF_DS_R9700=shared: the slab has a request outstanding (req {d}, done {d}); if orphaned, use the Tier S recycle, not a helper-only restart", .{ req, done });
             return error.R9700HelperNotReady;
         }
         var slab = try gpu.HostBuffer.register(d, map);
@@ -456,11 +472,11 @@ pub const R9700 = struct {
     /// After a trip, between rounds (the stream idle): whether the helper takes requests again (a fresh heartbeat, a
     /// ready header, nothing outstanding); then the device state is cleared for it, its epoch and sequence taken anew.
     pub fn rearm(r: *R9700, mono_ns: u64) bool {
-        return r.rearmWhy(mono_ns) == null;
+        return r.rearmWhy(mono_ns, .normal) == null;
     }
 
     /// rearm; null when the offload is armed again, else why the helper does not take requests yet.
-    pub fn rearmWhy(r: *R9700, mono_ns: u64) ?[]const u8 {
+    pub fn rearmWhy(r: *R9700, mono_ns: u64, mode: Rearm) ?[]const u8 {
         if (!r.alive(mono_ns)) return "its heartbeat is stale";
         const epoch = word(u32, r.map, off.epoch);
         const req = word(u64, r.map, off.req_seq);
@@ -468,6 +484,11 @@ pub const R9700 = struct {
         if (word(u64, r.map, off.magic_) != magic or word(u32, r.map, off.abi_) != abi or epoch == 0) return "the slab's header is not a ready helper's";
         if (req != done) return "a request is still outstanding in the slab";
         const st = r.state;
+        if (mode == .fast_draft) {
+            if (word(u32, r.map, off.status) != 0) return "the timed-out drafter reply has a helper error";
+            if (req != st.seq or epoch != st.epoch or epoch != word(u32, r.map, off.epoch))
+                return "the timed-out drafter request no longer owns the slab";
+        }
         st.epoch = epoch;
         st.seq = req;
         st.reason = 0;
@@ -482,7 +503,7 @@ pub const R9700 = struct {
     pub fn warmClear(r: *R9700) bool {
         var tries: usize = 0;
         while (tries < 40) : (tries += 1) {
-            if (r.rearmWhy(monoNow()) == null) return true;
+            if (r.rearm(monoNow())) return true;
             var ts: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
             _ = std.c.nanosleep(&ts, null);
         }
@@ -509,7 +530,7 @@ pub const R9700 = struct {
             @as(f64, @floatFromInt(mono -| hb)) / 1e6,                              r.us(r.grace.ticks()), if (r.grace.on) "the grace one" else "the normal one",
         });
         // The stream is idle; only the GPU's winning failure block wrote these ticks.
-        if (@atomicLoad(u32, &r.state.reason, .acquire) == 3 and r.state.trip_deadline != 0) {
+        if (@atomicLoad(u32, &r.state.reason, .acquire) == deadline_reason and r.state.trip_deadline != 0) {
             std.log.info("r9700: deadline trip epoch={d} seq={d} await_elapsed_us={d:.3} deadline_us={d:.3}", .{
                 r.state.epoch, seq, r.us(r.state.trip_ticks), r.us(r.state.trip_deadline),
             });
@@ -518,7 +539,7 @@ pub const R9700 = struct {
 
     /// After a drafter pass's stream synchronized (TF_DS_DRAFT_EXPERTS=r9700): why a request of it failed, null when
     /// none did. Nothing runs again for it: the caller trips the breaker (the sticky `failed` stays until a re-arm).
-    pub fn passFailure(r: *R9700) ?[]const u8 {
+    pub fn passFailure(r: *R9700) ?PassFailure {
         if (@atomicLoad(u32, &r.state.failed, .acquire) == 0) return null;
         const why = @atomicLoad(u32, &r.state.reason, .acquire);
         if (!r.told) {
@@ -526,7 +547,7 @@ pub const R9700 = struct {
             r.failureFacts();
             _ = r.report(true);
         }
-        return reason_names[@min(why, reason_names.len - 1)];
+        return .{ .why = reason_names[@min(why, reason_names.len - 1)], .trip = if (why == deadline_reason) .drafter_deadline else .normal };
     }
 
     /// After the stream synchronized: a round whose offload failed is refused before any of its logits are read.
@@ -664,7 +685,7 @@ test "the warm-up runs only against an opened helper with a fresh heartbeat, and
 }
 
 test "a refused re-arm is asked again a second later, not a cooldown later; a trip waits the whole cooldown" {
-    const saved = .{ shared, tripped, tripped_at, trips, rearm_ns, rearm_max, rearm_retry_ns };
+    const saved = .{ shared, tripped, tripped_at, trips, rearm_ns, rearm_max, rearm_retry_ns, trip_kind, rearm_retry_at };
     defer {
         shared = saved[0];
         tripped = saved[1];
@@ -673,6 +694,8 @@ test "a refused re-arm is asked again a second later, not a cooldown later; a tr
         rearm_ns = saved[4];
         rearm_max = saved[5];
         rearm_retry_ns = saved[6];
+        trip_kind = saved[7];
+        rearm_retry_at = saved[8];
     }
     const sec = std.time.ns_per_s;
     shared = true;
@@ -681,16 +704,121 @@ test "a refused re-arm is asked again a second later, not a cooldown later; a tr
     rearm_ns = 30 * sec;
     rearm_max = 20;
     rearm_retry_ns = sec;
-    trip(1000 * sec);
-    try std.testing.expect(!rearmDue(1029 * sec));
-    try std.testing.expect(rearmDue(1030 * sec));
+    trip(1000 * sec, .normal);
+    try std.testing.expectEqual(null, rearmDue(1029 * sec));
+    try std.testing.expectEqual(Rearm.normal, rearmDue(1030 * sec).?);
     // the helper was not ready at 1030 s: due again at 1031 s (before: at 1060 s)
-    rearmRefused(1030 * sec);
-    try std.testing.expect(!rearmDue(1030 * sec + sec / 2));
-    try std.testing.expect(rearmDue(1031 * sec));
+    rearmRefused(1030 * sec, .normal);
+    try std.testing.expectEqual(null, rearmDue(1030 * sec + sec / 2));
+    try std.testing.expectEqual(Rearm.normal, rearmDue(1031 * sec).?);
     try std.testing.expectEqual(@as(u32, 1), trips); // a refusal is no trip
     // a cooldown shorter than the retry: the cooldown
     rearm_ns = sec / 4;
-    rearmRefused(2000 * sec);
-    try std.testing.expect(rearmDue(2000 * sec + sec / 4));
+    rearmRefused(2000 * sec, .normal);
+    try std.testing.expectEqual(Rearm.normal, rearmDue(2000 * sec + sec / 4).?);
+}
+
+test "fast drafter re-arm waits for the timed-out reply and keeps the breaker budget" {
+    const saved = .{ shared, tripped, tripped_at, trips, rearm_ns, rearm_max, rearm_retry_ns, fast_draft_rearm };
+    const saved_trip = .{ trip_kind, rearm_retry_at };
+    defer {
+        shared = saved[0];
+        tripped = saved[1];
+        tripped_at = saved[2];
+        trips = saved[3];
+        rearm_ns = saved[4];
+        rearm_max = saved[5];
+        rearm_retry_ns = saved[6];
+        fast_draft_rearm = saved[7];
+        trip_kind, rearm_retry_at = saved_trip;
+    }
+    const sec = std.time.ns_per_s;
+    const t0 = 1000 * sec;
+    shared = true;
+    trips = 0;
+    rearm_ns = 30 * sec;
+    rearm_max = 2;
+    rearm_retry_ns = sec;
+    var slab: [std.heap.page_size_min]u8 align(std.heap.page_size_min) = @splat(0);
+    const put = struct {
+        fn at(map: []u8, comptime T: type, offset: usize, val: T) void {
+            const ptr: *T = @ptrCast(@alignCast(map.ptr + offset));
+            @atomicStore(T, ptr, val, .release);
+        }
+    }.at;
+    put(&slab, u64, off.magic_, magic);
+    put(&slab, u32, off.abi_, abi);
+    put(&slab, u32, off.epoch, 9);
+    put(&slab, u64, off.req_seq, 73);
+    put(&slab, u64, off.done_seq, 72);
+    put(&slab, u64, off.heartbeat_ns, t0 + sec);
+    var st = std.mem.zeroes(State);
+    st.failed = 1;
+    st.reason = deadline_reason;
+    st.epoch = 9;
+    st.seq = 73;
+    var r: R9700 = undefined;
+    r.map = &slab;
+    r.state = &st;
+    r.stale_ns = sec;
+    r.told = true;
+    const failure = r.passFailure().?;
+
+    fast_draft_rearm = false;
+    trip(t0, failure.trip);
+    try std.testing.expectEqual(null, rearmDue(t0 + sec));
+    try std.testing.expectEqual(@as(?Rearm, .normal), rearmDue(t0 + 30 * sec));
+
+    fast_draft_rearm = true;
+    trip(t0, failure.trip);
+    try std.testing.expectEqual(null, rearmDue(t0 + sec - 1));
+    const early = rearmDue(t0 + sec);
+    try std.testing.expectEqual(@as(?Rearm, .fast_draft), early);
+    try std.testing.expectEqualStrings("a request is still outstanding in the slab", r.rearmWhy(t0 + sec, early.?).?);
+    rearmRefused(t0 + sec, early.?);
+    try std.testing.expectEqual(null, rearmDue(t0 + sec + sec / 2));
+    try std.testing.expectEqual(@as(u32, 2), trips);
+
+    put(&slab, u64, off.done_seq, 73);
+    const later = t0 + 2 * sec;
+    const retry = rearmDue(later).?;
+    try std.testing.expectEqualStrings("its heartbeat is stale", r.rearmWhy(later, retry).?);
+    put(&slab, u64, off.heartbeat_ns, later);
+    put(&slab, u32, off.epoch, 10);
+    try std.testing.expectEqualStrings("the timed-out drafter request no longer owns the slab", r.rearmWhy(later, retry).?);
+    put(&slab, u32, off.epoch, 9);
+    put(&slab, u64, off.req_seq, 74);
+    put(&slab, u64, off.done_seq, 74);
+    try std.testing.expectEqualStrings("the timed-out drafter request no longer owns the slab", r.rearmWhy(later, retry).?);
+    put(&slab, u64, off.req_seq, 73);
+    put(&slab, u64, off.done_seq, 73);
+    put(&slab, u32, off.status, 2); // helper's hip_failure status
+    try std.testing.expectEqualStrings("the timed-out drafter reply has a helper error", r.rearmWhy(later, retry).?);
+    try std.testing.expectEqual(@as(u32, 1), st.failed);
+    try std.testing.expectEqual(@as(u64, 73), st.seq);
+    try std.testing.expectEqual(@as(u32, 9), st.epoch);
+    put(&slab, u32, off.status, 0);
+    try std.testing.expectEqual(null, r.rearmWhy(later, retry));
+    try std.testing.expectEqual(@as(u32, 0), st.failed);
+    try std.testing.expectEqual(@as(u64, 73), R9700.word(u64, &slab, off.req_seq));
+    try std.testing.expectEqual(@as(u64, 73), R9700.word(u64, &slab, off.done_seq));
+
+    rearmRefused(t0 + 30 * sec - 1, .fast_draft);
+    try std.testing.expectEqual(@as(?Rearm, .normal), rearmDue(t0 + 30 * sec));
+    trip(later, failure.trip);
+    try std.testing.expectEqual(null, rearmDue(later + 30 * sec)); // lifetime budget not reset by recovery
+    trips = 0;
+    trip(later, .normal); // a shared trip isn't sped up (even if it too timed out)
+    try std.testing.expectEqual(null, rearmDue(later + sec));
+    try std.testing.expectEqual(@as(?Rearm, .normal), rearmDue(later + 30 * sec));
+    st.failed = 1;
+    st.reason = 8; // non-finite drafter reply
+    r.told = true;
+    trip(later, r.passFailure().?.trip);
+    try std.testing.expectEqual(null, rearmDue(later + sec));
+    try std.testing.expectEqual(@as(?Rearm, .normal), rearmDue(later + 30 * sec));
+    trips = 0;
+    rearm_ns = 0;
+    trip(later, failure.trip);
+    try std.testing.expectEqual(null, rearmDue(later + 30 * sec));
 }
