@@ -576,6 +576,10 @@ pub const Model = struct {
                 }
                 if (std.c.getenv("TF_DS_R9700_REARM_S")) |v| r9700.rearm_ns = (std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting) * std.time.ns_per_s;
                 if (std.c.getenv("TF_DS_R9700_REARM_MAX")) |v| r9700.rearm_max = std.fmt.parseInt(u32, std.mem.span(v), 10) catch return error.BadSetting;
+                r9700.fast_draft_rearm = if (std.c.getenv("TF_DS_R9700_FAST_DRAFT_REARM")) |v|
+                    std.mem.eql(u8, std.mem.span(v), "1")
+                else
+                    false;
                 // no slab or no ready helper: the model starts all the same; the first round finds the offload
                 // unavailable (Model.r9Usable), trips the breaker and both ranks run as without TF_DS_R9700
                 m.r9 = r9700.R9700.open(d, m.kit, caps.wall_clock_hz) catch |err| switch (err) {
@@ -1810,24 +1814,24 @@ pub const Model = struct {
 
     /// Rank 0, after a drafter pass (its stream synchronized): why a request of it to the helper failed, null when none
     /// did (r9700.R9700.passFailure). The pass itself ended as any other; the caller trips the breaker.
-    pub fn draftOffloadFailure(m: *Model) ?[]const u8 {
+    pub fn draftOffloadFailure(m: *Model) ?r9700.PassFailure {
         const r = if (m.r9) |*x| x else return null;
         return r.passFailure();
     }
 
     /// Rank 0, tripped: the helper is asked to take requests again (r9700.R9700.rearmWhy): null when the offload is
     /// armed again (a grace period then begins), else why not.
-    pub fn r9RearmWhy(m: *Model) ?[]const u8 {
+    pub fn r9RearmWhy(m: *Model, mode: r9700.Rearm) ?[]const u8 {
         const r = if (m.r9) |*x| x else return "no helper was there at start";
         const mono = monoNs() orelse return "the monotonic clock cannot be read";
-        if (r.rearmWhy(mono)) |why| return why;
+        if (r.rearmWhy(mono, mode)) |why| return why;
         _ = r.grace.begin(mono);
         return null;
     }
 
     /// r9RearmWhy as a yes or no.
     pub fn r9Rearm(m: *Model) bool {
-        return m.r9RearmWhy() == null;
+        return m.r9RearmWhy(.normal) == null;
     }
 
     /// CLOCK_MONOTONIC in ns (the helper's heartbeat clock).
