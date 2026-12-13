@@ -240,6 +240,83 @@ pub const Reader = struct {
     }
 };
 
+/// The verify prefix after kind and step. OFF has no mode byte; the handshake already checked the setting.
+fn writeVerifyHead(w: *Wire, gpa: std.mem.Allocator, nw: usize, setting: model.HeadArgmax, head: round.HeadMode) !void {
+    try w.int(gpa, u32, @intCast(nw));
+    if (setting != .off) try w.int(gpa, u8, @backingInt(head));
+}
+
+fn readVerifyHead(r: *Reader, setting: model.HeadArgmax) !struct { count: u32, mode: round.HeadMode } {
+    const nw = try r.int(u32);
+    if (nw == 0 or nw > max_streams) return error.BadFrame;
+    if (setting == .off) return .{ .count = nw, .mode = .full };
+    const mode = std.enums.fromInt(round.HeadMode, try r.int(u8)) orelse return error.BadFrame;
+    if (mode != .full and mode != model.decodeHead(setting, true, false, false)) return error.BadFrame;
+    return .{ .count = nw, .mode = mode };
+}
+
+// Check-only reverse frame. The step is the issuing verify/redo frame's step, not a new control step.
+const HeadVerdict = enum(u8) {
+    ok = 1,
+    mismatch = 2,
+    failed = 3,
+
+    const size = @sizeOf(u64) + @sizeOf(u8);
+    const timeout_ms = 30 * std.time.ms_per_s;
+
+    fn send(v: HeadVerdict, peer: link.Link, step: u64, wait_ms: u32) !void {
+        var msg: [size]u8 = undefined;
+        std.mem.writeInt(u64, msg[0..8], step, .little);
+        msg[8] = @backingInt(v);
+        try peer.sendWithin(&msg, wait_ms);
+    }
+
+    fn recv(peer: link.Link, step: u64, wait_ms: u32) !void {
+        var buf: [size]u8 = undefined;
+        var r: Reader = .{ .b = try peer.recvWithin(&buf, wait_ms) };
+        if (r.b.len != size) return error.BadHeadVerdict;
+        if (try r.int(u64) != step) return error.OutOfStep;
+        const verdict = std.enums.fromInt(HeadVerdict, try r.int(u8)) orelse return error.BadHeadVerdict;
+        switch (verdict) {
+            .ok => {},
+            .mismatch => return error.HeadArgmaxMismatch,
+            .failed => return error.PeerHeadCheckFailed,
+        }
+    }
+};
+
+/// No result is usable until the follower has verified this exact attempt. Drain its result even if a Tier S redo
+/// is needed locally, so a positive result for the abandoned attempt cannot authorize the redo.
+fn verifyOnLeader(m: anytype, peer: ?link.Link, step: u64, rows: round.Rows, absorb: []const bool, wait_ms: u32) !void {
+    if (rows.head != .check) return m.verify(rows, absorb);
+    const follower = peer orelse return error.PeerDown;
+    const local = m.verify(rows, absorb);
+    local catch |err| {
+        if (err != error.R9700Failed) return err;
+    };
+    HeadVerdict.recv(follower, step, wait_ms) catch |err| {
+        std.log.warn("lanes: step {d} follower head verdict failed ({t})", .{ step, err });
+        return err;
+    };
+    return local;
+}
+
+fn verifyOnFollower(m: anytype, peer: link.Link, step: u64, rows: round.Rows, absorb: []const bool, wait_ms: u32) !void {
+    if (rows.head != .check) {
+        m.verify(rows, absorb) catch |err| try refused(m, err);
+        return;
+    }
+    m.verify(rows, absorb) catch |err| {
+        const verdict: HeadVerdict = if (err == error.HeadArgmaxMismatch) .mismatch else .failed;
+        verdict.send(peer, step, wait_ms) catch |send_err| {
+            std.log.warn("lanes: step {d} sending follower head verdict failed ({t})", .{ step, send_err });
+        };
+        std.debug.print("{{\"follow_refused\": \"{s}\"}}\n", .{@errorName(err)});
+        return err;
+    };
+    try HeadVerdict.ok.send(peer, step, wait_ms);
+}
+
 /// A window of a round as both ranks build it: its stream's slot and extent, its first position, whether its rows'
 /// taps go into the drafter, its rows' ids.
 pub const Win = struct { slot: usize, base: usize, end: usize, start: usize, absorb: bool, ids: []const i32 };
@@ -255,13 +332,15 @@ pub const Built = struct {
     absorb: [max_streams]bool = undefined,
     r: usize = 0,
     n: usize = 0,
+    head: round.HeadMode = .full, // redo repeats the agreed head mode
 
     /// Each window's ids written at its positions in its slot's sequence (the rows past them dropped: the rejected
     /// rows of the last round), then the round's rows in window order.
-    pub fn build(b: *Built, gpa: std.mem.Allocator, seqs: *[max_streams]std.ArrayList(i32), wins: []const Win) !round.Rows {
+    pub fn build(b: *Built, gpa: std.mem.Allocator, seqs: *[max_streams]std.ArrayList(i32), wins: []const Win, head: round.HeadMode) !round.Rows {
         if (wins.len == 0 or wins.len > max_streams) return error.BadRound;
         b.r = 0;
         b.n = wins.len;
+        b.head = head;
         for (wins, 0..) |w, i| {
             if (w.slot >= max_streams or w.ids.len == 0) return error.BadRound;
             if (b.r + w.ids.len > max_rows) return error.WindowTooWide;
@@ -280,15 +359,14 @@ pub const Built = struct {
             b.absorb[i] = w.absorb;
             b.r += w.ids.len;
         }
-        const R = b.r;
-        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n] };
+        return b.last();
     }
 
     /// The round last built, as it was (a redo: nothing was built or resized since).
     pub fn last(b: *Built) !round.Rows {
         const R = b.r;
         if (R == 0 or b.n == 0) return error.BadRound;
-        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n] };
+        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n], .head = b.head };
     }
 };
 
@@ -1297,9 +1375,15 @@ pub const Lanes = struct {
         if (windows.len > max_streams) return error.WindowTooWide;
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
+        var greedy = true;
+        var constrained = false;
         for (windows, 0..) |w, k| {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
+            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                greedy = false;
+            };
+            constrained = constrained or l.grammar != null;
             const rows = w.rows();
             if (rows > window_rows) return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
@@ -1333,9 +1417,12 @@ pub const Lanes = struct {
                 try self.send(.plain);
             }
         }
+        const traced_source = tracedSource(greedy);
+        const head = model.decodeHead(m.head_argmax, greedy, constrained, logits_sha or traced_source != .none);
         const t0 = m.now();
+        const verify_step = self.step;
         if (try self.begin(.verify)) {
-            try self.wire.int(gpa, u32, @intCast(windows.len));
+            try writeVerifyHead(&self.wire, gpa, windows.len, m.head_argmax, head);
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -1348,28 +1435,22 @@ pub const Lanes = struct {
         }
         const t1 = m.now();
         defer r9700.plain_round = false;
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        m.verify(rows, self.built.absorb[0..windows.len]) catch |err| {
+        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len], head);
+        verifyOnLeader(m, self.peer, verify_step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms) catch |err| {
             if (err != error.R9700Failed) return err;
             // Tier S's fallback: the round's sums lack the shared expert, none of its results was read. The breaker
             // trips for good, rank 1 hears it, and both ranks run the same round again as without the offload
             const f0 = m.now();
             r9700.trip(f0);
+            const redo_step = self.step;
             if (try self.begin(.redo)) try self.flush();
-            try m.verify(rows, self.built.absorb[0..windows.len]);
+            try verifyOnLeader(m, self.peer, redo_step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms);
             std.log.warn("lanes: step {d} rank 0: the shared-expert offload ended; the round ran again without it ({d:.2} ms), the offload stays off", .{ self.step, @as(f64, @floatFromInt(m.now() - f0)) / 1e6 });
         };
         const t2 = m.now();
-        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
-        var greedy = true;
-        for (windows) |w| {
-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                greedy = false;
-            };
-        }
         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
         const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
-        const traced: []const f32 = switch (tracedSource(greedy)) {
+        const traced: []const f32 = switch (traced_source) {
             .none => &.{},
             .fetch => try m.roundLogits(rows.ids.len),
             .sampled => logits,
@@ -2420,6 +2501,7 @@ test "a GPU failure that left the device faulted ends the follower, any other re
 fn broken(err: anyerror) bool {
     return switch (err) {
         error.CollectiveFailed, error.PeerLost, error.Timeout, error.Mismatch, error.Aborted, error.PeerDown, error.OutOfStep, error.FrameTooLong => true,
+        error.HeadArgmaxMismatch, error.PeerHeadCheckFailed, error.BadHeadVerdict => true,
         // a sticky device fault (illegal address, launch failure): every later call fails, so the pair restarts
         error.DeviceFault => true,
         error.GpuContextFailed => true, // (refused: a failed GPU call that left the device faulted)
@@ -2545,8 +2627,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
             },
             .verify => {
-                const nw = try r.int(u32);
-                if (nw == 0 or nw > max_streams) return error.BadFrame;
+                const head = try readVerifyHead(&r, m.head_argmax);
+                const nw = head.count;
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
                     const s: usize = try r.int(u32);
@@ -2558,9 +2640,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
                 }
                 try r.end();
-                const rows = try built.build(gpa, &seqs, wins[0..nw]);
+                const rows = try built.build(gpa, &seqs, wins[0..nw], head.mode);
                 defer r9700.plain_round = false;
-                m.verify(rows, built.absorb[0..nw]) catch |err| try refused(m, err);
+                try verifyOnFollower(m, peer, step - 1, rows, built.absorb[0..nw], HeadVerdict.timeout_ms);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
@@ -2590,7 +2672,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 r9700.tripped = true;
                 std.log.warn("lanes: step {d} rank 1: rank 0 ended the shared-expert offload; the last round runs again without it", .{step - 1});
                 const rows = try built.last();
-                m.verify(rows, built.absorb[0..built.n]) catch |err| try refused(m, err);
+                try verifyOnFollower(m, peer, step - 1, rows, built.absorb[0..built.n], HeadVerdict.timeout_ms);
             },
             .pass => {
                 const f = try PassFrame.read(&r);
@@ -2782,6 +2864,130 @@ test "extents take the first chunk-aligned gap" {
     try std.testing.expectEqual(@as(?usize, null), place(&used, 4096, 10240));
 }
 
+const HeadTestRank = struct {
+    result: anyerror!void = {},
+    fn verify(p: @This(), _: round.Rows, _: []const bool) !void {
+        return p.result;
+    }
+    fn contextFailed(_: @This()) bool {
+        return false;
+    }
+};
+
+test "HEAD_ARGMAX final verify rejects a follower-only mismatch before publishing tokens" {
+    const Rank = HeadTestRank;
+    const rows: round.Rows = .{ .ids = &.{ 42, 7 }, .pos = &.{ 10, 11 }, .head = .check };
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer _ = std.c.close(sv[0]);
+    const leader: link.Link = .{ .fd = sv[0] };
+    var follower: link.Link = .{ .fd = sv[1] };
+    defer if (follower.fd >= 0) follower.close();
+    try verifyOnFollower(Rank{}, follower, 41, rows, &.{}, 1000);
+    try verifyOnLeader(Rank{}, leader, 41, rows, &.{}, 1000);
+
+    // Rank 0's GPU succeeds. Rank 1 rejects the final attempt, sends its verdict and leaves; there is no next verify.
+    try std.testing.expectError(error.HeadArgmaxMismatch, verifyOnFollower(Rank{ .result = error.HeadArgmaxMismatch }, follower, 42, rows, &.{}, 1000));
+    follower.close();
+    follower.fd = -1;
+    try std.testing.expect(broken(error.HeadArgmaxMismatch));
+    try std.testing.expectError(error.HeadArgmaxMismatch, verifyOnLeader(Rank{}, leader, 42, rows, &.{}, 1000));
+}
+
+test "HEAD_ARGMAX verdict fails closed on missing, partial, stale and negative frames; redo needs its own ACK" {
+    const Rank = HeadTestRank;
+    const rows: round.Rows = .{ .ids = &.{42}, .pos = &.{10}, .head = .check };
+    const step = 41;
+    const Case = enum { eof, idle, partial, stale, malformed, failure, redo };
+    for ([_]Case{ .eof, .idle, .partial, .stale, .malformed, .failure, .redo }) |case| {
+        var sv: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+        defer for (sv) |fd| {
+            if (fd >= 0) _ = std.c.close(fd);
+        };
+        const leader: link.Link = .{ .fd = sv[0] };
+        const follower: link.Link = .{ .fd = sv[1] };
+        const want: anyerror = switch (case) {
+            .eof => blk: {
+                _ = std.c.close(sv[1]);
+                sv[1] = -1;
+                break :blk error.PeerDown;
+            },
+            .idle => error.Timeout,
+            .partial => blk: {
+                // A real length prefix and truncated body; the socket remains open.
+                const bytes = [_]u8{ HeadVerdict.size, 0, 0, 0, step };
+                try std.testing.expectEqual(@as(isize, bytes.len), std.c.send(sv[1], &bytes, bytes.len, 0));
+                break :blk error.Timeout;
+            },
+            .stale => blk: {
+                try HeadVerdict.ok.send(follower, step - 1, 1000);
+                break :blk error.OutOfStep;
+            },
+            .malformed => blk: {
+                try follower.send(&.{0});
+                break :blk error.BadHeadVerdict;
+            },
+            .failure => blk: {
+                try std.testing.expectError(error.GpuFailed, verifyOnFollower(Rank{ .result = error.GpuFailed }, follower, step, rows, &.{}, 1000));
+                break :blk error.PeerHeadCheckFailed;
+            },
+            .redo => {
+                try verifyOnFollower(Rank{}, follower, step, rows, &.{}, 1000);
+                try std.testing.expectError(error.R9700Failed, verifyOnLeader(Rank{ .result = error.R9700Failed }, leader, step, rows, &.{}, 1000));
+                try verifyOnFollower(Rank{}, follower, step + 1, rows, &.{}, 1000);
+                try verifyOnLeader(Rank{}, leader, step + 1, rows, &.{}, 1000);
+                continue;
+            },
+        };
+        try std.testing.expect(broken(want));
+        try std.testing.expectError(want, verifyOnLeader(Rank{}, leader, step, rows, &.{}, if (want == error.Timeout) 20 else 1000));
+    }
+
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    for ([_]round.HeadMode{ .full, .argmax }) |head| {
+        const plain: round.Rows = .{ .ids = rows.ids, .pos = rows.pos, .head = head };
+        try verifyOnFollower(Rank{}, .{ .fd = sv[1] }, step, plain, &.{}, 20);
+        try verifyOnLeader(Rank{}, .{ .fd = sv[0] }, step, plain, &.{}, 20);
+        var one: u8 = undefined;
+        const n = std.c.recv(sv[0], &one, 1, std.c.MSG.DONTWAIT);
+        try std.testing.expect(n < 0);
+        try std.testing.expectEqual(std.c.E.AGAIN, std.c.errno(n));
+    }
+}
+
+test "HEAD_ARGMAX verify prefix preserves OFF bytes and rejects unnegotiated modes" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { setting: model.HeadArgmax, mode: round.HeadMode, bytes: []const u8 }{
+        .{ .setting = .off, .mode = .full, .bytes = &.{ 1, 0, 0, 0 } },
+        .{ .setting = .on, .mode = .full, .bytes = &.{ 1, 0, 0, 0, 0 } },
+        .{ .setting = .on, .mode = .argmax, .bytes = &.{ 1, 0, 0, 0, 1 } },
+        .{ .setting = .check, .mode = .check, .bytes = &.{ 1, 0, 0, 0, 2 } },
+    };
+    for (cases) |c| {
+        var w: Wire = .{};
+        defer w.deinit(a);
+        try writeVerifyHead(&w, a, 1, c.setting, c.mode);
+        try w.int(a, u32, 7); // the first window's slot
+        var r: Reader = .{ .b = w.buf.items };
+        const head = try readVerifyHead(&r, c.setting);
+        try std.testing.expectEqual(@as(u32, 1), head.count);
+        try std.testing.expectEqual(c.mode, head.mode);
+        try std.testing.expectEqualSlices(u8, c.bytes, w.buf.items[0..r.at]);
+        try std.testing.expectEqual(@as(u32, 7), try r.int(u32));
+    }
+    var r: Reader = .{ .b = &.{ 1, 0, 0, 0, 2 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .on));
+    r = .{ .b = &.{ 1, 0, 0, 0, 1 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .check));
+    r = .{ .b = &.{ 1, 0, 0, 0, 255 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .on));
+}
+
 test "a frame's fields read back as written" {
     const gpa = std.testing.allocator;
     var w: Wire = .{};
@@ -2846,7 +3052,8 @@ test "a round's rows: each window at its positions, its ids written over the rej
     const rows = try b.build(gpa, &seqs, &.{
         .{ .slot = 0, .base = 0, .end = 4096, .start = 4, .absorb = true, .ids = &.{ 14, 15 } },
         .{ .slot = 2, .base = 4096, .end = 8192, .start = 2, .absorb = false, .ids = &.{22} },
-    });
+    }, .argmax);
+    try std.testing.expectEqual(round.HeadMode.argmax, (try b.last()).head);
     try std.testing.expectEqualSlices(i64, &.{ 14, 15, 22 }, rows.ids);
     try std.testing.expectEqualSlices(i64, &.{ 4, 5, 2 }, rows.pos);
     try std.testing.expectEqualSlices(i64, &.{ 0, 0, 2 }, rows.slots.?);
@@ -2854,7 +3061,7 @@ test "a round's rows: each window at its positions, its ids written over the rej
     try std.testing.expectEqualSlices(i32, &.{ 10, 11, 12, 13, 14, 15 }, rows.windows.?[0].seq);
     try std.testing.expectEqualSlices(i32, &.{ 20, 21, 22 }, rows.windows.?[1].seq);
     try std.testing.expectEqual(@as(usize, 2), rows.windows.?[1].row);
-    try std.testing.expectError(error.SequenceGap, b.build(gpa, &seqs, &.{.{ .slot = 1, .base = 0, .end = 2048, .start = 3, .absorb = false, .ids = &.{1} }}));
+    try std.testing.expectError(error.SequenceGap, b.build(gpa, &seqs, &.{.{ .slot = 1, .base = 0, .end = 2048, .start = 3, .absorb = false, .ids = &.{1} }}, .full));
 }
 
 test "greedy draws take the first largest logit" {
