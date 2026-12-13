@@ -116,11 +116,17 @@ pub const Link = struct {
     /// without the receiving thread's sleep and wake-up (a core's deepest idle state takes 433 us to leave on GB10; the
     /// follower's frames come a fraction of a millisecond after its GPU goes idle), and after it the read blocks.
     pub fn recvSpin(l: Link, buf: []u8, spin_ns: u64) ![]u8 {
+        return l.recvSpinUntil(buf, spin_ns, null);
+    }
+
+    /// A follower owning this link can stop in the header or body without another thread touching its descriptor.
+    pub fn recvSpinUntil(l: Link, buf: []u8, spin_ns: u64, comptime stopping: ?fn () bool) ![]u8 {
         var len: [4]u8 = undefined;
         var got: usize = 0;
         const t0 = monotonicNs();
         var polls: u32 = 0;
         while (got < len.len) {
+            if (stopping) |stop| if (stop()) return error.Stopping;
             const n = c.recv(l.fd, @as([*]u8, &len) + got, len.len - got, c.MSG.DONTWAIT);
             if (n > 0) {
                 got += @intCast(n);
@@ -136,11 +142,35 @@ pub const Link = struct {
             if (polls % 64 == 0 and monotonicNs() -% t0 > spin_ns) break;
             std.atomic.spinLoopHint();
         }
-        if (got < len.len) try l.readAll(len[got..]);
+        if (got < len.len) try l.readUntil(len[got..], stopping);
         const n = std.mem.readInt(u32, &len, .little);
         if (n > buf.len) return error.FrameTooLong;
-        try l.readAll(buf[0..n]);
+        try l.readUntil(buf[0..n], stopping);
+        if (stopping) |stop| if (stop()) return error.Stopping;
         return buf[0..n];
+    }
+
+    fn readUntil(l: Link, out: []u8, comptime stopping: ?fn () bool) !void {
+        const stop = stopping orelse return l.readAll(out);
+        var got: usize = 0;
+        while (got < out.len) {
+            if (stop()) return error.Stopping;
+            const n = c.recv(l.fd, out[got..].ptr, out.len - got, c.MSG.DONTWAIT);
+            if (n > 0) {
+                got += @intCast(n);
+                continue;
+            }
+            if (n == 0) return error.PeerDown;
+            switch (c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => {},
+                else => return error.PeerDown,
+            }
+            // A process-directed signal can hit another thread; the idle read still rechecks it.
+            var fds = [_]c.pollfd{.{ .fd = l.fd, .events = c.POLL.IN, .revents = 0 }};
+            const rc = c.poll(&fds, fds.len, 50);
+            if (rc < 0 and c.errno(rc) != .INTR) return error.PeerDown;
+        }
     }
 
     fn monotonicNs() u64 {
@@ -195,6 +225,53 @@ pub const Link = struct {
         }
     }
 
+    /// A one-shot rendezvous before either rank starts the GPU-based Engram projection exchange.
+    /// Keep one monotonic deadline for both directions and do not change the socket's steady-state options.
+    pub fn engramStartupReady(l: Link, io: std.Io, timeout_ns: u64) !void {
+        const ready = "engram-ready-v1";
+        const deadline = monotonicNs() + timeout_ns;
+        // On a failed exchange this connection cannot be reused; wake the peer without waiting for model cleanup.
+        errdefer _ = c.shutdown(l.fd, std.os.linux.SHUT.RDWR);
+
+        var frame: [4 + ready.len]u8 = undefined;
+        std.mem.writeInt(u32, frame[0..4], ready.len, .little);
+        @memcpy(frame[4..], ready);
+        try l.startupTransfer(io, deadline, &frame, true);
+        try l.startupTransfer(io, deadline, frame[0..4], false);
+        if (std.mem.readInt(u32, frame[0..4], .little) != ready.len) return error.BadEngramReady;
+        try l.startupTransfer(io, deadline, frame[4..], false);
+        if (!std.mem.eql(u8, frame[4..], ready)) return error.BadEngramReady;
+    }
+
+    fn startupTransfer(l: Link, io: std.Io, deadline: u64, bytes: []u8, comptime sending: bool) !void {
+        const ms = std.time.ns_per_ms;
+        var done: usize = 0;
+        while (done < bytes.len) {
+            try io.checkCancel();
+            const left = deadline -| monotonicNs();
+            if (left == 0) return error.EngramReadyTimeout;
+            const rest = bytes[done..];
+            const n = if (sending)
+                c.send(l.fd, rest.ptr, rest.len, c.MSG.DONTWAIT | c.MSG.NOSIGNAL)
+            else
+                c.recv(l.fd, rest.ptr, rest.len, c.MSG.DONTWAIT);
+            if (n > 0) {
+                done += @intCast(n);
+                continue;
+            }
+            if (n == 0) return error.PeerDown;
+            switch (c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => {},
+                else => return error.PeerDown,
+            }
+            var pfd: c.pollfd = .{ .fd = l.fd, .events = if (sending) c.POLL.OUT else c.POLL.IN, .revents = 0 };
+            // Recheck cancellation even if the peer sends nothing; reads below also handle EOF/HUP.
+            const r = c.poll(@ptrCast(&pfd), 1, @intCast(@min(100, std.math.divCeil(u64, left, ms) catch unreachable)));
+            if (r < 0 and c.errno(r) != .INTR) return error.PeerDown;
+        }
+    }
+
     /// The next frame into `buf` (a frame longer than `buf` is refused); its bytes.
     pub fn recv(l: Link, buf: []u8) ![]u8 {
         var len: [4]u8 = undefined;
@@ -213,6 +290,65 @@ pub fn parseIp(text: []const u8) ![4]u8 {
     for (&out) |*b| b.* = try std.fmt.parseInt(u8, it.next() orelse return error.BadAddress, 10);
     if (it.next() != null) return error.BadAddress;
     return out;
+}
+
+test "Engram startup readiness waits for the peer on the host link" {
+    const io = std.testing.io;
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    var late = try Link.connect(io, .{ 127, 0, 0, 1 }, port, 1);
+    defer late.close();
+    var early: Link = .{ .fd = (try listener.accept(io)).socket.handle };
+    defer early.close();
+
+    const Peer = struct {
+        const budget = 2 * std.time.ns_per_s;
+        var ready: std.atomic.Value(bool) = .init(false);
+        var result: anyerror!void = {};
+
+        fn run(l: Link) void {
+            std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch unreachable;
+            ready.store(true, .release);
+            result = l.engramStartupReady(std.testing.io, budget);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Peer.run, .{late});
+    {
+        defer t.join();
+        try early.engramStartupReady(std.testing.io, Peer.budget);
+        try std.testing.expect(Peer.ready.load(.acquire));
+    }
+    try Peer.result;
+
+    // This peer has a live connection but never reaches the rendezvous: the GPU work must not start.
+    const missing_budget = 50 * std.time.ns_per_ms;
+    const start = Link.monotonicNs();
+    try std.testing.expectError(error.EngramReadyTimeout, early.engramStartupReady(io, missing_budget));
+    const waited = Link.monotonicNs() - start;
+    try std.testing.expect(waited >= missing_budget and waited < Peer.budget);
+    const frame_bytes = 4 + "engram-ready-v1".len;
+    var on_wire: [frame_bytes]u8 = undefined;
+    try late.startupTransfer(io, Link.monotonicNs() + Peer.budget, &on_wire, false);
+    try std.testing.expectError(error.PeerDown, late.engramStartupReady(io, Peer.budget));
+
+    var waiting = try Link.connect(io, .{ 127, 0, 0, 1 }, port, 1);
+    defer waiting.close();
+    var silent: Link = .{ .fd = (try listener.accept(io)).socket.handle };
+    defer silent.close();
+    var pending = try io.concurrent(Link.engramStartupReady, .{ waiting, io, Peer.budget });
+    defer pending.cancel(io) catch {};
+    try silent.startupTransfer(io, Link.monotonicNs() + Peer.budget, &on_wire, false);
+    try std.testing.expectError(error.Canceled, pending.cancel(io));
+    try std.testing.expectError(error.PeerDown, silent.engramStartupReady(io, Peer.budget));
+
+    var current = try Link.connect(io, .{ 127, 0, 0, 1 }, port, 1);
+    defer current.close();
+    var incompatible: Link = .{ .fd = (try listener.accept(io)).socket.handle };
+    defer incompatible.close();
+    try incompatible.send("engram-ready-v0");
+    try std.testing.expectError(error.BadEngramReady, current.engramStartupReady(io, Peer.budget));
 }
 
 test "addresses parse as four bytes" {
