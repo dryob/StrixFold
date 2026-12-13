@@ -67,6 +67,7 @@ if [ -s "$here/graphs-max" ]; then gm=$(tr -cd 0-9 < "$here/graphs-max" | head -
 # last state at a multiple of N rows instead of the 2048-row chunk end (a conversation's next turn runs less again)
 if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -c 5); [ -n "$kg" ] && extra+=(TF_DS_KEEP_GRAIN="$kg"); fi
 [ -e "$here/inline-keep" ] && extra+=(TF_DS_INLINE_KEEP=1)
+[ -e "$here/prefill-wide" ] && extra+=(TF_DS_PREFILL_WIDE=1)
 # JM prefill: isolated staged launchers only; individual switches also work via extra.
 for jm in DENSE MOE ROT HC INDEX FADV PREFETCH; do
   if [ -e "$here/jm-prefill" ] || [ -e "$here/jm-${jm,,}" ]; then extra+=("TF_DS_JM_${jm}=1"); fi
