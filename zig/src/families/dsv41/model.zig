@@ -60,6 +60,52 @@ pub const chunk_rows = 2048;
 /// the resume and snapshots interior cuts while the per-layer rows are still live. Disk marks stay on their grid.
 pub var keep_grain: usize = chunk_rows;
 pub var inline_keep = false;
+// Only the execution buffers widen. A disk block, a mark and a pool
+// allocation unit remain 2048 rows; preRead and both peers use chunkLen.
+var exec_rows: usize = chunk_rows;
+
+test "wide ZIP preserves grid and fine saves with off-grid starts" {
+    const old = inline_keep;
+    const saved = keep_grain;
+    const width = exec_rows;
+    defer {
+        inline_keep = old;
+        keep_grain = saved;
+        exec_rows = width;
+    }
+    inline_keep = true;
+    keep_grain = 256;
+    exec_rows = 4096;
+    const caps = chunkCaps(256);
+    var misses: usize = 0;
+    for ([_]usize{ 0, 256, 768, 1536, 1792 }) |from| {
+        for ([_]usize{ 1818, 2049, 3841, 4095, 4096, 4097, 20000, 75000, 160000 }) |len| {
+            var start = from;
+            const replay = len - 128;
+            const fine = keepEnd(len, replay);
+            var next: usize = chunk_rows;
+            var kept = fine <= start;
+            while (start < len) {
+                const n = chunkLen(start, len, replay);
+                const end = start + n;
+                const halves = Model.splitAt(n, replay -| start, caps[0], caps[1]) orelse 0;
+                if (halves > caps[0] or n - halves > caps[1]) misses += 1;
+                const cuts = interiorCuts(start, end, replay);
+                for ([_]usize{ cuts[0], cuts[1], end }) |at| {
+                    if (at == 0 or at > replay) continue;
+                    if (at == fine) kept = true;
+                    if (at % chunk_rows == 0) {
+                        misses += @intFromBool(at != next);
+                        next += chunk_rows;
+                    }
+                }
+                start = end;
+            }
+            misses += @intFromBool(!kept or next <= replay or start != len);
+        }
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 2048, 2048, 4096, 0 }, &.{ caps[0], caps[1], chunkLen(0, 75000, 74872), misses });
+}
 
 test "inline keep executes the full uncached span without losing a fine resume" {
     const saved = keep_grain;
@@ -85,7 +131,12 @@ pub fn keepEnd(len: usize, replay: usize) usize {
 
 /// The inline path packs from the resume position; otherwise keep the legacy cut and realignment.
 pub fn chunkLen(start: usize, len: usize, replay: usize) usize {
-    if (keep_grain == chunk_rows or inline_keep) return @min(chunk_rows, len - start); // includes off-grid resumes
+    if (exec_rows > chunk_rows and len - start > chunk_rows) {
+        // End a full batch on the disk grid, also after an off-grid resume.
+        // At most one interior disk mark plus one fine keep can then occur.
+        return @min(exec_rows - start % chunk_rows, len - start);
+    }
+    if (keep_grain == chunk_rows or inline_keep) return @min(chunk_rows, len - start);
     var n = @min(chunk_rows - start % chunk_rows, len - start);
     const k = keepEnd(len, replay);
     if (k > start and k - start < n) n = k - start;
@@ -130,7 +181,7 @@ pub fn decodeHead(setting: HeadArgmax, greedy: bool, constrained: bool, full_log
 
 /// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
 pub fn chunkCaps(split_min: usize) [2]usize {
-    return if (split_min > 0) .{ chunk_rows / 2, chunk_rows / 2 } else .{ chunk_rows, 0 };
+    return if (split_min > 0) .{ exec_rows / 2, exec_rows / 2 } else .{ chunk_rows, 0 };
 }
 
 /// The most positions one stream reaches in a pool of `pool` (Options.context; 0: the pool), at most the pool.
@@ -478,6 +529,8 @@ pub const Model = struct {
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
+        const wide = if (std.c.getenv("TF_DS_PREFILL_WIDE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        exec_rows = if (wide and inline_keep and m.split_min > 0 and m.split_zip and !o.phase_timer) 2 * chunk_rows else chunk_rows;
         m.image_rows = o.image_rows;
         m.window_dir = if (std.c.getenv("TF_DS_WINDOW_LOGITS")) |v| std.mem.span(v) else null;
         m.window_l = null;
@@ -698,6 +751,7 @@ pub const Model = struct {
         }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null };
         m.eng.round_rows = o.round_rows;
+        m.eng.wide_zip = exec_rows > chunk_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
         if (m.split_min > 0) {
@@ -802,7 +856,7 @@ pub const Model = struct {
                 if (readers < 1 or readers > 512) return error.BadSetting;
             };
             m.epool = try engram_io.Pool.init(gpa, io, readers);
-            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
+            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, exec_rows);
             // TF_DS_ENGRAM_EARLY=1 (this rank's own; off without it): a second read-ahead set, so the next chunk's rows
             // are read from this chunk's first Engram layer on instead of its last (the same rows, earlier)
             const jm_prefetch = if (std.c.getenv("TF_DS_JM_PREFETCH")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
@@ -814,9 +868,9 @@ pub const Model = struct {
                     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
                     if (t.row_w != first.row_w) return error.EngramShape;
                 }
-                eh.prefetch = try @import("engram_prefetch.zig").Ring.init(gpa, io, chunk_rows, (eh.hi - eh.lo) * first.row_w, layers.len, chunkLen);
+                eh.prefetch = try @import("engram_prefetch.zig").Ring.init(gpa, io, exec_rows, (eh.hi - eh.lo) * first.row_w, layers.len, chunkLen);
             } else if (std.c.getenv("TF_DS_ENGRAM_EARLY")) |v| if (std.mem.span(v).len > 0 and !std.mem.eql(u8, std.mem.span(v), "0")) {
-                try m.eh.?.enableEarly(a, c, chunk_rows);
+                try m.eh.?.enableEarly(a, c, exec_rows);
             };
             if (readers != 64 or m.eh.?.early) std.log.info("dsv41: Engram host: {d} readers, read-ahead {s}", .{ readers, if (m.eh.?.early) "early (TF_DS_ENGRAM_EARLY: the next chunk's rows from this chunk's first Engram layer on)" else "as before" });
             if (o.engram_aio) {
@@ -850,8 +904,8 @@ pub const Model = struct {
             };
             try prompt.engramPeerLoad(&m.eng, &m.arena);
         }
-        m.host_pos = try a.alloc(i64, chunk_rows);
-        m.ids64 = try a.alloc(i64, chunk_rows);
+        m.host_pos = try a.alloc(i64, exec_rows);
+        m.ids64 = try a.alloc(i64, exec_rows);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
         return m;
@@ -1273,7 +1327,7 @@ pub const Model = struct {
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head. pre_read: rank
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
-        if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        if (n == 0 or n > exec_rows or seq.len != start + n) return error.BadChunk;
         const saved_aux = m.eng.t.aux;
         if (gpu.backend == .hip) m.eng.t.aux = &m.prompt_aux;
         defer m.eng.t.aux = saved_aux;
@@ -2120,11 +2174,19 @@ test "inline keep restores only prefix rows across both ZIP halves and the disk 
 
 test "JM prefetch follows off-grid resume, cache cut, final tail and pause" {
     const saved = keep_grain;
-    defer keep_grain = saved;
+    const old = inline_keep;
+    const width = exec_rows;
+    defer {
+        keep_grain = saved;
+        inline_keep = old;
+        exec_rows = width;
+    }
+    inline_keep = true;
+    exec_rows = 4096; // also exercise the 3-slot reader on the wider plan
     keep_grain = 256;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    const ring = try @import("engram_prefetch.zig").Ring.init(std.testing.allocator, threaded.io(), chunk_rows, 1, 2, chunkLen);
+    const ring = try @import("engram_prefetch.zig").Ring.init(std.testing.allocator, threaded.io(), exec_rows, 1, 2, chunkLen);
     defer ring.deinit();
     const Reader = struct {
         fn read(_: *anyopaque, _: *const Config, ids: []const i32, start: usize, n: usize, j: usize, out: []u16) !void {
