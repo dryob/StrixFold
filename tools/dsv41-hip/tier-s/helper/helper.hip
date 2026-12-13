@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -712,8 +713,11 @@ void server(Mapping& m,Engine& e,int rate_khz,const char* kit){
         const U64 t0=ns();
         tail=std::make_unique<p14::Backend>(file,std::string(kit)+"/p14");
         listener=std::make_unique<p14::Server<p14::Backend>>(*tail,socket,tail->pack.limit);
+        struct rusage usage{};
+        const long peak=getrusage(RUSAGE_SELF,&usage)==0 ? usage.ru_maxrss : -1;
         printf("P14 same-owner pid=%d capacity=%llu loaded+warm_ms=%.2f\n",getpid(),
                (unsigned long long)tail->pack.limit,double(ns()-t0)/1e6);
+        fprintf(stderr,"P14 ready streams=%d peak_rss_kib=%ld\n",tail->mem.copy ? 2 : 1,peak);
     }
     U64 old_magic=acquire(&m.cpu->magic);
     require(old_magic==0 || (old_magic==magic && acquire(&m.cpu->abi)==abi),"slab is not ABI v1");
@@ -892,6 +896,19 @@ void server(Mapping& m,Engine& e,int rate_khz,const char* kit){
             }
         }
     }
+    if(listener){
+        // No new slab graphs from this point. Disarm the pre-launched wait
+        // before joining the P14 owner. Never reset a live primary context.
+        if(e.arm) release(&e.arm->cancel,1u);
+        listener->stop_and_join();
+        HIP(hipStreamSynchronize(e.dstream));
+        HIP(hipStreamSynchronize(e.stream));
+        HIP(hipDeviceSynchronize());
+        require(!listener->failed(),"P14 backend or drain failed");
+        struct rusage usage{};
+        const long peak=getrusage(RUSAGE_SELF,&usage)==0 ? usage.ru_maxrss : -1;
+        fprintf(stderr,"P14 drained pid=%d mono_ns=%llu peak_rss_kib=%ld\n",getpid(),(unsigned long long)ns(),peak);
+    }
 }
 
 struct Sample {double us;uint32_t code;double publish_us;};
@@ -1036,6 +1053,15 @@ int main(int argc,char** argv){try {
     // TF_P5_ARCH: the helper on another architecture (a loopback protocol test on the main GPU: gfx1151)
     const char* arch_env=getenv("TF_P5_ARCH");
     const char* arch=arch_env&&*arch_env?arch_env:(serve?"gfx1201":"gfx1151");
+    const bool prefill=serve && getenv("TF_P5_PREFILL_PACK") && *getenv("TF_P5_PREFILL_PACK");
+    if(prefill){
+        // The host pins the device and all bridges. Do not load a P14 pack
+        // on a boot where the actual amdgpu level could not be confirmed.
+        std::string level;
+        std::ifstream("/sys/bus/pci/devices/0000:05:00.0/power_dpm_force_performance_level") >> level;
+        fprintf(stderr,"P14 boot pid=%d level=%s mono_ns=%llu\n",getpid(),level.empty()?"unavailable":level.c_str(),(unsigned long long)ns());
+        require(level=="profile_peak","P14 needs host R9700 profile_peak");
+    }
     int num=0,rate=0;hipDeviceProp_t prop{};
     HIP(hipGetDeviceCount(&num));require(num==1,"expected one isolated HIP device");
     HIP(hipSetDevice(0));HIP(hipGetDeviceProperties(&prop,0));
@@ -1043,8 +1069,8 @@ int main(int argc,char** argv){try {
     HIP(hipDeviceGetAttribute(&rate,hipDeviceAttributeWallClockRate,0));require(rate>0,"unavailable wall clock");
     auto path=getenv("TF_DS_R9700_SLAB");
     const char* slab_path=path&&*path?path:"/dev/shm/tf-r9700-slab";
-    if (serve && getenv("TF_P5_PREFILL_PACK") && *getenv("TF_P5_PREFILL_PACK"))
-        require(!strncmp(prop.gcnArchName,"gfx1201",7),"P14 requires the isolated R9700");
+    if (prefill)
+        require(!strncmp(prop.gcnArchName,"gfx1201",7) && prop.pciDomainID==0 && prop.pciBusID==5 && prop.pciDeviceID==0,"P14 requires the isolated R9700 at 0000:05:00.0");
     Mapping m(slab_path,serve);
     const bool compute_weights=serve||mode=="verify";
     if(compute_weights){

@@ -10,8 +10,13 @@
 #include <cstring>
 #include <filesystem>
 using hipStream_t=int; using hipEvent_t=int; using hipModule_t=int; using hipFunction_t=int;
-constexpr int hipHostMallocDefault=0,hipStreamNonBlocking=1,hipEventDisableTiming=2,hipMemcpyHostToDevice=3,hipMemcpyDeviceToDevice=4,hipMemcpyDeviceToHost=5;
-static int handles=0;
+constexpr int hipSuccess=0,hipEventDefault=0,hipHostMallocDefault=0,hipStreamNonBlocking=1,hipEventDisableTiming=2,hipMemcpyHostToDevice=3,hipMemcpyDeviceToDevice=4,hipMemcpyDeviceToHost=5;
+static int handles=0, streams=0;
+static std::map<int,int> stamps;
+static int hipEventElapsedTime(float* ms,int a,int b){
+    if(!stamps.count(a)||!stamps.count(b)) return 1;
+    *ms=float(stamps.at(b)-stamps.at(a));return *ms<0;
+}
 static std::map<int,std::string> names,modules;
 static std::map<int,int> event_owner;
 static std::vector<std::string> logbook;
@@ -29,13 +34,19 @@ static int hipModuleLaunchKernel(int f,int gx,int gy,int,int bx,int,int,int,int 
     if(!gx || !gy || !bx || stream!=1 || !args) return 1;
     logbook.push_back(names.at(f));return 0;
 }
-static int hipStreamCreateWithFlags(int* p,int){*p=++handles;return 0;}
+static int hipStreamCreateWithFlags(int* p,int){streams++;*p=++handles;return 0;}
 static int hipEventCreateWithFlags(int* p,int){*p=++handles;return 0;}
-static int hipEventRecord(int e,int s){event_owner[e]=s;logbook.push_back("record"+std::to_string(e));return 0;}
-static int hipStreamWaitEvent(int s,int e,int){logbook.push_back("wait"+std::to_string(e));return s!=1||event_owner.at(e)!=2;}
+static int hipEventRecord(int e,int s){
+    event_owner[e]=s;stamps[e]=int(logbook.size());
+    logbook.push_back("record"+std::to_string(e-streams));return 0;
+}
+static int hipStreamWaitEvent(int s,int e,int){logbook.push_back("wait"+std::to_string(e-streams));return s!=1||event_owner.at(e)!=2;}
+static int hipEventSynchronize(int e){
+    logbook.push_back("observe"+std::to_string(e-streams));return !event_owner.count(e);
+}
 static int hipStreamSynchronize(int s){logbook.push_back("sync"+std::to_string(s));return 0;}
 static int hipMemcpyAsync(void*,const void*,size_t n,int kind,int stream){
-    if(kind==hipMemcpyHostToDevice) return stream!=2 || n!=88408064;
+    if(kind==hipMemcpyHostToDevice) return stream!=streams || n!=88408064;
     if(kind==hipMemcpyDeviceToHost) {logbook.push_back("return");return stream!=1||n!=2048000;}
     return stream!=1;
 }
@@ -50,6 +61,8 @@ static_assert(p14::half_input_bytes == p14::in_half && p14::output_bytes == 2*p1
 int main(){
     p14::Backend b;
     b.mem.init();b.modules.init("test");b.pack.limit=8192;
+    const bool single=std::getenv("TF_P5_PREFILL_SINGLE_STREAM") && std::string(std::getenv("TF_P5_PREFILL_SINGLE_STREAM"))=="1";
+    if(single && b.mem.copy && b.mem.copy!=b.mem.compute) { std::cerr<<"extra copy queue in single-stream mode\n"; return 5; }
     auto add=[&](const std::string& s,size_t bytes,uint64_t k=0){b.pack.items[s]={b.mem.alloc(bytes),bytes,k};};
     auto lin=[&](const std::string& s,int in,int out,int bits=10){add(s+".tr",uint64_t(in)*out*bits/16,bits);add(s+".suh",in*2);add(s+".svh",out*2);};
     add("cos",8192*128);add("sin",8192*128);
@@ -83,14 +96,16 @@ int main(){
         b.enqueue(0,start);
         auto a=logbook.begin()+begin;
         // No B upload, host fence or output before the entire A launch sequence.
-        if(*a!="record3" || a[1]!="wait3" || std::count(a,logbook.end(),"p14_quant")!=2 ||
+        if(*a!="record3" || a[1]!="record1" || (!single && a[2]!="wait1") || std::count(a,logbook.end(),"p14_quant")!=2 ||
            std::count(a,logbook.end(),"sync1") || std::count(a,logbook.end(),"return") ||
-           std::count(a,logbook.end(),"record4")) return 3;
+           std::count(a,logbook.end(),"record2")) return 3;
         auto middle=logbook.size();
         b.enqueue(1,start);
-        if(logbook[middle]!="record4" || logbook[middle+1]!="wait4" || b.next!=uint64_t(start)) return 4;
+        if(logbook[middle]!="record2" || (!single && logbook[middle+1]!="wait2") || b.next!=uint64_t(start)) return 4;
         b.finish(start);
+        const std::vector<std::string> end={"record4","return","record5","observe2","observe4","observe5","sync1"};
+        if(logbook.size()<end.size() || !std::equal(end.rbegin(),end.rend(),logbook.rbegin())) return 6;
     }
     std::cout<<"two batches: modules="<<modules.size()<<" functions="<<names.size()<<" dispatches="<<logbook.size()<<" HC="<<counts("tf_ds_aux_hc_hot_d5120")<<" return="<<counts("return")<<" end="<<b.next<<'\n';
-    return !(b.next==8192 && counts("wait3")==2 && counts("wait4")==2 && counts("return")==2 && counts("tf_ds_aux_hc_hot_d5120")==20 && counts("p14_quant")==8 && counts("tf_ds_aux_sparse_attn_h32_d512")==16);
+    return !(b.next==8192 && streams==(single?1:2) && counts("wait1")==(single?0:2) && counts("wait2")== (single?0:2) && counts("return")==2 && counts("tf_ds_aux_hc_hot_d5120")==20 && counts("p14_quant")==8 && counts("tf_ds_aux_sparse_attn_h32_d512")==16);
 }

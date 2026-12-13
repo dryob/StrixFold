@@ -6,7 +6,13 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -60,7 +66,8 @@ struct Modules {
 
 struct Resources {
     hipStream_t copy{}, compute{};
-    hipEvent_t ready[2]{};
+    hipEvent_t ready[2]{}, begin{}, computed{}, returned{};
+    hipStream_t upload() const { return copy ? copy : compute; }
     std::vector<void*> gpu,host;
     Address alloc(size_t bytes) {
         void* p{}; HIP(hipMalloc(&p,bytes)); gpu.push_back(p); return reinterpret_cast<Address>(p);
@@ -70,13 +77,16 @@ struct Resources {
     }
     void init() {
         HIP(hipStreamCreateWithFlags(&compute,hipStreamNonBlocking));
-        HIP(hipStreamCreateWithFlags(&copy,hipStreamNonBlocking));
-        for(auto& event:ready) HIP(hipEventCreateWithFlags(&event,hipEventDisableTiming));
+        const char* mode=std::getenv("TF_P5_PREFILL_SINGLE_STREAM");
+        check(!mode || !strcmp(mode,"0") || !strcmp(mode,"1"),"single stream flag must be 0 or 1");
+        if(!mode || !strcmp(mode,"0")) HIP(hipStreamCreateWithFlags(&copy,hipStreamNonBlocking));
+        for(auto* event:{&ready[0],&ready[1],&begin,&computed,&returned})
+            HIP(hipEventCreateWithFlags(event,hipEventDefault));
     }
     ~Resources() {
         if(copy) hipStreamSynchronize(copy);
         if(compute) hipStreamSynchronize(compute);
-        for(auto event:ready) if(event) hipEventDestroy(event);
+        for(auto event:{ready[0],ready[1],begin,computed,returned}) if(event) hipEventDestroy(event);
         for(auto p:host) hipHostFree(p);
         for(auto p:gpu) hipFree(p);
         if(copy) hipStreamDestroy(copy);
@@ -96,10 +106,19 @@ struct Pack {
         return item.addr;
     }
     void load(Resources& mem,const string& path) {
-        std::ifstream f(path,std::ios::binary|std::ios::ate);
-        const auto length=f.tellg(); check(length>=24,"missing pack or short header");
-        f.seekg(0);
-        auto read=[&](void* p,size_t count){ check(bool(f.read(static_cast<char*>(p),count)),"short pack"); };
+        // Keep one fd: never reopen a possibly replaced pathname for eviction.
+        struct File { int fd; ~File(){ if(fd>=0) ::close(fd); } } f{::open(path.c_str(),O_RDONLY|O_CLOEXEC)};
+        struct stat st{};
+        check(f.fd>=0 && ::fstat(f.fd,&st)==0 && S_ISREG(st.st_mode) && st.st_size>=24,"missing pack or short header");
+        const uint64_t length=st.st_size;
+        auto read=[&](void* p,size_t count){
+            auto* out=static_cast<uint8_t*>(p);
+            while(count) {
+                const auto n=::read(f.fd,out,count);
+                if(n<0 && errno==EINTR) continue;
+                check(n>0,"short pack"); out+=n; count-=size_t(n);
+            }
+        };
         char magic[8]; uint64_t count;
         read(magic,8); read(&limit,8); read(&count,8);
         check(!memcmp(magic,"TFP14W01",8) && limit>=4096 && limit<=1048576 && count<=65536 && count>0,"pack header");
@@ -112,13 +131,23 @@ struct Pack {
                   r.offset<uint64_t(length) && r.size<=uint64_t(length)-r.offset && r.size,"pack directory");
             check(items.emplace(r.name,Item{weights+(r.offset-data),r.size,r.k2}).second,"duplicate tensor");
         }
-        f.seekg(data);
-        std::vector<uint8_t> buf(16u<<20);
-        for(uint64_t offset=data;offset<uint64_t(length);) {
-            const size_t size=std::min<uint64_t>(buf.size(),uint64_t(length)-offset);
+        check(::lseek(f.fd,off_t(data),SEEK_SET)==off_t(data),"seek pack");
+        // Drop only completed synchronous uploads. Include header/padding in
+        // the first aligned range; length zero on the last call includes EOF.
+        constexpr size_t block=16u<<20;
+        std::vector<uint8_t> buf(block);
+        uint64_t dropped=0;
+        int advice_error=0;
+        for(uint64_t offset=data;offset<length;) {
+            const size_t size=std::min<uint64_t>(block-offset%block,length-offset);
             read(buf.data(),size); HIP(hipMemcpy(ptr(weights+(offset-data)),buf.data(),size,hipMemcpyHostToDevice));
             offset+=size;
+            const int rc=::posix_fadvise(f.fd,off_t(dropped),offset==length ? 0 : off_t(offset-dropped),POSIX_FADV_DONTNEED);
+            if(rc && !advice_error) advice_error=rc;
+            dropped=offset;
         }
+        std::fprintf(stderr,"P14 pack bytes=%llu staging=%zu dontneed_errno=%d\n",
+                     (unsigned long long)length,block,advice_error);
     }
 };
 
@@ -163,7 +192,12 @@ struct Backend {
     Address states[2]{}, carry[2]{}, part{}, post{}, comb{}, x{}, gathered{}, rot{}, idx{};
     Address qr{}, kv{}, win{}, q{}, att{}, slice{}, group{}, joined{}, keys{};
     Address logits{}, ids{}, wts{}, shared{}, up{}, gate{}, act{}, xg{}, xu{}, xd{}, z{}, order{}, jobs_buf{}, meta{};
-    uint64_t next=0;
+    uint64_t next=0, serial=0;
+    bool warming=true;
+    static uint64_t mono() {
+        timespec t{}; clock_gettime(CLOCK_MONOTONIC,&t);
+        return uint64_t(t.tv_sec)*1000000000ULL+t.tv_nsec;
+    }
 
     void allocate() {
         auto a=[&](size_t bytes){return mem.alloc(bytes);};
@@ -296,21 +330,42 @@ struct Backend {
     // reads B; its compute stream can execute while B is received and copied.
     void enqueue(unsigned i,uint64_t start) {
         check(i<2 && start==next && start+2*nrow<=pack.limit,"noncontiguous input");
-        HIP(hipMemcpyAsync(ptr(input_dev[i]),inputs[i],in_half,hipMemcpyHostToDevice,mem.copy));
-        HIP(hipEventRecord(mem.ready[i],mem.copy));
-        HIP(hipStreamWaitEvent(mem.compute,mem.ready[i],0));
+        if(i==0) {
+            const auto submit_ns=mono();
+            if(!warming) std::fprintf(stderr,"P14 submit batch=%llu start=%llu submit_mono_ns=%llu streams=%d\n",
+                (unsigned long long)++serial,(unsigned long long)start,(unsigned long long)submit_ns,mem.copy ? 2 : 1);
+            HIP(hipEventRecord(mem.begin,mem.upload()));
+        }
+        HIP(hipMemcpyAsync(ptr(input_dev[i]),inputs[i],in_half,hipMemcpyHostToDevice,mem.upload()));
+        HIP(hipEventRecord(mem.ready[i],mem.upload()));
+        if(mem.copy) HIP(hipStreamWaitEvent(mem.compute,mem.ready[i],0));
         // Same compute FIFO for both halves: B cannot race A's ring/history
         // updates or A's snapshot copy even if its upload has already finished.
         half(int(i),int(start)+int(i)*nrow);
     }
     void finish(uint64_t start) {
         check(start==next,"unexpected completion");
+        HIP(hipEventRecord(mem.computed,mem.compute));
         HIP(hipMemcpyAsync(reply,ptr(result),2*out_half,hipMemcpyDeviceToHost,mem.compute));
+        HIP(hipEventRecord(mem.returned,mem.compute));
+        // All work including D2H has already been queued. Observe each event
+        // independently: a later hang must not erase earlier observations.
+        auto stamp=[&](hipEvent_t end,const char* phase) {
+            HIP(hipEventSynchronize(end));
+            const auto observed=mono();
+            float ms=0;
+            HIP(hipEventElapsedTime(&ms,mem.begin,end));
+            if(!warming) std::fprintf(stderr,"P14 %s batch=%llu start=%llu gpu_offset_ms=%.6f observed_mono_ns=%llu\n",
+                phase,(unsigned long long)serial,(unsigned long long)start,ms,(unsigned long long)observed);
+        };
+        stamp(mem.ready[1],"h2d_done");
+        stamp(mem.computed,"compute_done");
+        stamp(mem.returned,"d2h_done");
         HIP(hipStreamSynchronize(mem.compute));
         next+=2*nrow;
     }
     void drain() {
-        auto a=hipStreamSynchronize(mem.copy);
+        auto a=mem.copy ? hipStreamSynchronize(mem.copy) : hipSuccess;
         auto b=hipStreamSynchronize(mem.compute);
         HIP(a);HIP(b);
     }
@@ -333,7 +388,7 @@ struct Backend {
             memset(inputs[i]+nrow*(40960+16),0xff,nrow*2048);
             enqueue(i,0);
         }
-        finish(0);reset();drain();
+        finish(0);reset();drain();warming=false;
     }
 };
 } // namespace p14

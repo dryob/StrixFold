@@ -126,7 +126,7 @@ class Server {
     detail::Fd wake_;
     std::atomic<bool> stop_{false};
     std::thread worker_;
-    std::atomic<bool> ended_{false};
+    std::atomic<bool> ended_{false}, failed_{false};
 
     bool ready(int fd, short events) const {
         pollfd p[2]{{wake_.get(), POLLIN, 0}, {fd, events, 0}};
@@ -155,7 +155,7 @@ class Server {
         return size == 0;
     }
 
-    void serve(int fd, bool& needs_drain) {
+    void serve(int fd) {
         bool first = true;
         uint64_t generation = 0, slot = 0, base = 0, last_id = 0;
         uint64_t start = 0;
@@ -187,11 +187,10 @@ class Server {
                 if (!transfer<false>(fd, in, half_input_bytes) ||
                     !detail::valid_indices(in, start + i * half_rows) || stop_.load())
                     return;
-                needs_drain = true; // A throwing reset/upload may already have queued work.
                 if (first && i == 0) backend_.reset();
                 backend_.enqueue(i, start); // queue compute immediately, before receiving the next half
             }
-            if (stop_.load()) return;
+            // Both halves accepted: complete the batch even if shutdown raced B.
             backend_.finish(start);
             auto* output = backend_.output();
             // Echo every identity byte unchanged and publish nothing before both halves complete.
@@ -199,7 +198,6 @@ class Server {
             if (!transfer<true>(fd, header.data(), header.size()) ||
                 !transfer<true>(fd, output, output_bytes))
                 return;
-            needs_drain = false;
             first = false;
             start += batch_rows;
             last_id = id;
@@ -217,22 +215,21 @@ class Server {
             // One accepted rank per helper process. A queued second connection
             // cannot complete the boot handshake or touch this process's slab.
             ::shutdown(listener_.fd(), SHUT_RDWR);
-            bool needs_drain = false;
             try {
                 uint8_t hello[] = "TFP14UP2";
-                if (transfer<true>(peer.get(), hello, 8)) serve(peer.get(), needs_drain);
+                if (transfer<true>(peer.get(), hello, 8)) serve(peer.get());
             } catch (...) {
+                failed_.store(true);
                 std::fputs("P14: backend failed; closing connection\n", stderr);
             }
-            if (needs_drain) {
-                // Roll back the stream immediately; no error frame or same-connection retry.
-                ::shutdown(peer.get(), SHUT_RDWR);
-                try { backend_.drain(); }
-                catch (...) {
-                    std::fputs("P14: backend drain failed; disabling listener\n", stderr);
-                    break; // Never reuse buffers if quiescence cannot be established.
-                }
+            // EOF after a successful reply is also a retirement boundary.
+            // Do not publish a partial batch or free a half still in flight.
+            try { backend_.drain(); }
+            catch (...) {
+                failed_.store(true);
+                std::fputs("P14: backend drain failed; disabling listener\n", stderr);
             }
+            ::shutdown(peer.get(), SHUT_RDWR);
             break; // EOF, a protocol failure or shutdown retires all mappings.
         }
         ::shutdown(listener_.fd(), SHUT_RDWR);
@@ -252,11 +249,14 @@ public:
     }
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
-    ~Server() {
+    bool failed() const { return failed_.load(); }
+    void stop_and_join() {
+        if (!worker_.joinable()) return;
         stop_.store(true);
         const uint64_t one = 1;
         while (::write(wake_.get(), &one, sizeof(one)) < 0 && errno == EINTR) {}
         worker_.join();
     }
+    ~Server() { stop_and_join(); }
 };
 } // namespace p14

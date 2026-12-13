@@ -166,7 +166,10 @@ struct Backend {
         std::unique_lock lock(mutex);
         check(changed.wait_for(lock, 5s, [&] { return events.size() >= sequence.size(); }),
               "backend sequence did not progress");
-        check(std::equal(events.begin(), events.end(), sequence.begin(), sequence.end()), "backend order");
+        if(!std::equal(sequence.begin(), sequence.end(), events.begin())) {
+            for(const auto& event:events) std::fprintf(stderr,"%s ",event.c_str());
+            throw std::runtime_error("backend order");
+        }
     }
 };
 
@@ -196,6 +199,22 @@ void boot_restart() {
         header(rank, frame); half(rank, 0, UINT32_MAX); half(rank, 1, 1023); reply(rank, frame, 0);
     }
     fresh.await({"reset", "A", "compute0", "B", "compute2048", "0", "reset", "A", "compute0", "B", "compute2048", "0"});
+}
+
+// EOF after a complete response must also fence the owner's queues. A
+// healthy reply is not the teardown barrier for a boot.
+void clean_eof() {
+    SocketPath path;
+    Backend b;
+    {
+        p14::Server server(b, path.path.c_str(), 4096);
+        Client rank(path.path);
+        const auto h = request(7, 0);
+        header(rank,h); half(rank,0,UINT32_MAX); half(rank,1,1023); reply(rank,h,0);
+        ::shutdown(rank.fd, SHUT_WR);
+        rank.closed_without_reply();
+    }
+    check(!b.events.empty() && b.events.back()=="drain", "clean EOF left queues unfenced");
 }
 
 void ordering() {
@@ -255,6 +274,8 @@ void recover_failed_batches() {
         p14::Server server(b, path.path.c_str(), 4096);
         Client c(path.path);
         c.send(request(9, 0).data(), 51);
+        ::shutdown(c.fd, SHUT_WR);
+        c.closed_without_reply();
     }
     {
         p14::Server server(b, path.path.c_str(), 4096);
@@ -268,10 +289,10 @@ void recover_failed_batches() {
         Client c(path.path);
         header(c, request(1, 0));
         half(c, 0, UINT32_MAX);
-        b.await({"reset", "A", "compute0"});
+        b.await({"drain", "drain", "reset", "A", "compute0"});
         c.send("partial B", 9);
     }
-    b.await({"reset", "A", "compute0", "drain"});
+    b.await({"drain", "drain", "reset", "A", "compute0", "drain"});
 
     {
         p14::Server server(b, path.path.c_str(), 4096);
@@ -290,7 +311,7 @@ void recover_failed_batches() {
         half(c, 1, 1023);
         reply(c, h, 0);
     }
-    b.await({"reset", "A", "compute0", "drain", "reset", "A", "compute0", "drain", "reset", "A", "compute0", "B", "compute2048", "0"});
+    b.await({"drain", "drain", "reset", "A", "compute0", "drain", "reset", "A", "compute0", "drain", "reset", "A", "compute0", "B", "compute2048", "0", "drain"});
 }
 
 void shutdown_and_ownership() {
@@ -355,13 +376,14 @@ void backend_failure() {
 
 int main() {
     try {
+        clean_eof();
         boot_restart();
         ordering();
         reject_bad_identities();
         recover_failed_batches();
         shutdown_and_ownership();
         backend_failure();
-        std::puts("P14 AF_UNIX integration tests passed (6 scenarios)");
+        std::puts("P14 AF_UNIX integration tests passed (7 scenarios)");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "P14 test: %s\n", e.what());
         return 1;
