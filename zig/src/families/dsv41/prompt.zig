@@ -117,6 +117,27 @@ pub const Arena = struct {
 /// A RoPE kind's tables on the device: cos, sin fp32 [rows, rope_dim / 2] (ops.RopeTables' rows).
 pub const Rope = struct { cos: u64, sin: u64 };
 
+/// A temporary slot image in Model.snapCopy order. Both ZIP halves update
+/// the same image in compute-stream order, never the collective stream.
+pub const KeepCut = struct {
+    at: usize = 0,
+    buf: u64 = 0,
+    raw: [64]u64 = @splat(0),
+
+    /// A circular store needs at most the last `rows` writes before the cut.
+    pub fn capture(cut: *const KeepCut, e: *const Engine, start: usize, n: usize, src: u64, dst: u64, rows: usize, stride: usize) !void {
+        const end = @min(cut.at, start + n);
+        if (end <= start) return;
+        const count = @min(rows, end - start);
+        const first = end - count;
+        const offset = first % rows;
+        const leading = @min(count, rows - offset);
+        const from = src + (first - start) * stride;
+        try gpu.copyD2DAsync(e.d, e.s.handle, dst + offset * stride, from, leading * stride);
+        if (count > leading) try gpu.copyD2DAsync(e.d, e.s.handle, dst, from + leading * stride, (count - leading) * stride);
+    }
+};
+
 /// What a chunk's steps run on: one rank's weights, kernels, stream and gather.
 pub const Engine = struct {
     d: *const gpu.Driver,
@@ -134,6 +155,7 @@ pub const Engine = struct {
     world: usize,
     plain: Rope,
     compressed: Rope,
+    cuts: [2]KeepCut = .{ .{}, .{} },
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     two: ?*const Two = null, // a node of the four-node 2D split (prompt2d.zig, CUDA only); `world` stays TP2's
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
@@ -1020,6 +1042,9 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         .one_split = one_split,
     });
     try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+    if (li < c.layers / 2) for (&e.cuts) |*cut| {
+        if (cut.at > start) try cut.capture(e, start, n, kv, cut.buf + li * e.ringBytes(), ring_rows, hd * 2);
+    };
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
     const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
     if (keep > 0) {
@@ -1080,6 +1105,10 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
         if (r != 2) return notPorted(@src());
         try mm(e, ch, cwkv, ch.x, c.hidden, ch.kvc, .fp32, hd);
         try mm(e, ch, lay.comp_wgate.?, ch.x, c.hidden, ch.scc, .fp32, hd);
+        for (&e.cuts) |*cut| if (cut.at > start) {
+            try cut.capture(e, start, n, ch.kvc, cut.raw[li], raw_rows, hd * 4);
+            try cut.capture(e, start, n, ch.scc, cut.raw[li] + raw_rows * hd * 4, raw_rows, hd * 4);
+        };
         // rk[pw] = kv[-keep:], rs[pw] = score[-keep:]: pw = positions start + n - keep .. % RAW
         const keep: usize = @min(n, raw_rows);
         var idx: [raw_rows]i64 = undefined;

@@ -56,23 +56,51 @@ pub const chunk_rows = 2048;
 /// multiple of N at or before its replay cut instead of the chunk end before it, so the conversation's next turn
 /// runs again at most N + the window rows of this prompt instead of up to a chunk. N divides chunk_rows and is a
 /// multiple of 16 (the compressors' ratio 2 and the candidates' blocks of 8 stay whole at a chunk's start). The pass
-/// cuts its chunk at that point (chunkLen); a resume from such a state runs a first short chunk to the next chunk
-/// line and is on the chunks' grid again. The sf-disk blocks and the cache's marks stay on the chunk grid.
+/// normally cuts at that point, then realigns a resume. TF_DS_INLINE_KEEP instead executes up to chunk_rows from
+/// the resume and snapshots interior cuts while the per-layer rows are still live. Disk marks stay on their grid.
 pub var keep_grain: usize = chunk_rows;
+pub var inline_keep = false;
+
+test "inline keep executes the full uncached span without losing a fine resume" {
+    const saved = keep_grain;
+    const old = inline_keep;
+    defer {
+        keep_grain = saved;
+        inline_keep = old;
+    }
+    keep_grain = 256;
+    inline_keep = false;
+    const legacy = chunkLen(0, 1818, 1690);
+    inline_keep = true;
+    try std.testing.expectEqualSlices(usize, &.{ 1536, 1818, 1536, 282, 2048, 1700 }, &.{
+        legacy, chunkLen(0, 1818, 1690), keepEnd(1818, 1690), chunkLen(1536, 1818, 1690),
+        chunkLen(1536, 3584, 3456), chunkLen(1536, 3236, 3108),
+    });
+}
 
 /// Where a prompt of `len` tokens keeps its last state (replay = len - the window): 0, none.
 pub fn keepEnd(len: usize, replay: usize) usize {
     return @min(replay, len - 1) / keep_grain * keep_grain;
 }
 
-/// The rows of a pass's chunk at `start` of a prompt of `len` tokens: a whole chunk or the prompt's rest, as before,
-/// with the default grain; else to the next chunk line, to the prompt's end, or to the keep point when it lies inside.
+/// The inline path packs from the resume position; otherwise keep the legacy cut and realignment.
 pub fn chunkLen(start: usize, len: usize, replay: usize) usize {
-    if (keep_grain == chunk_rows) return @min(chunk_rows, len - start);
+    if (keep_grain == chunk_rows or inline_keep) return @min(chunk_rows, len - start); // includes off-grid resumes
     var n = @min(chunk_rows - start % chunk_rows, len - start);
     const k = keepEnd(len, replay);
     if (k > start and k - start < n) n = k - start;
     return n;
+}
+
+/// At most one disk-grid boundary and one distinct fine keep fit inside a pass chunk.
+/// Zero is not a keep. A cut at the chunk end uses the ordinary live snapshot.
+pub fn interiorCuts(start: usize, end: usize, replay: usize) [2]usize {
+    const grid = start - start % chunk_rows + chunk_rows;
+    const fine = replay / keep_grain * keep_grain;
+    return .{
+        if (grid < end and grid <= replay) grid else 0,
+        if (start < fine and fine < end and fine != grid) fine else 0,
+    };
 }
 
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
@@ -367,8 +395,10 @@ pub const Model = struct {
             const g = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting;
             if (g < 16 or g % 16 != 0 or chunk_rows % g != 0) return error.BadSetting;
             keep_grain = g;
-            if (g != chunk_rows) std.log.info("dsv41: TF_DS_KEEP_GRAIN={d}: a prompt pass keeps its last state at a multiple of {d} rows (its chunk is cut there)", .{ g, g });
+            if (g != chunk_rows) std.log.info("dsv41: TF_DS_KEEP_GRAIN={d}: keep at a multiple of {d} rows", .{ g, g });
         }; // every rank alike
+        inline_keep = gpu.backend == .hip and o.world == 2 and keep_grain == 256 and
+            (if (std.c.getenv("TF_DS_INLINE_KEEP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
         // TF_DS_HEAD_ARGMAX (every rank alike; before identity puts it in the plan text): HIP TP2 only
         m.head_argmax = try headArgmaxFrom(if (std.c.getenv("TF_DS_HEAD_ARGMAX")) |v| std.mem.span(v) else null);
         m.amax_ref = 0;
@@ -509,8 +539,9 @@ pub const Model = struct {
             m.plan_text = try a.dupe(u8, id.plan);
             // Refuse mixed binaries at the identity handshake; the startup frame does not change the disk plan.
             const ready_flag = " engram_startup=1";
-            var handshake_plan: [plan.len + ready_flag.len]u8 = undefined;
-            if (engram_startup) id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}", .{ id.plan, ready_flag });
+            const keep_flag = " inline_keep=1"; // snap_save also carries the absolute cut; disk layout unchanged
+            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len]u8 = undefined;
+            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "" });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
@@ -693,6 +724,7 @@ pub const Model = struct {
             r.* = try m.arena.take(m.streams * m.eng.ringBytes());
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
+        if (inline_keep) m.bindCuts(try m.arena.take(2 * m.snapBytes()));
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
         m.amax = try m.arena.take(round.max_rows * 4);
         // Reserve the pair gather and, for check, the reference output. OFF keeps the stock arena layout.
@@ -1077,6 +1109,34 @@ pub const Model = struct {
         return n;
     }
 
+    fn bindCuts(m: *Model, buf: u64) void {
+        for (&m.eng.cuts, 0..) |*cut, i| {
+            cut.* = .{ .buf = buf + i * m.snapBytes() };
+            var next = cut.buf + m.rings.len * m.eng.ringBytes();
+            for (m.caches.raw_kv[0..m.eng.c.layers], 0..) |live, li| if (live != 0) {
+                cut.raw[li] = next;
+                next += 2 * prompt.raw_rows * m.eng.c.head_dim * 4;
+            };
+        }
+    }
+
+    /// Both ranks snapshot the pre-chunk state, then patch only the encoder
+    /// rows preceding each cut. Decoder rings must not include the suffix.
+    fn prepareCuts(m: *Model, start: usize, end: usize, replay: usize) !void {
+        const cuts = interiorCuts(start, end, replay);
+        for (&m.eng.cuts, cuts) |*cut, at| {
+            cut.at = at;
+            if (at != 0) try m.snapCopy(m.fill_slot, cut.buf, true);
+        }
+    }
+
+    pub fn saveAt(m: *Model, slot: usize, buf: u64, at: usize) !void {
+        if (inline_keep) for (&m.eng.cuts) |*cut| {
+            if (cut.at == at and at != 0) return m.copyState(cut.buf, buf, m.snapBytes(), true);
+        };
+        return m.snapCopy(slot, buf, true);
+    }
+
     /// Slot `slot`'s own state into `buf` (save: true) or back from it, in the stream's order (no wait): with the
     /// extent's compressed rows, the state a prompt pass stands in at a chunk end.
     pub fn snapCopy(m: *Model, slot: usize, buf: u64, save: bool) !void {
@@ -1193,6 +1253,7 @@ pub const Model = struct {
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
         m.fill_replay = replay;
+        if (inline_keep) try m.prepareCuts(start, start + n, replay);
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1955,6 +2016,87 @@ pub const Model = struct {
         }
     }
 };
+
+test "inline keep restores only prefix rows across both ZIP halves and the disk grid" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const Host = struct {
+        fn copy(dst: ?*anyopaque, src: ?*anyopaque, n: usize, _: gpu.abi.Stream) callconv(.c) c_int {
+            @memcpy(@as([*]u8, @ptrCast(dst.?))[0..n], @as([*]const u8, @ptrCast(src.?))[0..n]);
+            return 0;
+        }
+    };
+    const old = inline_keep;
+    const grain = keep_grain;
+    defer {
+        inline_keep = old;
+        keep_grain = grain;
+    }
+    inline_keep = true;
+    keep_grain = 256;
+    var d: gpu.Driver = undefined;
+    d.api.hipMemcpyDtoDAsync = Host.copy;
+    const ctx: gpu.Context = .{ .d = &d, .device = 0 };
+    const m = try std.testing.allocator.create(Model);
+    defer std.testing.allocator.destroy(m);
+    m.ctx = &ctx;
+    m.stream = .{ .d = &d, .handle = null };
+    m.eng.d = &d;
+    m.eng.s = m.stream;
+    m.cfg.layers = 2;
+    m.cfg.window = 128;
+    m.cfg.head_dim = 1;
+    m.eng.c = &m.cfg;
+    m.fill_slot = 0;
+    const ring = 128 + prompt.ring_extra;
+    const raw = prompt.raw_rows;
+    const Image = extern struct { enc: [ring]u16, dec: [ring]u16, kv: [raw]u32, score: [raw]u32 };
+    var live: Image = undefined;
+    var rings = [_]u64{ @intFromPtr(&live.enc), @intFromPtr(&live.dec) };
+    m.rings = &rings;
+    m.caches = .{};
+    m.caches.raw_kv[0] = @intFromPtr(&live.kv);
+    m.caches.raw_score[0] = @intFromPtr(&live.score);
+    var tmp: [2]Image = undefined;
+    m.bindCuts(@intFromPtr(&tmp));
+    var rows: [2048]u16 = undefined;
+    var kv: [2048]u32 = undefined;
+    var score: [2048]u32 = undefined;
+    for ([_][3]usize{ .{ 0, 1818, 1536 }, .{ 1536, 3236, 3072 }, .{ 1792, 2304, 2048 }, .{ 0, 2050, 1792 } }) |case| {
+        const start, const len, const fine = case;
+        const replay = len - 128;
+        const n = chunkLen(start, len, replay);
+        const split = Model.splitAt(n, replay - start, 1024, 1024).?;
+        @memset(std.mem.asBytes(&live), 0x35);
+        const before = live;
+        try m.prepareCuts(start, start + n, replay);
+        for (0..n) |i| {
+            rows[i] = @intCast(i + 1);
+            kv[i] = @intCast(i + 3000);
+            score[i] = @intCast(i + 6000);
+        }
+        for ([_]usize{ 0, split }, [_]usize{ split, n - split }) |off, size| {
+            for (&m.eng.cuts) |*cut| if (cut.at != 0) {
+                try cut.capture(&m.eng, start + off, size, @intFromPtr(&rows[off]), cut.buf, ring, 2);
+                try cut.capture(&m.eng, start + off, size, @intFromPtr(&kv[off]), cut.raw[0], raw, 4);
+                try cut.capture(&m.eng, start + off, size, @intFromPtr(&score[off]), cut.raw[0] + raw * 4, raw, 4);
+            };
+        }
+        const points: []const usize = if (start == 1536) &.{ 2048, fine } else &.{fine};
+        for (points) |at| {
+            var want = before;
+            for (start..at, 0..) |pos, i| {
+                want.enc[pos % ring] = rows[i];
+                want.kv[pos % raw] = kv[i];
+                want.score[pos % raw] = score[i];
+            }
+            @memset(std.mem.asBytes(&live), 0xee);
+            var kept: Image = undefined;
+            try m.saveAt(0, @intFromPtr(&kept), at);
+            try m.snapCopy(0, @intFromPtr(&kept), false);
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&live));
+        }
+    }
+}
 
 test "a split keeps the first half encoder-only and both halves within their chunks" {
     try std.testing.expectEqual(@as(?usize, 1024), Model.splitAt(2048, 2048, 1024, 1024));
