@@ -16,6 +16,8 @@
 const std = @import("std");
 const lanes = @import("lanes");
 const model = @import("model.zig");
+const tail = @import("tail_state.zig");
+const ipc = @import("tail_ipc.zig");
 const coll_mod = @import("coll.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
@@ -171,7 +173,7 @@ fn topTwo(row: []const f32) [2]struct { u32, f32 } {
 pub var logits_dump: ?[]const u8 = null;
 
 /// Rank 0's primitives to rank 1 (kind u8, step u64, fields little-endian); 10-15 are sf-disk's, sent with " disk=1".
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19, plain = 20, offload_off = 21, offload_on = 22 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19, plain = 20, offload_off = 21, offload_on = 22, tail_prefix = 23, tail_install = 24, tail_rewind = 25 };
 
 /// A frame being written.
 pub const Wire = struct {
@@ -1267,6 +1269,18 @@ pub const Lanes = struct {
         const seq = &self.seqs[f.slot];
         const len = f.len;
         const t0 = m.now();
+        // Open once per cold pass. If the helper is absent the ordinary path
+        // sees the original cursor and neither rank changes the gather schedule.
+        if (m.tail.enabled and self.peer != null and f.start == 0 and f.replay >= 2 * tail.batch and !f.cut and s.images.len == 0 and m.ptimer == null) {
+            try self.tailPrefix(f, t0, budget_ns);
+            if (f.start > 0 and m.now() - t0 >= budget_ns) {
+                m.joinAhead();
+                try m.stream.synchronize();
+                try self.send(.fill_pause);
+                f.paused = true;
+                return false;
+            }
+        }
         while (f.start < len) {
             if (f.start > 0 and s.isCancelled()) return error.Cancelled;
             const cf = try self.chunkBegin();
@@ -1312,6 +1326,83 @@ pub const Lanes = struct {
         l.first = self.take(token);
         self.closeFill();
         return true;
+    }
+
+    fn tailPrefix(self: *Lanes, f: *Fill, t0: u64, budget: u64) !void {
+        const path = std.c.getenv("TF_DS_TAIL_SOCKET") orelse {
+            std.log.warn("tail socket unset; using TP2", .{});
+            return;
+        };
+        var client: ipc.Client = .{};
+        defer client.close();
+        client.connect(std.mem.span(path)) catch |err| {
+            std.log.warn("tail connect: {s}; using TP2", .{@errorName(err)});
+            return;
+        };
+        const m = self.m;
+        const t = &m.tail;
+        try t.begin(m, self.step);
+        defer t.cursor = .{};
+        var ticket = ipc.Ticket{ .generation = m.now(), .request_id = t.request, .slot = f.slot, .base = f.base, .start = 0 };
+        const seq = self.seqs[f.slot].items;
+        while (true) {
+            const at = t.cursor.produced;
+            const cancelled = f.s.isCancelled();
+            const more = !cancelled and (at == 0 or m.now() - t0 < budget) and
+                tail.eligible(at, f.replay, model.chunkLen(at, f.len, f.replay), f.cut, f.s.images.len > 0);
+            const pending = at > t.cursor.committed;
+            if (more) {
+                const cf = ChunkFrame{ .start = at, .n = tail.batch, .replay = f.replay, .pre_read = m.preRead(at, tail.batch) };
+                if (!try self.begin(.tail_prefix)) return error.PeerDown;
+                try cf.write(&self.wire, self.gpa);
+                try self.flush();
+                // Both ranks produce the next L0–17 before waiting for the card.
+                t.running = true;
+                defer t.running = false;
+                _ = m.fillChunk(seq[0 .. at + tail.batch], at, tail.batch, f.replay, cf.pre_read) catch |err| {
+                    if (err == error.BadSelection) return self.rewindTail(f);
+                    return error.OutOfStep;
+                };
+            }
+            if (pending) {
+                client.receive(ticket, t.result) catch |err| {
+                    std.log.warn("tail receive at {d}: {s}; rewind TP2", .{ ticket.start, @errorName(err) });
+                    return self.rewindTail(f);
+                };
+                const start = t.cursor.committed;
+                if (!try self.begin(.tail_install)) return error.PeerDown;
+                try self.wire.int(self.gpa, u64, t.request);
+                try self.wire.int(self.gpa, u64, start);
+                try self.flush();
+                const peer = self.peer.?;
+                try peer.sendWithin(t.result, tail.timeout_ms);
+                t.install(m, start) catch return error.OutOfStep;
+                HeadVerdict.recv(peer, self.step - 1, tail.timeout_ms) catch return error.OutOfStep;
+                t.commit(m, start) catch return error.OutOfStep;
+                f.start = t.cursor.committed;
+                try self.keepBoundary(f, start + tail.half);
+                try self.keepBoundary(f, f.start);
+            }
+            if (cancelled) return error.Cancelled;
+            if (!more) break;
+            ticket.start = at;
+            ticket.request_id = t.request + at / tail.batch;
+            client.submit(ticket, t.input) catch |err| {
+                std.log.warn("tail submit at {d}: {s}; rewind TP2", .{ at, @errorName(err) });
+                return self.rewindTail(f);
+            };
+        }
+        std.log.info("tail committed slot={d} rows={d}", .{ f.slot, f.start });
+    }
+
+    fn rewindTail(self: *Lanes, f: *Fill) !void {
+        const m = self.m;
+        if (!try self.begin(.tail_rewind)) return error.PeerDown;
+        try self.wire.int(self.gpa, u64, m.tail.request);
+        try self.wire.int(self.gpa, u64, f.start);
+        try self.flush();
+        m.tail.rewind(m, f.start) catch return error.OutOfStep;
+        HeadVerdict.recv(self.peer.?, self.step - 1, tail.timeout_ms) catch return error.OutOfStep;
     }
 
     fn keepBoundary(self: *Lanes, f: *const Fill, at: usize) !void {
@@ -2178,7 +2269,7 @@ fn oftenEnough(n: u64) bool {
 /// rank 0 kept its own: the ranks then issued a split chunk's Engram gathers in different orders, 22 Oct 2026).
 fn inPass(kind: Kind) bool {
     return switch (kind) {
-        .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume => true,
+        .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume, .tail_prefix, .tail_install, .tail_rewind => true,
         .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows => true, // (sf-disk's, sent within a pass)
         .fill_begin, .verify, .redo, .plain, .offload_off, .offload_on, .pass, .done, .disk_sync, .fill_end => false,
     };
@@ -2655,6 +2746,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             20 => .plain,
             21 => .offload_off,
             22 => .offload_on,
+            23 => .tail_prefix,
+            24 => .tail_install,
+            25 => .tail_rewind,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
@@ -2671,10 +2765,40 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
             },
+            .tail_prefix => {
+                const f = try ChunkFrame.read(&r);
+                try r.end();
+                const t = &m.tail;
+                if (!t.enabled or passes.paused or f.replay > seqs[slot].items.len or f.start > f.replay or
+                    !tail.eligible(f.start, f.replay, f.n, false, m.ch.spans.len > 0)) return error.OutOfStep;
+                if (f.start == 0) try t.begin(m, step - 1);
+                if (!t.cursor.active or t.cursor.produced != f.start or t.slot != slot) return error.OutOfStep;
+                t.running = true;
+                defer t.running = false;
+                _ = try m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read);
+            },
+            .tail_install, .tail_rewind => {
+                const t = &m.tail;
+                const id = try r.int(u64);
+                const at = try r.int(u64);
+                try r.end();
+                if (!t.enabled or !t.cursor.active or id != t.request or slot != t.slot or at != t.cursor.committed) return error.OutOfStep;
+                if (kind == .tail_rewind) {
+                    try t.rewind(m, at);
+                } else {
+                    const data = try peer.recvWithin(t.result, tail.timeout_ms);
+                    if (data.len != tail.output_bytes) return error.OutOfStep;
+                    try t.install(m, at);
+                    try t.commit(m, at);
+                }
+                try HeadVerdict.ok.send(peer, step - 1, tail.timeout_ms);
+            },
             .fill_chunk => {
                 const f = try ChunkFrame.read(&r);
                 try r.end();
                 passes.paused = false;
+                if (m.tail.cursor.active and m.tail.cursor.committed != m.tail.cursor.produced) return error.OutOfStep;
+                m.tail.cursor = .{};
                 if (f.start + f.n > seqs[slot].items.len) return error.BadChunk;
                 if (f.pre_read != m.preRead(f.start, f.n)) {
                     plan_diffs += 1;
@@ -2862,6 +2986,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .fill_pause => {
                 try r.end();
                 m.joinAhead(); // (rank 0 joins its own here: the next chunk reads its Engram rows itself)
+                if (m.tail.cursor.active and m.tail.cursor.committed != m.tail.cursor.produced) return error.OutOfStep;
+                m.tail.cursor = .{};
                 passes.paused = true;
             },
             .fill_resume => {

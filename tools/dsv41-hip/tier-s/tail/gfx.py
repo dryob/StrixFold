@@ -116,9 +116,10 @@ class Modules:
         run('count', 1, 1024)
         run('place', (e+7)//8)
         run('rot_jobs', nj*((d//128+7)//8))
-        for k in gu:
-            run(f'jm_gu64_k{k}', nj*(width//128))
-        for k in down:
-            run(f'jm_down64_k{k}', nj*(d//256))
+        # JM specializes K2=4..10; as on TP2, K2=12 uses the base 64-row kernel.
+        for op, variants, tiles in (('gu', gu, width//128), ('down', down, d//256)):
+            for k in variants:
+                family = '' if k == 12 else 'jm_'
+                run(f'{family}{op}64_k{k}', nj*tiles)
         run('jm_combine', min((n*(d//4)+255)//256, 8192))
         return out

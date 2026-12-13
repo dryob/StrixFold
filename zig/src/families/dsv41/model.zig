@@ -357,6 +357,7 @@ pub const Model = struct {
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
     fill_slot: usize = 0,
     zip_trace: @import("zip_trace.zig").Trace,
+    tail: @import("tail_state.zig").State,
     tail_dump: ?[]const u8,
     tail_next: ?usize,
     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
@@ -545,6 +546,10 @@ pub const Model = struct {
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
         m.zip_trace = .{};
+        m.tail = .{};
+        m.tail.enabled = if (std.c.getenv("TF_DS_TAIL_LIVE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (m.tail.enabled and (gpu.backend != .hip or o.world != 2 or exec_rows != 4096 or keep_grain != 256 or o.open_coll == null or
+            std.c.getenv("TF_DS_TAIL_CAPTURE") != null or std.c.getenv("TF_DS_ZIP_TAIL_TRACE") != null)) return error.BadSetting;
         m.tail_dump = if (gpu.backend == .hip and o.rank == 0 and exec_rows == 4096)
             (if (std.c.getenv("TF_DS_TAIL_CAPTURE")) |v| std.mem.span(v) else null) else null;
         m.tail_next = null;
@@ -606,12 +611,14 @@ pub const Model = struct {
         if (o.open_coll) |open_coll| {
             var plan: [512]u8 = undefined;
             var id = try m.identity(o, &plan);
-            m.plan_text = try a.dupe(u8, id.plan);
+            // Never seed the ordinary disk namespace with experimental tail state.
+            m.plan_text = if (m.tail.enabled) try std.fmt.allocPrint(a, "{s} r9_tail_v1=1", .{id.plan}) else try a.dupe(u8, id.plan);
             // Refuse mixed binaries at the identity handshake; the startup frame does not change the disk plan.
             const ready_flag = " engram_startup=1";
             const keep_flag = " inline_keep=1"; // snap_save also carries the absolute cut; disk layout unchanged
-            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len]u8 = undefined;
-            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "" });
+            const tail_flag = " r9_tail_v1=1";
+            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len]u8 = undefined;
+            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "" });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
@@ -798,6 +805,7 @@ pub const Model = struct {
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
         if (inline_keep) m.bindCuts(try m.arena.take(2 * m.snapBytes()));
+        if (m.tail.enabled) try m.tail.reserve(m, a);
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
         m.amax = try m.arena.take(round.max_rows * 4);
         // Reserve the pair gather and, for check, the reference output. OFF keeps the stock arena layout.
@@ -1222,6 +1230,7 @@ pub const Model = struct {
     }
 
     pub fn saveAt(m: *Model, slot: usize, buf: u64, at: usize) !void {
+        if (m.tail.saved(slot, at)) |image| return m.copyState(image, buf, m.snapBytes(), true);
         if (inline_keep) for (&m.eng.cuts) |*cut| {
             if (cut.at == at and at != 0) return m.copyState(cut.buf, buf, m.snapBytes(), true);
         };
@@ -1334,6 +1343,7 @@ pub const Model = struct {
         m.view = try m.caches.view(&m.eng, slot, base);
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
         m.fill_slot = slot;
+        m.tail.cursor = .{};
         m.tail_next = if (m.tail_dump != null) 0 else null;
     }
 
@@ -1589,7 +1599,8 @@ pub const Model = struct {
             }
         };
         var early_rows: usize = std.math.maxInt(usize); // the Engram layer whose rows the layer before read early
-        for (0..cut) |li| {
+        const stop: usize = if (m.tail.running) 18 else cut;
+        for (0..stop) |li| {
             const lay = e.w.layers[li];
             // halves: the next layer's Engram projections and phase-0 gathers ride in this layer, A's after B's attention
             // step, B's after A's MoE step (each gather then moves while a MoE step runs); its sums and phase-1 gathers
@@ -1665,6 +1676,18 @@ pub const Model = struct {
                     try m.engramAheadNext(li + 1, seq, start, n, &ahead);
                 }
             }
+        }
+        if (m.tail.running) {
+            // A17 is already complete, B17 is still pending. Fuse the post with
+            // the normal mix on the producer, and send only h and carried pre.
+            // The helper reconstructs the L18 mix without posting a second time.
+            if (n != 4096 or s != 2048 or start + n > replay or sh[0].kv_layer != 14 or sh[1].kv_layer != 14 or
+                sh[0].kk != 512 or sh[1].kk != 512) return error.OutOfStep;
+            try prompt.attnMixes(e, hs[0], 18);
+            if (pend) |q| try e.comm.gatherEnd(q, e.s);
+            try prompt.attnMixes(e, hs[1], 18);
+            try m.tail.stage(m, hs, start);
+            return false;
         }
         // A's cut (its layer-cut mixes and kv source: A's own gathered rows only) while B's last MoE gather moves
         const a_past = try prompt.replayCut(e, hs[0], &m.view, &sh[0], cut, replay, m.host_pos[0..s]);
@@ -2196,6 +2219,7 @@ test "inline keep restores only prefix rows across both ZIP halves and the disk 
     m.cfg.head_dim = 1;
     m.eng.c = &m.cfg;
     m.fill_slot = 0;
+    m.tail = .{};
     const ring = 128 + prompt.ring_extra;
     const raw = prompt.raw_rows;
     const Image = extern struct { enc: [ring]u16, dec: [ring]u16, kv: [raw]u32, score: [raw]u32 };
@@ -2245,6 +2269,56 @@ test "inline keep restores only prefix rows across both ZIP halves and the disk 
             try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&live));
         }
     }
+}
+
+test "tail live commit saves previous A and B while next L0-17 already advanced" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const Host = struct {
+        fn copy(dst: ?*anyopaque, src: ?*anyopaque, n: usize, _: gpu.abi.Stream) callconv(.c) c_int {
+            @memcpy(@as([*]u8, @ptrCast(dst.?))[0..n], @as([*]const u8, @ptrCast(src.?))[0..n]);
+            return 0;
+        }
+    };
+    var d: gpu.Driver = undefined;
+    d.api.hipMemcpyDtoDAsync = Host.copy;
+    const ctx: gpu.Context = .{ .d = &d, .device = 0 };
+    const m = try std.testing.allocator.create(Model);
+    defer std.testing.allocator.destroy(m);
+    m.ctx = &ctx;
+    m.stream = .{ .d = &d, .handle = null };
+    m.eng.d = &d;
+    m.eng.s = m.stream;
+    m.cfg.layers = 1;
+    m.cfg.window = 128;
+    m.cfg.head_dim = 1;
+    m.eng.c = &m.cfg;
+    m.fill_slot = 0;
+    m.eh = null;
+    m.ahead = null;
+    m.caches = .{};
+    const Image = [(128 + prompt.ring_extra) * 2]u8;
+    var live: Image = @splat(0);
+    var rings = [_]u64{@intFromPtr(&live)};
+    m.rings = &rings;
+    var images: [5]Image = undefined;
+    m.tail = .{ .enabled = true, .snapshots = @intFromPtr(&images), .stride = @sizeOf(Image) };
+    try m.tail.begin(m, 77);
+    for (0..4) |i| {
+        try m.tail.cursor.produce(i * 4096);
+        const index = 1 + 2 * (i % 2);
+        @memset(&images[index], @intCast(2 * i + 1));
+        @memset(&images[index + 1], @intCast(2 * i + 2));
+        live = images[index + 1];
+        if (i == 0) continue;
+        try m.tail.commit(m, (i - 1) * 4096);
+        for (0..2) |half| {
+            var kept: Image = undefined;
+            try m.saveAt(0, @intFromPtr(&kept), (i - 1) * 4096 + (half + 1) * 2048);
+            try std.testing.expect(std.mem.allEqual(u8, &kept, @intCast(2 * i - 1 + half)));
+        }
+    }
+    try m.tail.rewind(m, 3 * 4096);
+    try std.testing.expect(std.mem.allEqual(u8, &live, 6));
 }
 
 test "JM prefetch follows off-grid resume, cache cut, final tail and pause" {

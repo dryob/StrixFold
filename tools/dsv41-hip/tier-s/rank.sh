@@ -74,6 +74,11 @@ if [ -s "$here/graphs-max" ]; then gm=$(tr -cd 0-9 < "$here/graphs-max" | head -
 if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -c 5); [ -n "$kg" ] && extra+=(TF_DS_KEEP_GRAIN="$kg"); fi
 [ -e "$here/inline-keep" ] && extra+=(TF_DS_INLINE_KEEP=1)
 [ -e "$here/zip-tail-trace" ] && extra+=(TF_DS_ZIP_TAIL_TRACE=1)
+# Both ranks opt in. Only rank 0 connects to the separately isolated worker.
+if [[ -e "$here/tail-live" ]]; then
+  extra+=(TF_DS_TAIL_LIVE=1)
+  [[ $RANK != 0 ]] || extra+=(TF_DS_TAIL_SOCKET="$here/p14/tail.sock")
+fi
 [ -e "$here/prefill-wide" ] && extra+=(TF_DS_PREFILL_WIDE=1)
 # JM prefill: isolated staged launchers only; individual switches also work via extra.
 for jm in DENSE MOE ROT HC INDEX FADV PREFETCH; do
