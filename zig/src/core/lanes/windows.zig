@@ -32,6 +32,14 @@ pub const Plan = struct {
     pub fn count(p: Plan) usize {
         return p.held + p.tokens.len;
     }
+
+    /// Only the final, verified window spends a round. Lookahead and plans dropped before verify do not count as copies.
+    pub fn accountCopy(p: Plan) void {
+        if (!p.stream.drafts) return;
+        const pr = p.stream.proposer orelse return;
+        const copied = if (p.kind != .copy) 0 else if (p.branch_from == 0) p.count() else @min(p.count(), p.branch_from - 1);
+        pr.planned(copied);
+    }
 };
 
 /// Forced tokens first, then a copied continuation, then the head's drafts (Python `_plan_window`).

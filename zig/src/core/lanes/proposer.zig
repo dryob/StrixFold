@@ -11,6 +11,7 @@ pub const Proposer = struct {
         propose: *const fn (ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32,
         last_match: *const fn (ptr: *anyopaque) i64,
         observe: ?*const fn (ptr: *anyopaque, proposed: i64, accepted: i64) void = null,
+        planned: ?*const fn (ptr: *anyopaque, copied: usize) void = null,
     };
 
     /// Tokens valid until the next `propose`.
@@ -20,6 +21,11 @@ pub const Proposer = struct {
 
     pub fn lastMatch(p: Proposer) i64 {
         return p.vtable.last_match(p.ptr);
+    }
+
+    /// One dispatched decode window, before its outcome can arm a new silence period.
+    pub fn planned(p: Proposer, copied: usize) void {
+        if (p.vtable.planned) |f| f(p.ptr, copied);
     }
 
     pub fn observe(p: Proposer, proposed: i64, accepted: i64) void {
@@ -41,6 +47,7 @@ pub const Params = struct {
     /// engine's enter_match: a shorter copy is not taken anyway); null: the context alone.
     corpus: ?*const Corpus = null,
     corpus_below: i64 = 8,
+    copy_proposer_fixes: bool = false, // usable matches and per-window accounting, rather than per-query
 };
 
 /// Recent requests' generated tokens, a second place a copy may come from (LaneHost.corpus; the native host sizes it
@@ -56,6 +63,7 @@ pub const Corpus = struct {
     scan: usize = 4000, // the most recent occurrences of an n-gram a lookup compares
     toks: std.ArrayList(u32) = .empty,
     index: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
+    reply_ends: ?std.ArrayList(usize) = null, // separator offsets, only indexed for the ranked lookup
 
     /// Between two outputs (no token id: the vocabularies are far below it), so no n-gram or copy spans two.
     pub const separator: u32 = 0xFFFF_FFFF;
@@ -64,13 +72,21 @@ pub const Corpus = struct {
         return .{ .gpa = gpa, .cap = @max(cap, 1024) };
     }
 
+    pub fn initRanked(gpa: Allocator, cap: usize) Corpus {
+        var c = init(gpa, cap);
+        c.reply_ends = .empty;
+        return c;
+    }
+
     pub fn deinit(c: *Corpus) void {
         c.clearIndex();
+        if (c.reply_ends) |*ends| ends.deinit(c.gpa);
         c.index.deinit(c.gpa);
         c.toks.deinit(c.gpa);
     }
 
     fn clearIndex(c: *Corpus) void {
+        if (c.reply_ends) |*ends| ends.clearRetainingCapacity();
         var it = c.index.valueIterator();
         while (it.next()) |list| list.deinit(c.gpa);
         c.index.clearRetainingCapacity();
@@ -87,6 +103,9 @@ pub const Corpus = struct {
     fn indexFrom(c: *Corpus, from: usize) !void {
         var end = @max(from, c.ngram);
         while (end <= c.toks.items.len) : (end += 1) {
+            if (c.reply_ends) |*ends| {
+                if (c.toks.items[end - 1] == separator) try ends.append(c.gpa, end - 1);
+            }
             const key = c.keyEnding(c.toks.items, end) orelse continue;
             const got = try c.index.getOrPut(c.gpa, key);
             if (!got.found_existing) got.value_ptr.* = .empty;
@@ -115,14 +134,17 @@ pub const Corpus = struct {
 
     /// The longest backward match of `context`'s tail (at most `max_extension`) among the `scan` most recent occurrences
     /// of its last n-gram, and its continuation (to `max_draft` tokens, never past a separator) into `out`.
+    /// Ranked corpora skip unusable tails; match ties favor the full in-reply continuation, then recency.
     pub fn lookup(c: *const Corpus, context: []const u32, max_draft: usize, max_extension: i64, out: *std.ArrayList(u32), gpa: Allocator) !i64 {
         const n = c.ngram;
-        if (context.len < n or max_draft == 0) return 0;
+        const reply_ends = if (c.reply_ends) |ends| ends.items else null;
+        if (context.len < n or max_draft < @as(usize, if (reply_ends != null) 2 else 1)) return 0;
         var key: Key = @splat(0xFFFF_FFFF);
         @memcpy(key[0..n], context[context.len - n ..]);
         const positions = (c.index.get(key) orelse return 0).items;
         const t = c.toks.items;
         var best_end: usize = 0;
+        var best_remaining: usize = 0;
         var best_len: i64 = 0;
         var i = positions.len;
         var seen: usize = 0;
@@ -135,11 +157,20 @@ pub const Corpus = struct {
                 const a = t[end - 1 - @as(usize, @intCast(k))];
                 if (a == separator or a != context[context.len - 1 - @as(usize, @intCast(k))]) break;
             }
-            if (k > best_len) {
-                best_len = k;
-                best_end = end;
-                if (k >= max_extension) break;
-            }
+            if (k < best_len or k == 0) continue;
+            if (reply_ends) |ends| {
+                const j = std.sort.lowerBound(usize, ends, end, struct {
+                    fn order(a: usize, b: usize) std.math.Order {
+                        return std.math.order(a, b);
+                    }
+                }.order);
+                const remaining = (if (j < ends.len) ends[j] else t.len) - end;
+                if (remaining < 2 or (k == best_len and remaining <= best_remaining)) continue;
+                best_remaining = remaining;
+            } else if (k == best_len) continue;
+            best_len = k;
+            best_end = end;
+            if (reply_ends == null and k >= max_extension) break;
         }
         if (best_len == 0) return 0;
         var j = best_end;
@@ -166,6 +197,7 @@ pub const SuffixLookup = struct {
     silenced_rounds: i64 = 0,
     last_match: i64 = 0,
     last_confident: bool = false,
+    last_corpus: bool = false,
 
     pub fn init(gpa: Allocator, params: Params) !SuffixLookup {
         if (params.ngram < 1 or params.ngram > max_ngram) return error.BadNgram;
@@ -186,7 +218,7 @@ pub const SuffixLookup = struct {
         return .{ .ptr = s, .vtable = &vtable };
     }
 
-    pub const vtable: Proposer.VTable = .{ .propose = proposeFn, .last_match = lastMatchFn, .observe = observeFn };
+    pub const vtable: Proposer.VTable = .{ .propose = proposeFn, .last_match = lastMatchFn, .observe = observeFn, .planned = plannedFn };
 
     fn proposeFn(ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32 {
         const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
@@ -201,6 +233,22 @@ pub const SuffixLookup = struct {
     fn observeFn(ptr: *anyopaque, proposed: i64, accepted: i64) void {
         const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
         s.observe(proposed, accepted) catch {};
+    }
+
+    fn plannedFn(ptr: *anyopaque, copied: usize) void {
+        const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
+        if (!s.params.copy_proposer_fixes) return;
+        if (s.silent_for > 0) {
+            s.silent_for -= 1;
+            s.silenced_rounds += 1;
+        }
+        if (copied > 0) s.countProposal(copied);
+    }
+
+    fn countProposal(s: *SuffixLookup, copied: usize) void {
+        s.proposals += 1;
+        if (s.last_corpus) s.corpus_proposals += 1;
+        s.proposed_tokens += @intCast(copied);
     }
 
     fn clearIndex(s: *SuffixLookup) void {
@@ -243,10 +291,15 @@ pub const SuffixLookup = struct {
     pub fn propose(s: *SuffixLookup, context: []const u32, max_draft: i64) ![]const u32 {
         const n = s.params.ngram;
         s.out.clearRetainingCapacity();
-        if (max_draft <= 0 or context.len < n + 1) return s.out.items;
+        s.last_corpus = false;
+        const fixed = s.params.copy_proposer_fixes;
+        const min_draft: i64 = if (fixed) 2 else 1;
+        if (max_draft < min_draft or context.len < n + 1) return s.out.items;
         if (s.silent_for > 0) {
-            s.silent_for -= 1;
-            s.silenced_rounds += 1;
+            if (!fixed) {
+                s.silent_for -= 1;
+                s.silenced_rounds += 1;
+            }
             return s.out.items;
         }
         // the context changed underneath the index (a new request): rebuild it
@@ -267,7 +320,7 @@ pub const SuffixLookup = struct {
         while (i > 0) {
             i -= 1;
             const end = positions[i] + 1;
-            if (end >= context.len) continue;
+            if (end >= context.len or context.len - end < min_draft) continue;
             const length = s.matchLength(context, end);
             if (length > best_len) {
                 best_len = length;
@@ -283,9 +336,8 @@ pub const SuffixLookup = struct {
             if (got > best_len and got >= s.params.min_match and s.out.items.len > 0) {
                 s.last_match = got;
                 s.last_confident = got >= s.params.confident_match;
-                s.proposals += 1;
-                s.corpus_proposals += 1;
-                s.proposed_tokens += @intCast(s.out.items.len);
+                s.last_corpus = true;
+                if (!fixed) s.countProposal(s.out.items.len);
                 return s.out.items;
             }
             s.out.clearRetainingCapacity();
@@ -295,10 +347,7 @@ pub const SuffixLookup = struct {
         const from: usize = @intCast(best_end);
         const to = @min(context.len, from + @as(usize, @intCast(max_draft)));
         try s.out.appendSlice(s.gpa, context[from..to]);
-        if (s.out.items.len > 0) {
-            s.proposals += 1;
-            s.proposed_tokens += @intCast(s.out.items.len);
-        }
+        if (!fixed and s.out.items.len > 0) s.countProposal(s.out.items.len);
         return s.out.items;
     }
 

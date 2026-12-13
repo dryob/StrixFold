@@ -593,6 +593,74 @@ test "copy_no_head off (the default) and on give the same replies" {
     }
 }
 
+fn runProposerFixes(fixed: bool, drafts: bool, shared: bool) ![]u32 {
+    const prompt: [8]u32 = @splat(7);
+    const pattern = [_]u32{ 7, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 };
+    const Corpus = @import("proposer.zig").Corpus;
+    var corpus = if (fixed) Corpus.initRanked(gpa, 1024) else Corpus.init(gpa, 1024);
+    defer corpus.deinit();
+    try corpus.add(&.{ 9, 7, 7, 7, 7, 7, 7, 7, 40, 41, 42, 43, 44, 45, 46 }); // shorter match, longer continuation
+    try corpus.add(&(prompt ++ [_]u32{ 60, 61, 62, 65, 66, 67 })); // older exact tie
+    try corpus.add(&(prompt ++ [_]u32{ 20, 21, 22, 55, 56, 57 })); // correct first copy, then a miss
+    try corpus.add(&(prompt ++ [_]u32{ 80, 81 })); // usable but shorter, even with a two-token draft cap
+    try corpus.add(&(prompt ++ [_]u32{ 7, 70 })); // longer match, one token left
+    try corpus.add(&(prompt ++ [_]u32{7})); // longer match, no continuation
+    var cfg = try servedModel();
+    defer cfg.deinit(gpa);
+    cfg.first_copy = 2;
+    cfg.max_copy = 2;
+    cfg.copy_no_head = true;
+    cfg.speculate_early = !shared;
+    var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = prompt.len, .pattern = &pattern };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var proposer = try SuffixLookup.init(gpa, .{ .corpus = &corpus, .copy_proposer_fixes = fixed, .window = 1, .silence_rounds = 2 });
+    defer proposer.deinit();
+    var a = try sm.Stream.init(gpa, .{ .id = "a", .prompt = &prompt, .max_new = pattern.len, .drafts = drafts, .proposer = if (drafts) proposer.proposer() else null });
+    defer a.deinit(gpa);
+    var b = try sm.Stream.init(gpa, .{ .id = "b", .prompt = &prompt, .max_new = pattern.len, .drafts = false });
+    defer b.deinit(gpa);
+    try engine.addStream(&a);
+    if (shared) try engine.addStream(&b);
+    try engine.step();
+    if (fixed) {
+        try std.testing.expectEqual(@as(i64, 1), proposer.corpus_proposals);
+        try std.testing.expectEqual(@as(i64, 2), proposer.accepted_tokens);
+    }
+    try engine.step();
+    if (fixed) {
+        try std.testing.expectEqual(@as(i64, 2), proposer.corpus_proposals);
+        try std.testing.expectEqual(@as(i64, 4), proposer.judged_tokens);
+        try std.testing.expectEqual(@as(i64, 2), proposer.silent_for); // next-depth probes did not spend it
+        try std.testing.expectEqual(@as(i64, 0), proposer.silenced_rounds);
+        target.fail_round.store(true, .release);
+        try std.testing.expectError(error.RoundFailed, engine.step());
+        try std.testing.expectEqual(@as(i64, 2), proposer.silent_for);
+        try engine.step();
+        try std.testing.expectEqual(@as(i64, 1), proposer.silent_for);
+        try engine.step();
+        try std.testing.expectEqual(@as(i64, 0), proposer.silent_for);
+        try std.testing.expectEqual(@as(i64, 2), proposer.silenced_rounds);
+    }
+    while (engine.activeCount() > 0) try engine.step();
+    return gpa.dupe(u32, a.emitted());
+}
+
+test "copy proposer fixes preserve normal committed IDs after selected corpus hits and round-based silence" {
+    for ([_]bool{ false, true }) |shared| {
+        const normal = try runProposerFixes(false, false, shared);
+        defer gpa.free(normal);
+        const legacy = try runProposerFixes(false, true, shared);
+        defer gpa.free(legacy);
+        const candidate = try runProposerFixes(true, true, shared);
+        defer gpa.free(candidate);
+        try std.testing.expectEqualSlices(u32, normal, legacy);
+        try std.testing.expectEqualSlices(u32, normal, candidate);
+    }
+}
+
 const AdaptiveCase = struct {
     enabled: bool = true,
     drafts: bool = true,
