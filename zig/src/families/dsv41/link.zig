@@ -149,6 +149,52 @@ pub const Link = struct {
         return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
     }
 
+    /// One deadline for the whole frame, including its length prefix. Do not change the shared socket's timeouts.
+    pub fn recvWithin(l: Link, buf: []u8, timeout_ms: u32) ![]u8 {
+        const deadline = monotonicNs() + @as(u64, timeout_ms) * std.time.ns_per_ms;
+        var len: [4]u8 = undefined;
+        try l.transferWithin(.read, &len, deadline);
+        const n = std.mem.readInt(u32, &len, .little);
+        if (n > buf.len) return error.FrameTooLong;
+        try l.transferWithin(.read, buf[0..n], deadline);
+        return buf[0..n];
+    }
+
+    pub fn sendWithin(l: Link, bytes: []const u8, timeout_ms: u32) !void {
+        const deadline = monotonicNs() + @as(u64, timeout_ms) * std.time.ns_per_ms;
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(bytes.len), .little);
+        try l.transferWithin(.write, &len, deadline);
+        try l.transferWithin(.write, bytes, deadline);
+    }
+
+    fn transferWithin(l: Link, comptime dir: enum { read, write }, bytes: if (dir == .read) []u8 else []const u8, deadline: u64) !void {
+        var done: usize = 0;
+        while (done < bytes.len) {
+            if (monotonicNs() >= deadline) return error.Timeout;
+            const n = switch (dir) {
+                .read => c.recv(l.fd, bytes.ptr + done, bytes.len - done, c.MSG.DONTWAIT),
+                .write => c.send(l.fd, bytes.ptr + done, bytes.len - done, c.MSG.DONTWAIT | c.MSG.NOSIGNAL),
+            };
+            if (n > 0) {
+                done += @intCast(n);
+                continue;
+            }
+            if (n == 0) return error.PeerDown;
+            switch (c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => {},
+                else => return error.PeerDown,
+            }
+            const left = deadline -| monotonicNs();
+            if (left == 0) return error.Timeout;
+            const ms = 1 + (left - 1) / std.time.ns_per_ms;
+            var pfd = [1]c.pollfd{.{ .fd = l.fd, .events = if (dir == .read) c.POLL.IN else c.POLL.OUT, .revents = 0 }};
+            const ready = c.poll(&pfd, 1, @intCast(@min(ms, std.math.maxInt(c_int))));
+            if (ready < 0 and c.errno(ready) != .INTR) return error.PeerDown;
+        }
+    }
+
     /// The next frame into `buf` (a frame longer than `buf` is refused); its bytes.
     pub fn recv(l: Link, buf: []u8) ![]u8 {
         var len: [4]u8 = undefined;
