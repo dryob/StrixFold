@@ -634,10 +634,18 @@ struct Stats {
     Seg gpu[R][NS], other[R], rows_in[R], fine[R][3]; U64 gpu_n[R]{},places[R]{},bytes[R]{},fine_n[R]{};
     U64 hit[2*DS][R]{},miss_other[2]{},miss_cancel=0,arm_timeout=0;
     U64 bad=0,since=0,start=ns(); int rate_khz=1;
+    U64 finish_5_10ms[2]{},finish_gt10ms[2]{};
+    void count_slow_finish(int c, U64 elapsed_ns) {
+        if(elapsed_ns>10000000ULL)__atomic_fetch_add(&finish_gt10ms[c],1ULL,__ATOMIC_RELAXED);
+        else if(elapsed_ns>=5000000ULL)__atomic_fetch_add(&finish_5_10ms[c],1ULL,__ATOMIC_RELAXED);
+    }
     void print(const char* why) const {
         U64 n[2]={0,0};for(int c=0;c<2;++c)for(int r=0;r<R;++r)n[c]+=total[c][r].n;
         printf("STATS %s uptime_s=%.1f shared=%llu drafter=%llu bad=%llu (us; seen->done mean p50 p99 max | launch mean max | slept)\n",why,
                (ns()-start)/1e9,(unsigned long long)n[0],(unsigned long long)n[1],(unsigned long long)bad);
+        for(int c=0;c<2;++c)printf("STATS finish %s %s seen_to_done_5_10ms=%llu seen_to_done_gt10ms=%llu\n",why,c?"drafter":"shared",
+               (unsigned long long)__atomic_load_n(&finish_5_10ms[c],__ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&finish_gt10ms[c],__ATOMIC_RELAXED));
         for(int c=0;c<2;++c)for(int r=0;r<R;++r){
             const Hist& h=total[c][r];if(!h.n)continue;
             const Hist& q=pub[c][r];
@@ -695,6 +703,7 @@ void server(Mapping& m,Engine& e,int rate_khz){
     require(acquire(&m.cpu->done_seq)<=acquire(&m.cpu->req_seq),"invalid slab sequences");
     U64 last=acquire(&m.cpu->req_seq);
     release(&m.cpu->abi,abi);
+    release(&m.cpu->deadline_seq,U64(0));
     release(&m.cpu->heartbeat_ns,ns());
     release(&m.cpu->epoch,prev+1);
     release(&m.cpu->magic,magic);
@@ -744,6 +753,15 @@ void server(Mapping& m,Engine& e,int rate_khz){
         if(acquire(&e.arm->result)==1)head_took=true;else ++stats.miss_cancel;
         if(!head_took)armed_l=-1;
     };
+    // Retain the last publication until the next completion: a deadline can become visible after the helper
+    // has already seen done_seq. Poll once on the existing idle-heartbeat path too; no timer or wait to log it.
+    U64 reply_seq=0,reply_mono_ns=0,reply_seen_ns=0;
+    auto report_deadline_reply=[&](){
+        if(!reply_mono_ns||acquire(&m.cpu->deadline_seq)!=reply_seq)return;
+        fprintf(stderr,"r9700: deadline reply epoch=%u seq=%llu reply_observed_mono_ns=%llu helper_seen_to_reply_us=%.3f\n",
+                prev+1,(unsigned long long)reply_seq,(unsigned long long)reply_mono_ns,(reply_mono_ns-reply_seen_ns)/1e3);
+        reply_mono_ns=0; // once, even when offload remains tripped
+    };
     while(!stopping){
         const U64 until=ns()+1000000;
         U64 seq;
@@ -758,8 +776,8 @@ void server(Mapping& m,Engine& e,int rate_khz){
             }
             else for(int i=0;i<16;++i)_mm_pause();
         } while(ns()<until);
-        if(stopping){if(!head_took)disarm();break;}
-        if(seq<=last){release(&m.cpu->heartbeat_ns,ns());continue;}
+        if(stopping){if(!head_took)disarm();report_deadline_reply();break;}
+        if(seq<=last){release(&m.cpu->heartbeat_ns,ns());report_deadline_reply();continue;}
         const U64 seen=ns();
         uint32_t l=m.cpu->layer,r=m.cpu->rows;
         U64 launched=seen,published=0;
@@ -806,10 +824,15 @@ void server(Mapping& m,Engine& e,int rate_khz){
         if(good && l>=uint32_t(L))last_draft=last_active;
         const bool met_sleep=slept;slept=false;
         release(&m.cpu->heartbeat_ns,last_active);
+        report_deadline_reply(); // check a marker for the previous reply before replacing it
+        reply_seq=seq;
+        reply_mono_ns=good?published:last_active;reply_seen_ns=seen;
+        report_deadline_reply();
         // the counters: after the reply is published and its completion seen
         if(!good)++stats.bad;
         else {
             const int c=l>=uint32_t(L),k=r-1;
+            stats.count_slow_finish(c,last_active-seen);
             stats.total[c][k].add(last_active-seen);stats.launch[c][k].add(launched-seen);stats.slept[c][k]+=met_sleep;
             stats.pub[c][k].add(published-seen);stats.tail[c][k].add(last_active-published);
             if(c&&e.stamped){
