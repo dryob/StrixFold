@@ -73,6 +73,10 @@ test {
     _ = @import("native.zig");
     _ = @import("hipblas.zig");
     _ = @import("hip_load.zig");
+    _ = @import("decode_sweep.zig");
+    _ = @import("decode_sweep_test.zig");
+    _ = @import("strix_decode_attn_test.zig");
+    _ = @import("dense_verify_test.zig");
     _ = @import("r9700.zig");
     _ = @import("vision.zig");
     _ = @import("vit_hip.zig");

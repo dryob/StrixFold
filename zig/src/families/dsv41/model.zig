@@ -310,6 +310,9 @@ pub const Model = struct {
     pf: exl3_prefill.Kernels,
     lg: exl3_linear.Kernels,
     exk: exl3_experts.Kernels,
+    decode_sweep: ?@import("decode_sweep.zig").Plugin = null,
+    decode_attn: ?@import("strix_decode_attn.zig").Plugin = null,
+    dense_verify: ?@import("dense_verify.zig").Plugin = null,
     ops: ops_mod.Ops,
     ex: exact.Exact,
     rope_buf: gpu.DeviceBuffer,
@@ -934,12 +937,25 @@ pub const Model = struct {
         m.ids64 = try a.alloc(i64, exec_rows);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+        m.decode_sweep = null;
+        m.decode_attn = null;
+        m.dense_verify = null;
+        if (gpu.backend == .hip and o.rank == 1 and o.world == 2) {
+            m.decode_sweep = try @import("decode_sweep.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch, o.rank, o.world);
+            errdefer if (m.decode_sweep) |*p| p.module.unload();
+            if (m.aux.attn != null) m.decode_attn = try @import("strix_decode_attn.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch);
+            errdefer if (m.decode_attn) |*p| p.module.unload();
+            m.dense_verify = try @import("dense_verify.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch, o.rank, o.world);
+            m.eng.decode_sweep = if (m.decode_sweep) |*p| p else null;
+            m.eng.t.strix_decode_attn = if (m.decode_attn) |*p| p else null;
+            m.eng.dense_verify = if (m.dense_verify) |*p| p else null;
+        }
         return m;
     }
 
     pub fn close(m: *Model) void {
         m.joinAhead();
-        m.stream.synchronize() catch {};
+        const drained = if (m.stream.synchronize()) |_| true else |_| false;
         m.tail.client.close();
         m.zip_trace.flush();
         m.zip_trace.deinit();
@@ -950,6 +966,13 @@ pub const Model = struct {
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();
         if (m.pgraphs) |*g| g.deinit();
+        if (drained) {
+            if (m.decode_sweep) |*p| p.module.unload();
+            if (m.decode_attn) |*p| p.module.unload();
+            if (m.dense_verify) |*p| p.module.unload();
+        } else if (m.decode_sweep != null or m.decode_attn != null or m.dense_verify != null) {
+            std.log.warn("dsv41: retaining external decode modules after failed stream drain", .{});
+        }
         if (m.timer) |t| {
             t.deinit();
             m.gpa.destroy(t);

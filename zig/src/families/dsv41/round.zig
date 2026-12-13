@@ -678,7 +678,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             n += 1;
         }
         try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..n], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
-        try prompt.groupedRotated(e, ch, R, calls[0..n]);
+        try prompt.groupedRotatedVerify(e, ch, R, calls[0..n]);
     }
     // the prefetch: this layer's wo_a and wo_b behind q's linears
     {
@@ -793,6 +793,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     // rot_attn: the merge applies the inverse RoPE and writes wo_a's rotated input rows; wo_ab with its fold
     const gk = lay.wo_a[0].k;
     try tri_attn.sparseAttn(t, .{
+        .target_decode = true,
         .q = rd.q,
         .out = rd.o,
         .rows = R,
@@ -829,7 +830,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         col += wo.n;
         off += R * wo.k;
     }
-    try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
+    try prompt.groupedRotatedVerify(e, ch, R, calls[0..lay.groups]);
     try rd.mark(e, .a_woa);
     if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
     try rd.mark(e, .a_x);
@@ -837,7 +838,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
     } else {
         var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
-        try prompt.groupedRotated(e, ch, R, &cb_call);
+        try prompt.groupedRotatedVerify(e, ch, R, &cb_call);
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
@@ -868,7 +869,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
+        try exl3_experts.decodeWithSweep(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep);
     } else if (lay.shared_fused) {
         // an edited block's shared expert in the table: every slot through it, the shared slot's weight 0 (the routed
         // slots' sum, the same fma chain), then its output rows (the scratch's y, the last slot of each row) edited
@@ -876,7 +877,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         if (two2d(e) != null or rd.mw_z == 0) return error.NotPortedYet;
         const ed = lay.shared.?.edit orelse return error.SharedDownNotEdited;
         try e.ops.copyRows(e.s, rd.mw, sl * 4, rd.mw_z, sl * 4, (sl - 1) * 4, R);
-        try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw_z, rd.moeOut(e), R, c.swiglu_limit);
+        try exl3_experts.decodeWithSweep(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw_z, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep);
         try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.xsd.y + (sl - 1) * c.hidden * 4, sl * c.hidden, rd.moeOut(e), c.hidden, c.hidden, R, true);
     } else if (lay.shared) |sh| {
         // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
@@ -884,7 +885,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
+        try exl3_experts.decodeWithSweep(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep);
         if (!skip) try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
     } else if (two2d(e)) |tw| {
         // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
@@ -893,7 +894,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
+    } else try exl3_experts.decodeWithSweep(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep);
     if (r9) |r| try r.awaitAdd(e.s, rd.moeOut(e), R);
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
