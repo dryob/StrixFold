@@ -43,6 +43,9 @@ struct Client {
         check(fd >= 0 && ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
               ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0 &&
               ::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "connect");
+        uint8_t hello[8];
+        read(hello, sizeof(hello));
+        check(!std::memcmp(hello, "TFP14UP2", 8), "boot acknowledgement");
     }
     ~Client() { ::close(fd); }
     void send(const void* p, size_t size) const {
@@ -74,7 +77,7 @@ Header request(uint64_t gen, uint64_t id, uint64_t start = 0,
                uint64_t slot = 0x2827262524232221, uint64_t base = 0x3837363534333231,
                uint64_t count = 4096) {
     Header h{};
-    std::memcpy(h.data(), "TFP14IN1", 8);
+    std::memcpy(h.data(), "TFP14IN2", 8);
     size_t k = 8;
     for (auto value : {gen, id, slot, base, start, count})
         for (unsigned shift = 0; shift < 64; shift += 8) h[k++] = value >> shift;
@@ -111,7 +114,7 @@ void half(const Client& c, unsigned i, uint32_t first_index) {
 }
 
 void reply_header(const Client& c, Header expected) {
-    std::memcpy(expected.data(), "TFP14OK1", 8);
+    std::memcpy(expected.data(), "TFP14OK2", 8);
     Header actual;
     c.read(actual.data(), actual.size());
     check(actual == expected, "stale or malformed reply identity");
@@ -167,6 +170,34 @@ struct Backend {
     }
 };
 
+// A reconnect must never start a second request on the same helper mappings.
+void boot_restart() {
+    SocketPath path;
+    Backend b;
+    {
+        p14::Server server(b, path.path.c_str(), 8192);
+        { Client rank(path.path); header(rank, request(9, 1)); half(rank, 0, UINT32_MAX); b.await({"reset", "A", "compute0"}); }
+        b.await({"reset", "A", "compute0", "drain"});
+        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un addr{}; addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, path.path.c_str(), path.path.size()+1);
+        const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        ::close(fd);
+        check(rc != 0, "old helper accepted rank reconnect");
+        const auto until = std::chrono::steady_clock::now()+5s;
+        while (!server.ended() && std::chrono::steady_clock::now()<until) std::this_thread::yield();
+        check(server.ended(), "decode owner not told to exit");
+    }
+    Backend fresh;
+    p14::Server server(fresh, path.path.c_str(), 8192);
+    Client rank(path.path);
+    for (uint64_t gen : {1,2}) {
+        const auto frame = request(gen, 1);
+        header(rank, frame); half(rank, 0, UINT32_MAX); half(rank, 1, 1023); reply(rank, frame, 0);
+    }
+    fresh.await({"reset", "A", "compute0", "B", "compute2048", "0", "reset", "A", "compute0", "B", "compute2048", "0"});
+}
+
 void ordering() {
     SocketPath path;
     Backend b;
@@ -193,10 +224,10 @@ void ordering() {
 void reject_bad_identities() {
     SocketPath path;
     Backend b;
-    p14::Server server(b, path.path.c_str(), 8192);
     auto bad_magic = request(100, 8);
     bad_magic[0] = 'X';
     for (const auto h : {bad_magic, request(100, 8, 0, 0, 0, 4095), request(100, 8, 4096)}) {
+        p14::Server server(b, path.path.c_str(), 8192);
         Client c(path.path);
         header(c, h);
         c.closed_without_reply();
@@ -205,6 +236,7 @@ void reject_bad_identities() {
                               request(102, 9, 4096, 0), request(103, 9, 4096, 0x2827262524232221, 0),
                               request(104, 9, 0), request(105, 0, 4096)};
     for (unsigned i = 0; i < bad_next.size(); ++i) {
+        p14::Server server(b, path.path.c_str(), 8192);
         Client c(path.path);
         const auto good = request(100 + i, i == 5 ? UINT64_MAX : 8);
         header(c, good);
@@ -219,18 +251,20 @@ void reject_bad_identities() {
 void recover_failed_batches() {
     SocketPath path;
     Backend b;
-    p14::Server server(b, path.path.c_str(), 4096);
-    { // A partial header does not retire a generation.
+    { // Every disconnect requires another helper, including a partial header.
+        p14::Server server(b, path.path.c_str(), 4096);
         Client c(path.path);
         c.send(request(9, 0).data(), 51);
     }
     {
+        p14::Server server(b, path.path.c_str(), 4096);
         Client c(path.path);
         header(c, request(0, 0));
         half(c, 0, 0); // Future key in A: no uploads.
         c.closed_without_reply();
     }
     {
+        p14::Server server(b, path.path.c_str(), 4096);
         Client c(path.path);
         header(c, request(1, 0));
         half(c, 0, UINT32_MAX);
@@ -238,12 +272,9 @@ void recover_failed_batches() {
         c.send("partial B", 9);
     }
     b.await({"reset", "A", "compute0", "drain"});
-    for (auto stale : {0, 1}) {
-        Client c(path.path);
-        header(c, request(stale, 0));
-        c.closed_without_reply();
-    }
+
     {
+        p14::Server server(b, path.path.c_str(), 4096);
         Client c(path.path);
         header(c, request(2, 0));
         half(c, 0, UINT32_MAX);
@@ -251,6 +282,7 @@ void recover_failed_batches() {
         c.closed_without_reply();
     }
     {
+        p14::Server server(b, path.path.c_str(), 4096);
         Client c(path.path);
         const auto h = request(3, 0);
         header(c, h);
@@ -323,12 +355,13 @@ void backend_failure() {
 
 int main() {
     try {
+        boot_restart();
         ordering();
         reject_bad_identities();
         recover_failed_batches();
         shutdown_and_ownership();
         backend_failure();
-        std::puts("P14 AF_UNIX integration tests passed (5 scenarios)");
+        std::puts("P14 AF_UNIX integration tests passed (6 scenarios)");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "P14 test: %s\n", e.what());
         return 1;

@@ -550,6 +550,11 @@ pub const Model = struct {
         m.tail.enabled = if (std.c.getenv("TF_DS_TAIL_LIVE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         if (m.tail.enabled and (gpu.backend != .hip or o.world != 2 or exec_rows != 4096 or keep_grain != 256 or o.open_coll == null or
             std.c.getenv("TF_DS_TAIL_CAPTURE") != null or std.c.getenv("TF_DS_ZIP_TAIL_TRACE") != null)) return error.BadSetting;
+        if (m.tail.enabled and o.rank == 0) {
+            const socket = std.c.getenv("TF_DS_TAIL_SOCKET") orelse return error.BadSetting;
+            try m.tail.client.claim(std.mem.span(socket));
+        }
+        errdefer m.tail.client.close();
         m.tail_dump = if (gpu.backend == .hip and o.rank == 0 and exec_rows == 4096)
             (if (std.c.getenv("TF_DS_TAIL_CAPTURE")) |v| std.mem.span(v) else null) else null;
         m.tail_next = null;
@@ -612,11 +617,11 @@ pub const Model = struct {
             var plan: [512]u8 = undefined;
             var id = try m.identity(o, &plan);
             // Never seed the ordinary disk namespace with experimental tail state.
-            m.plan_text = if (m.tail.enabled) try std.fmt.allocPrint(a, "{s} r9_tail_v1=1", .{id.plan}) else try a.dupe(u8, id.plan);
+            m.plan_text = if (m.tail.enabled) try std.fmt.allocPrint(a, "{s} r9_tail_v2=1", .{id.plan}) else try a.dupe(u8, id.plan);
             // Refuse mixed binaries at the identity handshake; the startup frame does not change the disk plan.
             const ready_flag = " engram_startup=1";
             const keep_flag = " inline_keep=1"; // snap_save also carries the absolute cut; disk layout unchanged
-            const tail_flag = " r9_tail_v1=1";
+            const tail_flag = " r9_tail_v2=1";
             var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len]u8 = undefined;
             id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "" });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
@@ -935,6 +940,7 @@ pub const Model = struct {
     pub fn close(m: *Model) void {
         m.joinAhead();
         m.stream.synchronize() catch {};
+        m.tail.client.close();
         m.zip_trace.flush();
         m.zip_trace.deinit();
         if (m.eh) |*eh| if (eh.prefetch) |ring| ring.deinit();

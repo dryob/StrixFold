@@ -781,7 +781,9 @@ void server(Mapping& m,Engine& e,int rate_khz,const char* kit){
                 prev+1,(unsigned long long)reply_seq,(unsigned long long)reply_mono_ns,(reply_mono_ns-reply_seen_ns)/1e3);
         reply_mono_ns=0; // once, even when offload remains tripped
     };
-    while(!stopping){
+    // Only the main thread retires the engine: cancel the armed head, join
+    // IPC, then destroy pinned slots, captured graphs and the registered slab.
+    while(!stopping && !(listener && listener->ended())){
         const U64 until=ns()+1000000;
         U64 seq;
         do {
@@ -795,7 +797,7 @@ void server(Mapping& m,Engine& e,int rate_khz,const char* kit){
             }
             else for(int i=0;i<16;++i)_mm_pause();
         } while(ns()<until);
-        if(stopping){if(!head_took)disarm();report_deadline_reply();break;}
+        if(stopping || (listener && listener->ended())){if(!head_took)disarm();report_deadline_reply();break;}
         if(seq<=last){release(&m.cpu->heartbeat_ns,ns());report_deadline_reply();continue;}
         const U64 seen=ns();
         uint32_t l=m.cpu->layer,r=m.cpu->rows;

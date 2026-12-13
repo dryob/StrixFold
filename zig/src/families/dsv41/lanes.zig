@@ -819,12 +819,68 @@ const Fill = struct {
     start: usize,
     keyed: bool, // its states are kept: a text prompt, or one with images and the host's key for them
     head: bool = false,
+    // A paused cold pass owns the card history, unlike a prefix cache hit.
+    tail_generation: ?u64 = null,
     paused: bool = false,
     cut: bool = false, // it cut in on a paused pass: it reads whole and leaves sf-disk's pass to that one
     away: bool = false, // a cut-in ran since its last chunk: rank 1 hears fill_resume before its next
     gone: bool = false, // released while a cut-in read: it ends when that pass does
     spans: []Span = &.{}, // its image spans past the resume (gpa's; closeFill frees them), set again after a cut-in
+
+    fn canPipeline(f: *const Fill, at: usize, first: usize, expired: bool) bool {
+        if (!expired or at == first) return true;
+        const hook = f.s.cancel_check orelse return false;
+        const idle = hook.idle orelse return false;
+        return idle(hook.ptr);
+    }
+
+    fn onCard(f: *const Fill) bool {
+        return (f.start == 0 or f.tail_generation != null) and f.replay >= 2 * tail.batch and
+            tail.eligible(f.start, f.replay, tail.batch, f.cut, f.s.images.len != 0);
+    }
 };
+
+test "tail live cold pass stays on card across one-batch slices, never admits a cache resume" {
+    var s: lanes.Stream = undefined;
+    s.images = &.{};
+    const Load = struct {
+        fn idle(ptr: *anyopaque) bool {
+            return @as(*bool, @ptrCast(ptr)).*;
+        }
+        fn cancelled(_: *anyopaque) bool {
+            return false;
+        }
+        pub fn snapCopy(_: *@This(), _: usize, _: u64, _: bool) !void {}
+        fill_slot: usize = 2,
+    };
+    var free = false;
+    s.cancel_check = .{ .ptr = &free, .check = Load.cancelled, .idle = Load.idle };
+    var host: Load = .{};
+    var counts: [4]usize = @splat(0);
+    for ([_]usize{ 20000, 20696, 75087, 159997 }, 0..) |len, i| {
+        var f: Fill = .{ .s = &s, .slot = 2, .base = 8192, .len = len, .replay = len - 128, .last_end = 0, .start = 0, .keyed = false };
+        var t: tail.State = .{ .enabled = true };
+        while (f.onCard()) {
+            const first = f.start;
+            if (first == 0) f.tail_generation = 77;
+            try t.beginSlice(&host, 77 + counts[i], first);
+            try std.testing.expect(f.canPipeline(t.cursor.produced, first, true));
+            try t.cursor.produce(first);
+            free = true;
+            try std.testing.expect(f.canPipeline(t.cursor.produced, first, true));
+            free = false;
+            try std.testing.expect(!f.canPipeline(t.cursor.produced, first, true));
+            try t.cursor.retire(first);
+            f.start = t.cursor.committed;
+            f.paused = true;
+            counts[i] += 1;
+        }
+        f.tail_generation = null;
+        f.start = tail.batch;
+        try std.testing.expect(!f.onCard());
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 4, 5, 18, 39 }, &counts);
+}
 
 /// The picture tokens of a pass's spans at or after `at`, and whether `at` lies inside a span (the cut-in's line).
 fn imageAhead(spans: []const Span, at: usize) struct { tokens: usize, mid: bool } {
@@ -1269,11 +1325,13 @@ pub const Lanes = struct {
         const seq = &self.seqs[f.slot];
         const len = f.len;
         const t0 = m.now();
-        // Open once per cold pass. If the helper is absent the ordinary path
-        // sees the original cursor and neither rank changes the gather schedule.
-        if (m.tail.enabled and self.peer != null and f.start == 0 and f.replay >= 2 * tail.batch and !f.cut and s.images.len == 0 and m.ptimer == null) {
+        // One boot connection, one generation per cold pass. Resume only this
+        // pass's acknowledged prefix, never a warm hit at the same position.
+        if (m.tail.enabled and self.peer != null and f.onCard() and m.ptimer == null) {
+            if (f.away) try self.fillResume();
+            const before = f.start;
             try self.tailPrefix(f, t0, budget_ns);
-            if (f.start > 0 and m.now() - t0 >= budget_ns) {
+            if (f.start > before and m.now() - t0 >= budget_ns) {
                 m.joinAhead();
                 try m.stream.synchronize();
                 try self.send(.fill_pause);
@@ -1329,35 +1387,31 @@ pub const Lanes = struct {
     }
 
     fn tailPrefix(self: *Lanes, f: *Fill, t0: u64, budget: u64) !void {
-        const path = std.c.getenv("TF_DS_TAIL_SOCKET") orelse {
-            std.log.warn("tail socket unset; using TP2", .{});
-            return;
-        };
-        var client: ipc.Client = .{};
-        defer client.close();
-        var exchange: ipc.Exchange = .{};
-        defer exchange.deinit();
-        client.connect(std.mem.span(path)) catch |err| {
-            std.log.warn("tail connect: {s}; using TP2", .{@errorName(err)});
-            return;
-        };
         const m = self.m;
         const t = &m.tail;
-        try t.begin(m, self.step);
+        if (t.client.fd < 0) return error.PeerDown;
+        const first = f.start;
+        if (first == 0) f.tail_generation = self.step;
+        // The previous slice drained all replies. Both ranks seed a fresh
+        // rollback image from that same committed slot after any cut-in.
+        try t.beginSlice(m, self.step, first);
         defer t.cursor = .{};
-        var ticket = ipc.Ticket{ .generation = m.now(), .request_id = t.request, .slot = f.slot, .base = f.base, .start = 0 };
+        var exchange: ipc.Exchange = .{};
+        defer exchange.deinit();
+        var ticket = ipc.Ticket{ .generation = f.tail_generation.?, .request_id = 0, .slot = f.slot, .base = f.base, .start = first };
         const seq = self.seqs[f.slot].items;
         while (true) {
             const at = t.cursor.produced;
             const cancelled = f.s.isCancelled();
-            const more = !cancelled and (at == 0 or m.now() - t0 < budget) and
-                tail.eligible(at, f.replay, model.chunkLen(at, f.len, f.replay), f.cut, f.s.images.len > 0);
+            const more = !cancelled and tail.eligible(at, f.replay, model.chunkLen(at, f.len, f.replay), f.cut, f.s.images.len > 0) and
+                f.canPipeline(at, first, m.now() - t0 >= budget);
             const pending = at > t.cursor.committed;
             if (more) {
                 const cf = ChunkFrame{ .start = at, .n = tail.batch, .replay = f.replay, .pre_read = m.preRead(at, tail.batch) };
                 if (!try self.begin(.tail_prefix)) return error.PeerDown;
                 try cf.write(&self.wire, self.gpa);
                 try self.flush();
+                f.paused = false;
                 // Both ranks produce the next L0–17 before waiting for the card.
                 t.running = true;
                 defer t.running = false;
@@ -1388,13 +1442,13 @@ pub const Lanes = struct {
             if (cancelled) return error.Cancelled;
             if (!more) break;
             ticket.start = at;
-            ticket.request_id = t.request + at / tail.batch;
-            exchange.begin(&client, ticket, t.input[(at / tail.batch) % 2], t.result) catch |err| {
+            ticket.request_id = at / tail.batch;
+            exchange.begin(&t.client, ticket, t.input[(at / tail.batch) % 2], t.result) catch |err| {
                 std.log.warn("tail submit at {d}: {s}; rewind TP2", .{ at, @errorName(err) });
                 return self.rewindTail(f);
             };
         }
-        std.log.info("tail committed slot={d} rows={d}", .{ f.slot, f.start });
+        if (!f.onCard()) std.log.info("tail committed slot={d} rows={d}", .{ f.slot, f.start });
     }
 
     fn rewindTail(self: *Lanes, f: *Fill) !void {
@@ -1403,6 +1457,7 @@ pub const Lanes = struct {
         try self.wire.int(self.gpa, u64, m.tail.request);
         try self.wire.int(self.gpa, u64, f.start);
         try self.flush();
+        f.tail_generation = null;
         m.tail.rewind(m, f.start) catch return error.OutOfStep;
         HeadVerdict.recv(self.peer.?, self.step - 1, tail.timeout_ms) catch return error.OutOfStep;
     }
@@ -2771,9 +2826,13 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const f = try ChunkFrame.read(&r);
                 try r.end();
                 const t = &m.tail;
-                if (!t.enabled or passes.paused or f.replay > seqs[slot].items.len or f.start > f.replay or
+                if (!t.enabled or f.replay > seqs[slot].items.len or f.start > f.replay or
                     !tail.eligible(f.start, f.replay, f.n, false, m.ch.spans.len > 0)) return error.OutOfStep;
-                if (f.start == 0) try t.begin(m, step - 1);
+                if (passes.paused or f.start == 0) {
+                    if (passes.paused != (f.start != 0)) return error.OutOfStep;
+                    try t.beginSlice(m, step - 1, f.start);
+                    passes.paused = false;
+                }
                 if (!t.cursor.active or t.cursor.produced != f.start or t.slot != slot) return error.OutOfStep;
                 t.running = true;
                 defer t.running = false;

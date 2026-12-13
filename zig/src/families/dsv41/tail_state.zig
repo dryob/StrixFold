@@ -30,6 +30,7 @@ pub const Cursor = struct {
 
 pub const State = struct {
     enabled: bool = false,
+    client: @import("tail_ipc.zig").Client = .{},
     running: bool = false,
     cursor: Cursor = .{},
     slot: usize = 0,
@@ -54,8 +55,11 @@ pub const State = struct {
         return t.snapshots + (1 + 2 * ((start / batch) % 2) + i) * t.stride;
     }
     pub fn begin(t: *State, m: anytype, request: u64) !void {
-        if (!t.enabled) return error.OutOfStep;
-        t.cursor = .{ .active = true };
+        return t.beginSlice(m, request, 0);
+    }
+    pub fn beginSlice(t: *State, m: anytype, request: u64, committed: usize) !void {
+        if (!t.enabled or committed % batch != 0) return error.OutOfStep;
+        t.cursor = .{ .active = true, .produced = committed, .committed = committed };
         t.slot = m.fill_slot;
         t.request = request;
         try m.snapCopy(t.slot, t.snapshots, true);

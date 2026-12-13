@@ -126,7 +126,7 @@ class Server {
     detail::Fd wake_;
     std::atomic<bool> stop_{false};
     std::thread worker_;
-    std::optional<uint64_t> last_generation_;
+    std::atomic<bool> ended_{false};
 
     bool ready(int fd, short events) const {
         pollfd p[2]{{wake_.get(), POLLIN, 0}, {fd, events, 0}};
@@ -163,13 +163,18 @@ class Server {
         while (transfer<false>(fd, header.data(), header.size())) {
             const auto gen = detail::field(header, 8), id = detail::field(header, 16);
             const auto req_slot = detail::field(header, 24), req_base = detail::field(header, 32);
-            if (std::memcmp(header.data(), "TFP14IN1", 8) ||
+            // A fresh prompt, not a new rank. Reuse the connected boot owner
+            // only after the previous full response has left this FIFO.
+            if (!first && gen > generation && detail::field(header, 40) == 0) {
+                first = true;
+                start = 0;
+            }
+            if (std::memcmp(header.data(), "TFP14IN2", 8) ||
                 detail::field(header, 48) != batch_rows || detail::field(header, 40) != start ||
                 start > max_tokens_ - batch_rows)
                 return;
             if (first) {
-                if (last_generation_ && gen <= *last_generation_) return;
-                last_generation_ = generation = gen; // Retire at header admission, even on body failure.
+                generation = gen;
                 slot = req_slot;
                 base = req_base;
             } else if (gen != generation || req_slot != slot || req_base != base ||
@@ -190,7 +195,7 @@ class Server {
             backend_.finish(start);
             auto* output = backend_.output();
             // Echo every identity byte unchanged and publish nothing before both halves complete.
-            std::memcpy(header.data(), "TFP14OK1", 8);
+            std::memcpy(header.data(), "TFP14OK2", 8);
             if (!transfer<true>(fd, header.data(), header.size()) ||
                 !transfer<true>(fd, output, output_bytes))
                 return;
@@ -209,9 +214,13 @@ class Server {
                 std::perror("P14 accept");
                 break;
             }
+            // One accepted rank per helper process. A queued second connection
+            // cannot complete the boot handshake or touch this process's slab.
+            ::shutdown(listener_.fd(), SHUT_RDWR);
             bool needs_drain = false;
             try {
-                serve(peer.get(), needs_drain);
+                uint8_t hello[] = "TFP14UP2";
+                if (transfer<true>(peer.get(), hello, 8)) serve(peer.get(), needs_drain);
             } catch (...) {
                 std::fputs("P14: backend failed; closing connection\n", stderr);
             }
@@ -224,11 +233,14 @@ class Server {
                     break; // Never reuse buffers if quiescence cannot be established.
                 }
             }
+            break; // EOF, a protocol failure or shutdown retires all mappings.
         }
         ::shutdown(listener_.fd(), SHUT_RDWR);
+        ended_.store(true, std::memory_order_release);
     }
 
 public:
+    bool ended() const { return ended_.load(std::memory_order_acquire); }
     Server(Backend& backend, const char* unix_path, uint64_t max_tokens)
         : backend_(backend), max_tokens_(max_tokens) {
         if (max_tokens < batch_rows || max_tokens > (uint64_t{1} << 32))

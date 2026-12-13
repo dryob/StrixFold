@@ -2,15 +2,15 @@ const std = @import("std");
 const c = std.c;
 
 const count = 4096;
-const request_magic = "TFP14IN1";
-const response_magic = "TFP14OK1";
+const request_magic = "TFP14IN2";
+const response_magic = "TFP14OK2";
 const Header = [8 + 6 * @sizeOf(u64)]u8;
 
 pub const Ticket = struct { generation: u64, request_id: u64, slot: u64, base: u64, start: u64 };
 pub const input_bytes: usize = count * (40960 + 16 + 2048 + 144);
 pub const output_bytes: usize = count * 356 + 4 * 144 * 512 * 2;
 
-/// One stream per cold prompt. Owns the descriptor; do not copy or share an open client.
+/// One connection for the lifetime of rank 0. Owns the descriptor; do not copy or share an open client.
 pub const Client = struct {
     fd: c.fd_t = -1,
     pending: ?Ticket = null,
@@ -37,6 +37,16 @@ pub const Client = struct {
         }
         if (try monotonicNs() >= deadline) return error.Timeout;
         self.fd = fd;
+    }
+
+    /// Called once during Model.open, before registering the shared decode slab.
+    /// A second connect queued on the old socket cannot receive this admission.
+    pub fn claim(self: *Client, path: []const u8) !void {
+        try self.connect(path);
+        errdefer self.close();
+        var hello: [8]u8 = undefined;
+        try transfer(.read, self.fd, &hello, try self.operationDeadline());
+        if (!std.mem.eql(u8, &hello, "TFP14UP2")) return error.InvalidResponse;
     }
 
     pub fn submit(self: *Client, ticket: Ticket, input: []const u8) !void {
@@ -173,7 +183,7 @@ const test_ticket: Ticket = .{
 const test_fields = "\x01\x02\x03\x04\x05\x06\x07\x08" ++ "\x11\x12\x13\x14\x15\x16\x17\x18" ++
     "\x21\x22\x23\x24\x25\x26\x27\x28" ++ "\x31\x32\x33\x34\x35\x36\x37\x38" ++
     "\x41\x42\x43\x44\x45\x46\x47\x48" ++ "\x00\x10\x00\x00\x00\x00\x00\x00";
-const test_response = "TFP14OK1" ++ test_fields;
+const test_response = "TFP14OK2" ++ test_fields;
 
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 
@@ -198,7 +208,7 @@ const Fixture = struct {
     }
 
     fn exchange(self: *const Fixture) !void {
-        const request = "TFP14IN1" ++ test_fields;
+        const request = "TFP14IN2" ++ test_fields;
         var header: [request.len]u8 = undefined;
         try self.readExact(&header);
         try std.testing.expectEqualSlices(u8, request, &header);
