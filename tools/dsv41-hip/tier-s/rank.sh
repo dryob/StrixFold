@@ -21,9 +21,16 @@ case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; esac
 pd=$here/prefix-$MODE${R9_L2:+-l2$R9_L2}
 # this host's prompt-cache directory elsewhere (a roomier filesystem the container mounts): its parent's path in $here/prefix-root
 [ -s "$here/prefix-root" ] && pd=$(head -n 1 "$here/prefix-root")/prefix-$MODE${R9_L2:+-l2$R9_L2}
+# Fit a full 1024 x 5120 fp32 half on the two existing proxy threads.
+# Two slots rather than eight keep the mapped TX/RX slab at 80 MiB.
+slots=()
+if [ "$COLL_KIND" = proxy ] && [ -e "$here/prefill-bulk-proxy" ]; then
+  COLL_SLOT_KIB=20480
+  slots=(TF_COLL_SLOTS=2)
+fi
 serve_env
 serve_cmd
-extra=(TF_DS_R9700_PROBE="$here/skip" TF_DS_PROMPT_DISK_DIR="$pd")
+extra=(TF_DS_R9700_PROBE="$here/skip" TF_DS_PROMPT_DISK_DIR="$pd" "${slots[@]}")
 [ "$MODE" = fuse ] && extra+=(TF_DS_SHARED_FUSE=1)
 # the probe build's own kit (r9700.hip's kernels), both ranks alike: the handshake compares its manifest
 kit=$here/kit/gfx1151/dsv41

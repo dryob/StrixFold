@@ -569,20 +569,21 @@ const FakeGpu = struct {
     slot_bytes: u64,
     rank: u32,
     gathers: usize,
+    payload: ?usize = null,
     bad: usize = 0,
     /// stage only, never collect (the peer's slots then fill up and its stage must wait)
     hold_collect_from: usize = std.math.maxInt(usize),
     timed_out: bool = false,
 
     fn pattern(q: u64, rank: u32, i: usize) u8 {
-        return @truncate((q *% 131) ^ (@as(u64, rank) << 7) ^ i);
+        return @truncate((q *% 131) ^ (@as(u64, rank) << 7) ^ i ^ (i >> 13) ^ (i >> 20));
     }
 
     fn run(f: *FakeGpu) void {
         for (1..f.gathers + 1) |qi| {
             const q: u64 = qi;
             const slot: usize = @intCast(q % f.nslot);
-            const bytes: usize = 1000 + (q % 7) * 4096;
+            const bytes: usize = f.payload orelse (1000 + (q % 7) * 4096);
             // stage: the slot is free once gather q - nslot was consumed
             const t0 = wire.monotonicNs();
             while (q > f.nslot and @atomicLoad(u64, &f.shared.slot[slot].consumed, .acquire) + f.nslot < q) {
@@ -668,6 +669,57 @@ fn rankPair(gpa: std.mem.Allocator, stripe_min: ?u64) ![2]*Rank {
         }
     }
     return .{ a, b };
+}
+
+test "prompt bulk: both proxy wires exchange a full half and reuse two slots" {
+    const gpa = testing.allocator;
+    const ranks = try rankPair(gpa, 16 << 10);
+    defer for (ranks) |r| {
+        r.close();
+        gpa.destroy(r);
+    };
+    const bytes = 1024 * 5120 * @sizeOf(f32);
+    const slab = try gpa.alloc(u8, 2 * 2 * 2 * bytes);
+    defer gpa.free(slab);
+    var cores: [2]Core = undefined;
+    var endpoints: [2]FakeGpu = undefined;
+    for (ranks, &cores, &endpoints, 0..) |r, *core, *end, i| {
+        const tx = slab[i * 4 * bytes ..][0 .. 2 * bytes];
+        const rx = slab[(i * 4 + 2) * bytes ..][0 .. 2 * bytes];
+        r.second.tx = tx;
+        r.second.rx = rx;
+        r.second.nslot = 2;
+        core.* = r.core();
+        core.tx = tx;
+        core.rx = rx;
+        core.nslot = 2;
+        core.slot_bytes = bytes;
+        end.* = .{ .shared = &r.shared, .tx = tx, .rx = rx, .nslot = 2, .slot_bytes = bytes, .rank = @intCast(i), .gathers = 3, .payload = bytes };
+    }
+    const Worker = struct {
+        fn run(core: Core) void {
+            _ = core.run();
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    errdefer {
+        for (ranks) |r| r.stop.store(1, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (ranks, cores) |r, core| {
+        threads[started] = try std.Thread.spawn(.{}, Rank.runSecond, .{r});
+        started += 1;
+        threads[started] = try std.Thread.spawn(.{}, Worker.run, .{core});
+        started += 1;
+    }
+    const peer = try std.Thread.spawn(.{}, FakeGpu.run, .{&endpoints[1]});
+    endpoints[0].run();
+    peer.join();
+    for (ranks) |r| r.stop.store(1, .release);
+    for (threads) |thread| thread.join();
+    started = 0;
+    try testing.expectEqualSlices(u64, &.{ 3, 3, 0 }, &.{ ranks[0].exchanged.load(.acquire), ranks[1].exchanged.load(.acquire), endpoints[0].bad + endpoints[1].bad });
 }
 
 test "the slab protocol moves every gather through reused slots and stops cleanly" {
