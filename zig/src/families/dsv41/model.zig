@@ -356,6 +356,9 @@ pub const Model = struct {
     head_counts: [3]HeadCounts = @splat(.{}),
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
     fill_slot: usize = 0,
+    zip_trace: @import("zip_trace.zig").Trace,
+    tail_dump: ?[]const u8,
+    tail_next: ?usize,
     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
     // Engram rows during this one (fillChunk), joined before the prompt can change (joinAhead)
     fill_seq: []const i32 = &.{},
@@ -541,6 +544,16 @@ pub const Model = struct {
         const c = &m.cfg;
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
+        m.zip_trace = .{};
+        m.tail_dump = if (gpu.backend == .hip and o.rank == 0 and exec_rows == 4096)
+            (if (std.c.getenv("TF_DS_TAIL_CAPTURE")) |v| std.mem.span(v) else null) else null;
+        m.tail_next = null;
+        if (gpu.backend == .hip and exec_rows == 4096) {
+            if (std.c.getenv("TF_DS_ZIP_TAIL_TRACE")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+                m.zip_trace = try @import("zip_trace.zig").Trace.init(a, d, m.context_cap);
+            };
+        }
+        errdefer m.zip_trace.deinit();
         // 32 MiB: a split prompt half's Engram rows (n x the projection's K bf16, 6 MiB at 1,024 rows) go up in one
         // piece behind the queued GPU work; a 4 MiB ring cut them into 2 MiB pieces whose third waited for the first to be
         // copied, i.e. for the whole queued step, with the host blocked and the GPU then idle (rank 1 trace on 7aa9b40:
@@ -914,6 +927,8 @@ pub const Model = struct {
     pub fn close(m: *Model) void {
         m.joinAhead();
         m.stream.synchronize() catch {};
+        m.zip_trace.flush();
+        m.zip_trace.deinit();
         if (m.eh) |*eh| if (eh.prefetch) |ring| ring.deinit();
         if (m.img_buf) |*b| b.free();
         if (m.window_l) |*b| b.free();
@@ -1319,6 +1334,7 @@ pub const Model = struct {
         m.view = try m.caches.view(&m.eng, slot, base);
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
         m.fill_slot = slot;
+        m.tail_next = if (m.tail_dump != null) 0 else null;
     }
 
     /// The prompt's chunk of n rows from position `start` (seq: the stream's ids through the chunk's end) through every
@@ -1509,6 +1525,10 @@ pub const Model = struct {
     fn fillSplit(m: *Model, seq: []const i32, start: usize, n: usize, s: usize, replay: usize, pre_read: bool) !bool {
         const e = &m.eng;
         const c = e.c;
+        const trace = m.zip_trace.take(m.rank, m.fill_slot, start, n, s, replay);
+        const capture = m.tail_next == start and n == 4096 and s == 2048 and start+n <= replay and m.ch.spans.len == 0;
+        m.tail_next = if (capture) start+n else null;
+        if (trace) |r| try r.stamp(e.s, .begin);
         const hs = [2]*prompt.Chunk{ &m.ch, &m.ch2.? };
         const image_id: i64 = if (c.image_token) |t| t else 0;
         for (0..n) |j| m.ids64[j] = if (seq[start + j] < 0) image_id else seq[start + j];
@@ -1609,9 +1629,21 @@ pub const Model = struct {
                 }
                 try prompt.attnMixes(e, ch, li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
+                // At this point the fused L18 mix posted L17 exactly once; pre is
+                // still the FFN carry. The independent replay repeats only the mix.
+                if (capture and li == 18) try m.dumpTail(ch.start, "in", &.{
+                    .{ch.h, ch.n*4*5120*2}, .{ch.pre, ch.n*4*4}, .{ch.cidx, ch.n*512*8},
+                    .{m.view.comp_codes[14] + ch.start/2*256, ch.n/2*256},
+                    .{m.view.comp_scales[14] + ch.start/2*32, ch.n/2*32},
+                });
                 // Indexer scratch may alias: both attention calls use e.s, and Zip sees only private gather buffers.
                 try prompt.attention(e, ch, &m.view, shh, li, m.ring_view[li], 0, false);
                 try Zip.next(e, &pend, .at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * c.hidden, .f32);
+                if (trace) |r| {
+                    // A18's Zip.next completes B17; A18 compute overlaps that transfer.
+                    if (li == 18) try r.stamp(e.s, if (ch == hs[0]) .b17 else .a18);
+                    if (li == 19 and ch == hs[1]) try r.stamp(e.s, .a19);
+                }
             }
             if (early) {
                 try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[0], li + 1, seq, &tq[0], &pend);
@@ -1621,6 +1653,12 @@ pub const Model = struct {
                 try prompt.ffnMixes(e, ch, li);
                 try prompt.moe(e, ch, li);
                 try Zip.next(e, &pend, .at(.prompt_moe, li), ch.moeOut(e), ch.gm, ch.n * c.hidden, .f32);
+                if (trace) |r| if (hi == 1) switch (li) {
+                    17 => try r.stamp(e.s, .a17),
+                    18 => try r.stamp(e.s, .m18),
+                    19 => try r.stamp(e.s, .m19),
+                    else => {},
+                };
                 prompt.endLayer(ch);
                 if (early and hi == 0) {
                     try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[1], li + 1, seq, &tq[1], &pend);
@@ -1633,7 +1671,24 @@ pub const Model = struct {
         if (pend) |q| try e.comm.gatherEnd(q, e.s);
         if (a_past) return error.SplitPastReplay;
         const ch = hs[1];
-        if (!try prompt.replayCut(e, ch, &m.view, &sh[1], cut, replay, m.host_pos[s..n])) return false;
+        const past = try prompt.replayCut(e, ch, &m.view, &sh[1], cut, replay, m.host_pos[s..n]);
+        if (trace) |r| try r.stamp(e.s, .kv20);
+        if (capture) {
+            // The disk cut at A's end and the full B boundary. No cache writes.
+            for (hs, 0..) |half, i| {
+                const rb = e.ringBytes();
+                const rings = if (i == 0) e.cuts[0].buf else 0;
+                try m.dumpTail(half.start, "out", &.{
+                    .{m.view.comp_codes[20]+half.start*256, half.n*256},
+                    .{m.view.comp_scales[20]+half.start*32, half.n*32},
+                    .{m.view.idx_codes[20]+half.start*64, half.n*64},
+                    .{m.view.idx_scales[20]+half.start*4, half.n*4},
+                    .{if (i == 0) rings + 18*rb else m.ring_view[18], rb},
+                    .{if (i == 0) rings + 19*rb else m.ring_view[19], rb},
+                });
+            }
+        }
+        if (!past) return false;
         for (cut..c.layers) |li| {
             try prompt.attnMixes(e, ch, li);
             if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
@@ -1654,6 +1709,24 @@ pub const Model = struct {
             try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
         }
         return true;
+    }
+
+    // Diagnostic replay only, never for scored runs. Capture one synthetic cold
+    // request in a fresh private directory. No file is read by a serving rank.
+    fn dumpTail(m: *Model, start: usize, kind: []const u8, planes: []const struct {u64,usize}) !void {
+        var size: usize = 0;
+        for (planes) |plane| size += plane[1];
+        const bytes = try m.gpa.alloc(u8, size);
+        defer m.gpa.free(bytes);
+        try m.stream.synchronize();
+        var off: usize = 0;
+        for (planes) |plane| {
+            try gpu.copyD2H(m.ctx.d, bytes[off..][0..plane[1]], plane[0]);
+            off += plane[1];
+        }
+        var name: [512]u8 = undefined;
+        const path = try std.fmt.bufPrint(&name, "{s}/{d}.{s}", .{m.tail_dump.?,start,kind});
+        try std.Io.Dir.cwd().writeFile(m.io, .{ .sub_path = path, .data = bytes });
     }
 
     /// TF_DS_WINDOW_LOGITS=DIR: before the head, every row the chunk took through the decoder (the replay window) gets
@@ -1765,6 +1838,7 @@ pub const Model = struct {
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
         }
         try m.stream.synchronize();
+        m.zip_trace.flush();
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
@@ -2033,6 +2107,7 @@ pub const Model = struct {
     pub fn promptLogitsHost(m: *Model) ![]const f32 {
         const d = m.ctx.d;
         try m.stream.synchronize();
+        m.zip_trace.flush();
         try m.coll.check();
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0..m.vocab]), m.ch.head_g);
         return m.logits[0..m.vocab];
