@@ -74,6 +74,7 @@ if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -
 [ -e "$here/prefill-reuse-indices" ] && extra+=(TF_DS_PREFILL_REUSE_INDICES=1)
 [ -e "$here/prefill-lean-index" ] && extra+=(TF_DS_PREFILL_LEAN_INDEX=1)
 [ -e "$here/prefill-place4" ] && extra+=(TF_DS_PREFILL_PLACE4=1)
+[ -e "$here/prefill-pair-moe" ] && extra+=(TF_DS_PREFILL_PAIR_MOE=1)
 # split-prefill scratch experiments (each rank its own; no file = no export)
 [ -e "$here/split-blas-ws" ] && extra+=(TF_DS_SPLIT_BLAS_WS=1)
 [ -e "$here/prefill-share-indexer" ] && extra+=(TF_DS_PREFILL_SHARE_INDEXER=1)

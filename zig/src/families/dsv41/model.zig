@@ -617,6 +617,9 @@ pub const Model = struct {
         }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null };
         m.eng.round_rows = o.round_rows;
+        if (gpu.backend == .hip and m.split_min > 0 and m.split_zip and !m.phase_timer and o.world == 2) {
+            if (std.c.getenv("TF_DS_PREFILL_PAIR_MOE")) |v| m.eng.pair_moe = std.mem.eql(u8, std.mem.span(v), "1");
+        }
         if (gpu.backend == .hip) if (std.c.getenv("TF_DS_PREFILL_REUSE_INDICES")) |v| {
             m.eng.reuse_indices = std.mem.eql(u8, std.mem.span(v), "1");
         };
@@ -1407,9 +1410,27 @@ pub const Model = struct {
                 try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[0], li + 1, seq, &tq[0], &pend);
                 early_rows = li + 1;
             }
+            const pair = prompt.pairPlan(e, hs, li);
+            if (pair) |plan| {
+                try prompt.ffnMixes(e, hs[0], li);
+                try prompt.routeHalf(e, hs[0], li);
+                // B needs its attention gather. With early Engram that gather
+                // ended above and the pending one is A's independent projection.
+                if (!early) {
+                    try e.comm.gatherEnd(pend.?, e.s);
+                    pend = null;
+                }
+                try prompt.ffnMixes(e, hs[1], li);
+                try prompt.routeHalf(e, hs[1], li);
+                try prompt.pairBody(e, hs, li, plan);
+            }
             for (hs, 0..) |ch, hi| {
-                try prompt.ffnMixes(e, ch, li);
-                try prompt.moe(e, ch, li);
+                if (pair) |plan| {
+                    try prompt.finishHalf(e, ch, li, plan, hi);
+                } else {
+                    try prompt.ffnMixes(e, ch, li);
+                    try prompt.moe(e, ch, li);
+                }
                 try Zip.next(e, &pend, .at(.prompt_moe, li), ch.moeOut(e), ch.gm, ch.n * c.hidden, .f32);
                 prompt.endLayer(ch);
                 if (early and hi == 0) {

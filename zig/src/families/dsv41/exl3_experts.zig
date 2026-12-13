@@ -238,6 +238,12 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
 
 /// pfPlan's launches on `s` (blocks of 1,024 threads for count, 256 for the others).
 pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
+    try promptBody(pf, s, plan);
+    try pfLaunch(pf.combine, s, plan.grids[3], 256, plan.args);
+}
+
+/// Same expert jobs, leaving the weighted combine to each half's own gather buffer.
+pub fn promptBody(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     const i: usize = plan.args.i;
     const d: usize = plan.args.d;
     const mj: usize = plan.args.maxjobs;
@@ -248,7 +254,24 @@ pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
     for (plan.k2_gu[0..plan.n_gu]) |k2| try pfLaunch(pf.gu[plan.nm][k2].?, s, mj * (i / 128), 256, plan.args);
     for (plan.k2_d[0..plan.n_d]) |k2| try pfLaunch(pf.down[plan.nm][k2].?, s, mj * (d / 256), 256, plan.args);
-    try pfLaunch(pf.combine, s, plan.grids[3], 256, plan.args);
+}
+
+/// The down kernel scattered into z by original assignment, not by expert.
+/// Offsetting all three slot arrays together restores the original FMA chain.
+pub fn halfCombine(plan: PfPlan, half: usize, dst: u64) PfArgs {
+    var a = plan.args;
+    a.r /= 2;
+    const off = half * a.r * a.slots * @sizeOf(f32);
+    a.ids += off;
+    a.wts += off;
+    a.z += off * a.d;
+    a.out = dst;
+    return a;
+}
+
+pub fn combineHalf(pf: *const Pf, s: gpu.Stream, plan: PfPlan, half: usize, dst: u64) !void {
+    const a = halfCombine(plan, half, dst);
+    try pfLaunch(pf.combine, s, @min((a.r * (a.d / 4) + 255) / 256, 8192), 256, a);
 }
 
 fn pfLaunch(f: gpu.Function, s: gpu.Stream, blocks: usize, threads: usize, args: PfArgs) !void {
@@ -604,6 +627,18 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
     try std.testing.expectEqual([4]usize{ 1, 49, 14336, 8192 }, plan.grids);
     try std.testing.expectEqual(@as(u64, 11), plan.args.gate_k2);
     try std.testing.expectEqual(@as(u32, 1), plan.args.x_fmt);
+    // Joined down output: a private destination per gathered half. Check both
+    // a table with a shared slot and one whose shared expert runs separately.
+    for ([_]usize{ 6, 7 }) |slots| {
+        sc.slots = slots;
+        sc.z = 0x10000000;
+        const pair = pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10).?;
+        const a = halfCombine(pair, 0, 0x500);
+        const b = halfCombine(pair, 1, 0x600);
+        const offset: u64 = 1024 * slots * 4;
+        try std.testing.expectEqualSlices(u64, &.{ 1024, 0x200, 0x300, sc.z, 0x500, 1024, 0x200 + offset, 0x300 + offset, sc.z + offset * 5120, 0x600 },
+            &.{ a.r, a.ids, a.wts, a.z, a.out, b.r, b.ids, b.wts, b.z, b.out });
+    }
     // 4,096 rows: 28,672 picks, 74 a expert: 128-row jobs
     try std.testing.expectEqual(@as(usize, 1), pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 4096, 10).?.nm);
     // scratch: jobs hold maxjobs at 64-row jobs, meta 2 x 1,025 counters, z every slot's row

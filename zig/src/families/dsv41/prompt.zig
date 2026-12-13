@@ -137,6 +137,7 @@ pub const Engine = struct {
     compressed: Rope,
     reuse_indices: bool = false,
     lean_index: bool = false,
+    pair_moe: bool = false,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     two: ?*const Two = null, // a node of the four-node 2D split (prompt2d.zig, CUDA only); `world` stays TP2's
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
@@ -372,12 +373,14 @@ pub const Chunk = struct {
     const ScratchBorrow = struct {
         blas_ws: ?u64 = null,
         indexer: ?*const Chunk = null,
+        moe: ?*const Chunk = null,
 
         fn split(e: *const Engine, first: *const Chunk, share_blas: bool, indexer_flag: ?[]const u8, zip: bool, phase_timer: bool) ScratchBorrow {
             return .{
                 // Model opens BLAS on the first half only, regardless of the indexer mode.
                 .blas_ws = if (share_blas) first.blas_ws else null,
                 .indexer = if (e.shareSplitIndexer(indexer_flag, zip, phase_timer)) first else null,
+                .moe = if (e.pair_moe) first else null,
             };
         }
     };
@@ -405,7 +408,10 @@ pub const Chunk = struct {
         ch.pos = ch.pos0;
         ch.h = try a.take(cap * hc * d * 2);
         ch.h_alt = try a.take(cap * hc * d * 2);
-        ch.x = try a.take(cap * d * 2);
+        // On paired ZIP the halves write adjacent slices. Only full pairs use
+        // a single expert pass; a short half still has its own contiguous rows.
+        const extent = if (e.pair_moe) 2 * cap else cap;
+        ch.x = if (borrow.moe) |first| first.x + cap * d * 2 else try a.take(extent * d * 2);
         ch.part = try a.take(cap * tri_basic.hc_blocks * 32 * 4);
         ch.pre = try a.take(cap * hc * 4);
         ch.pre_a = try a.take(cap * hc * 4);
@@ -433,8 +439,8 @@ pub const Chunk = struct {
         ch.xf = try a.take(cap * d * 4);
         ch.gate_f = try a.take(c.experts * d * 4);
         ch.logits = try a.take(cap * c.experts * 4);
-        ch.pick = try a.take(cap * sl * 4);
-        ch.wts = try a.take(cap * sl * 4);
+        ch.pick = if (borrow.moe) |first| first.pick + cap * sl * 4 else try a.take(extent * sl * 4);
+        ch.wts = if (borrow.moe) |first| first.wts + cap * sl * 4 else try a.take(extent * sl * 4);
         ch.pick_r = 0;
         ch.wts_r = 0;
         ch.sh_g = 0;
@@ -443,8 +449,8 @@ pub const Chunk = struct {
         ch.sh_y = 0;
         for (e.w.layers) |lay| {
             const sh = lay.shared orelse continue;
-            ch.pick_r = try a.take(cap * (sl - 1) * 4);
-            ch.wts_r = try a.take(cap * (sl - 1) * 4);
+            ch.pick_r = if (borrow.moe) |first| first.pick_r + cap * (sl - 1) * 4 else try a.take(extent * (sl - 1) * 4);
+            ch.wts_r = if (borrow.moe) |first| first.wts_r + cap * (sl - 1) * 4 else try a.take(extent * (sl - 1) * 4);
             ch.sh_g = try a.take(cap * sh.w1.n * 4);
             ch.sh_u = try a.take(cap * sh.w3.n * 4);
             ch.sh_h = try a.take(cap * sh.w1.n * 2);
@@ -498,14 +504,19 @@ pub const Chunk = struct {
             ch.kv = try a.take(cap * en * 2);
             break;
         }
-        const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width, ex.count);
-        var xs: exl3_experts.Scratch = undefined;
-        xs.rows = cap;
-        xs.slots = sl;
-        inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d", "order", "jobs", "meta" }, 0..) |f, j| {
-            @field(xs, f) = try a.take(sz[j]);
+        // No collective reads xs: count through combine (and single-half
+        // fallback) are all FIFO on e.s. Only ga/gm cross to the copy stream.
+        const table = if (e.pair_moe) c.experts + 1 else ex.count;
+        const sz = exl3_experts.Scratch.sizes(extent, sl, ex.dims, ex.width, table);
+        if (borrow.moe) |first| {
+            ch.xs = first.xs;
+        } else {
+            ch.xs.rows = extent;
+            ch.xs.slots = sl;
+            inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d", "order", "jobs", "meta" }, 0..) |f, j| {
+                @field(ch.xs, f) = try a.take(sz[j]);
+            }
         }
-        ch.xs = xs;
         ch.xsd = try decodeScratch(e, a, ex, sl);
         ch.gl = try a.take(16 * (d / 256) * c.experts * 4);
         // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
@@ -571,8 +582,11 @@ pub const Chunk = struct {
         ch.gxh = try a.take(128 * max_gk * 2);
         ch.gz = try a.take(@max(max_gz, 1) * 4);
         // the scratch as experts.py makes it: zeros, the member lists -1
-        for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
-        try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
+        if (borrow.moe == null) {
+            const xs = ch.xs;
+            for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
+            try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
+        }
         try fill(e, ch.neg, 0xff, cap * 8);
         var had: [128 * 128]u16 = undefined;
         exl3_prefill.hadamard(&had);
@@ -1319,10 +1333,8 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     swapStreams(ch, src);
 }
 
-/// Model.moe of a prompt chunk: the gate's logits in fp32 (x.float() @ gate_w.float().t(), one cuBLAS GEMM as torch
-/// issues it, or aux.gate_logits from the fp16 weight as stored), the routing (the shared expert in every row's last
-/// slot) and the routed experts: the partial pm [n, D].
-pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+/// Keep the original half-size logits, routing, and VL overrides even for a paired pass.
+pub fn routeHalf(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1348,6 +1360,47 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
     ch.route_kc = kc;
     try routeSpans(e, ch, lay, shared_id, sl, kc);
+}
+
+/// Only full adjacent halves have no gap in x and the two routing arrays.
+/// A partial pair, missing kit or alternate expert layout keeps the stock zip.
+pub fn pairPlan(e: *const Engine, hs: [2]*Chunk, li: usize) ?exl3_experts.PfPlan {
+    if (!e.pair_moe or e.ex.pf == null or pfHistOn()) return null;
+    const a = hs[0];
+    const b = hs[1];
+    if (a.n != a.cap or b.n != a.cap or b.cap != a.cap or a.n < exl3_experts.exact_rows) return null;
+    const lay = e.w.layers[li];
+    const apart = lay.shared != null;
+    var xs = a.xs;
+    xs.slots -= @intFromBool(apart);
+    return exl3_experts.pfPlan(lay.experts, xs, a.x, e.c.hidden, if (apart) a.pick_r else a.pick, if (apart) a.wts_r else a.wts, a.moeOut(e), 2 * a.n, e.c.swiglu_limit);
+}
+
+pub fn pairBody(e: *const Engine, hs: [2]*Chunk, li: usize, plan: exl3_experts.PfPlan) !void {
+    if (e.w.layers[li].shared != null) {
+        const a = hs[0];
+        try compactSlots(e, a.pick, a.wts, a.pick_r, a.wts_r, e.slots(), plan.args.r);
+    }
+    try exl3_experts.promptBody(&e.ex.pf.?, e.s, plan);
+}
+
+pub fn finishHalf(e: *const Engine, ch: *Chunk, li: usize, plan: exl3_experts.PfPlan, half: usize) !void {
+    try exl3_experts.combineHalf(&e.ex.pf.?, e.s, plan, half, ch.moeOut(e));
+    try addShared(e, ch, li);
+}
+
+fn addShared(e: *const Engine, ch: *Chunk, li: usize) !void {
+    if (e.w.layers[li].shared) |sh| try sharedExpert(e, ch, sh, ch.x, ch.n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+}
+
+/// Model.moe of a prompt chunk, including its routing and separate shared expert.
+pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+    try routeHalf(e, ch, li);
+    const lay = e.w.layers[li];
+    const c = e.c;
+    const n = ch.n;
+    const d = c.hidden;
+    const sl = e.slots();
     if (two2d(e)) |t| {
         if (lay.shared != null) return error.NotPortedYet; // (a dense shared expert on the 2D split)
         return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
@@ -1371,7 +1424,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
         if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
     }
-    if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+    try addShared(e, ch, li);
 }
 
 /// TF_DS_PF_HIST=1 (debug: synchronizes after every prompt MoE, so never in a timed run): each prompt chunk's routed
@@ -1962,6 +2015,7 @@ test "split scratch flags independently alias BLAS and eligible indexer buffers"
     e.s = .{ .d = undefined, .handle = @ptrFromInt(1) };
     e.t = .{ .stream = e.s };
     e.world = 2;
+    e.pair_moe = false;
 
     var c: Config = undefined;
     c.index_topk = 32;
