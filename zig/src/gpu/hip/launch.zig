@@ -90,6 +90,17 @@ pub fn launch(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void 
     try cfg.validate();
     if (!cfg.plain()) return error.Unsupported;
     if (before) |hook| try hook(f, cfg, args);
+    try submit(f, cfg, stream, args);
+}
+
+/// The external binder must validate symbol, argument layout, wave size, and block/LDS limits before launch.
+pub fn launchExternal(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void {
+    try cfg.validate();
+    if (!cfg.plain()) return error.Unsupported;
+    try submit(f, cfg, stream, args);
+}
+
+fn submit(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void {
     count += 1;
     const g = cfg.grid;
     const b = cfg.block;

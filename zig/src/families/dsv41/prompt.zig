@@ -21,6 +21,7 @@ const tri_norm = @import("tri_norm.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_markov = @import("tri_markov.zig");
 const exl3_prefill = @import("exl3_prefill.zig");
+const shared_gu = @import("shared_gu.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const exl3_experts2d = @import("exl3_experts2d.zig");
 const ops = @import("ops.zig");
@@ -146,6 +147,7 @@ pub const Engine = struct {
     blas: *const blas.Blas,
     comm: *const coll.Coll, // the TP collectives: NCCL on CUDA, the host-staged transport on HIP (coll.zig)
     pf: *const exl3_prefill.Kernels,
+    shared_gu_plugin: ?*shared_gu.Plugin = null,
     lin: *const exl3_linear.Kernels,
     ex: *const exl3_experts.Kernels,
     ops: *const ops.Ops,
@@ -563,8 +565,16 @@ pub const Chunk = struct {
                 const query_k = @as(usize, lay.wq_b.k) + if (lay.idx_wq_b) |iq| iq.k else 0;
                 max_xk = @max(max_xk, input_k, output_k, query_k);
             }
+            if (e.shared_gu_plugin != null) if (lay.shared) |sh| {
+                if (shared_gu.pairWidth(.{ sh.w1, sh.w3 }, d)) |width| max_xk = @max(max_xk, width);
+            };
         }
-        ch.ws = if (wide) |other| other.ws else .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
+        ch.ws = if (wide) |other| other.ws else .{
+            .xh = try a.take(cap * max_xk * 2),
+            .w = try a.take(max_kn * 2),
+            .h = try a.take(128 * 128 * 2),
+            .xh_elements = cap * max_xk,
+        };
         ch.blas_ws = try a.take(blas.Blas.workspace_bytes);
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
@@ -1326,6 +1336,126 @@ pub fn compactSlots(e: *const Engine, pick: u64, wts: u64, pick_r: u64, wts_r: u
 /// A shared expert's scratch: gate and up (fp32 [rows, I]) and their activation (bf16 [rows, I]).
 pub const SharedBufs = struct { g: u64, u: u64, h: u64, y: u64 = 0 }; // y: an edited down's rows, fp32 [rows, D]
 
+fn sharedGateUpPrefill(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x: u64, n: usize, b: SharedBufs, window: bool) !void {
+    const d = e.c.hidden;
+    const iw = sh.w1.n;
+    if (!window and n == ch.n and try shared_gu.tryRun(e.shared_gu_plugin, e.pf, e.t.stream, ch.ws, .{ sh.w1, sh.w3 }, x, d, .{ b.g, b.u }, iw, n)) return;
+    try mm(e, ch, sh.w1, x, d, b.g, .fp32, iw);
+    try mm(e, ch, sh.w3, x, d, b.u, .fp32, iw);
+}
+
+test "shared gate/up v1 preserves separate GEMMs until selection and propagates a submitted error" {
+    if (gpu.backend != .hip) return;
+    const t = std.testing;
+    const Fake = struct {
+        var handles: [8]usize = undefined;
+        var seen: usize = 0;
+        var fail_handle: usize = 0;
+        var gemm_args: shared_gu.Args = undefined;
+        var rot: exl3_prefill.PRotArgs = undefined;
+        var geom: [2]u32 = undefined;
+
+        fn call(f: gpu.abi.Function, gx: u32, _: u32, _: u32, bx: u32, _: u32, _: u32, _: u32, _: gpu.abi.Stream, args: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            const h = @intFromPtr(f);
+            handles[seen] = h;
+            seen += 1;
+            if (h == 5) rot = @as(*const exl3_prefill.PRotArgs, @alignCast(@ptrCast(args.?[0].?))).*;
+            if (h == 6) {
+                gemm_args = @as(*const shared_gu.Args, @alignCast(@ptrCast(args.?[0].?))).*;
+                geom = .{ gx, bx };
+            }
+            return if (h == fail_handle) gpu.abi.error_not_ready else 0;
+        }
+
+        fn strict(f: gpu.Function, _: gpu.launch.Config, _: *const gpu.Args) gpu.Error!void {
+            if (@intFromPtr(f.handle) == 6) return error.Invalid;
+        }
+
+        fn want(handles_want: []const usize) !void {
+            defer seen = 0;
+            try t.expectEqualSlices(usize, handles_want, handles[0..seen]);
+        }
+    };
+    var driver: gpu.Driver = undefined;
+    driver.api.hipModuleLaunchKernel = Fake.call;
+    const saved = gpu.launch.before;
+    defer gpu.launch.before = saved;
+    gpu.launch.before = Fake.strict;
+    const rot: gpu.Function = .{ .d = &driver, .handle = @ptrFromInt(1) };
+    const gate_gemm: gpu.Function = .{ .d = &driver, .handle = @ptrFromInt(2) };
+    const up_gemm: gpu.Function = .{ .d = &driver, .handle = @ptrFromInt(3) };
+    const batched_rot: gpu.Function = .{ .d = &driver, .handle = @ptrFromInt(5) };
+    const paired: gpu.Function = .{ .d = &driver, .handle = @ptrFromInt(6) };
+    var p: shared_gu.Plugin = .{ .module = undefined, .kernels = @splat(@splat(paired)) };
+    var k: exl3_prefill.Kernels = .{ .module = undefined, .rot_in = rot, .rot_in_batch = batched_rot };
+    k.gemm[8][0] = gate_gemm;
+    k.gemm[10][0] = up_gemm;
+    var cfg: Config = undefined;
+    cfg.hidden = 5120;
+    var e: Engine = undefined;
+    e.c = &cfg;
+    e.pf = &k;
+    e.t = .{ .stream = .{ .d = &driver, .handle = @ptrFromInt(16) }, .set = undefined };
+    e.shared_gu_plugin = null;
+    var ch: Chunk = undefined;
+    ch.n = 129;
+    ch.ws = .{ .xh = 0x30_0000, .h = 0, .w = 0, .xh_elements = 130 * 2 * 5120 };
+    const gate: weights.Linear = .{ .words = 0x10_0000, .suh = 0x8000, .svh = 0xb000, .k = 5120, .n = 1152, .k2 = 8 };
+    var up = gate;
+    up.words = 0x20_0000;
+    up.suh = 0xa000;
+    up.svh = 0xc000;
+    var sh: weights.SharedFfn = .{ .w1 = gate, .w3 = up, .w2 = undefined };
+    const b: SharedBufs = .{ .g = 0x80_0000, .u = 0x90_0000, .h = 0 };
+    const x = 0x70_0000;
+
+    try sharedGateUpPrefill(&e, &ch, sh, x, ch.n, b, false);
+    try Fake.want(&.{ 1, 2, 1, 2 });
+    e.shared_gu_plugin = &p;
+    try sharedGateUpPrefill(&e, &ch, sh, x, ch.n, b, true);
+    try Fake.want(&.{ 1, 2, 1, 2 });
+    sh.w3.k2 = 10;
+    try sharedGateUpPrefill(&e, &ch, sh, x, ch.n, b, false);
+    try Fake.want(&.{ 1, 2, 1, 3 });
+    sh.w3.k2 = 8;
+    ch.ws.xh_elements = ch.n * 2 * gate.k - 1;
+    try sharedGateUpPrefill(&e, &ch, sh, x, ch.n, b, false);
+    try Fake.want(&.{ 1, 2, 1, 2 });
+    ch.ws.xh_elements += 1;
+    try t.expect(!(try shared_gu.tryRun(&p, &k, e.t.stream, ch.ws, .{ gate, up }, x, cfg.hidden, .{ b.g, b.u }, gate.n, 128)));
+    try Fake.want(&.{});
+    try sharedGateUpPrefill(&e, &ch, sh, x, ch.n, b, false);
+    try Fake.want(&.{ 5, 6 });
+    try t.expectEqualDeep([2]u32{ 36, 256 }, Fake.geom);
+    try t.expectEqual(@as(i32, 129), Fake.gemm_args.rows);
+    try t.expectEqual(@as(i32, 5120), Fake.gemm_args.k);
+    try t.expectEqual(@as(i32, 1152), Fake.gemm_args.cols);
+    try t.expectEqual(@as(i32, 0), Fake.gemm_args.reserved);
+    try t.expectEqual(@as(i32, 1), Fake.rot.shared_x);
+    for ([2]weights.Linear{ gate, up }, [2]u64{ b.g, b.u }, 0..) |l, out, i| {
+        const q = Fake.gemm_args.proj[i];
+        try t.expectEqual(l.suh, Fake.rot.l[i].suh);
+        try t.expectEqual(ch.ws.xh + i * ch.n * l.k * 2, q.xh);
+        try t.expectEqual(q.xh, Fake.rot.l[i].xh);
+        try t.expectEqual(l.words, q.words);
+        try t.expectEqual(l.svh, q.svh);
+        try t.expectEqual(out, q.out);
+        try t.expectEqual(@as(i64, 1152), q.out_stride);
+        try t.expectEqual(@as(i64, 256), q.stride_k);
+        try t.expectEqual(@as(i64, 81920), q.stride_nb);
+    }
+    Fake.fail_handle = 5;
+    try t.expectError(error.NotReady, sharedGateUpPrefill(&e, &ch, sh, x, ch.n, b, false));
+    try Fake.want(&.{5});
+    Fake.fail_handle = 6;
+    try t.expectError(error.NotReady, sharedGateUpPrefill(&e, &ch, sh, x, ch.n, b, false));
+    try Fake.want(&.{ 5, 6 });
+    Fake.fail_handle = 0;
+    k.rot_in_batch = null;
+    try sharedGateUpPrefill(&e, &ch, sh, x, ch.n, b, false);
+    try Fake.want(&.{ 1, 1, 6 });
+}
+
 /// A block's shared expert run alone (weights.Layer.shared: its down dense, or EXL3 and edited) on n rows of x (bf16
 /// [n, D]), added to out (fp32 [n, D], the routed slots' sum: the served sum adds the shared slot, weight 1, last):
 /// gate and up through the EXL3 group (1..128 rows) or the prompt GEMM, the activation in fp32 then bf16 (swiglu), a
@@ -1337,8 +1467,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     if (n <= 128) {
         try grouped(e, ch, n, &.{ sh.w1, sh.w3 }, &.{ x, x }, &.{ d, d }, &.{ b.g, b.u }, &.{ iw, iw }, &.{ .f32, .f32 });
     } else {
-        try mm(e, ch, sh.w1, x, d, b.g, .fp32, iw);
-        try mm(e, ch, sh.w3, x, d, b.u, .fp32, iw);
+        try sharedGateUpPrefill(e, ch, sh, x, n, b, window);
     }
     try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
     if (sh.w2.dense == 0) {

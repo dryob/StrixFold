@@ -141,6 +141,7 @@ pub const Pf = struct {
     combine: gpu.Function,
     gu: [2][17]?gpu.Function = @splat(@splat(null)), // by nm (64, 128) and K2
     down: [2][17]?gpu.Function = @splat(@splat(null)),
+    external_place: ?gpu.Function = null,
 };
 
 /// exl3.pf_experts' one by-value argument (abi.h tf_ds_exl3_pf_args).
@@ -245,7 +246,8 @@ pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     for (plan.k2_gu[0..plan.n_gu]) |k2| _ = pf.gu[plan.nm][k2] orelse return error.MissingKernel;
     for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down[plan.nm][k2] orelse return error.MissingKernel;
     try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
-    try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
+    if (!try @import("moe_tail.zig").dispatch(pf.external_place, s, plan.args))
+        try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
     if (pf.rot_jobs) |rj| {
         try pfLaunch(rj, s, mj * ((d / 128 + 7) / 8), 256, plan.args);
     } else try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);

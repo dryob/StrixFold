@@ -33,6 +33,7 @@ test {
     // the host tests of the files a HIP rank uses
     _ = @import("coll.zig");
     _ = @import("model.zig");
+    _ = @import("moe_tail.zig");
     _ = @import("tcp_wire.zig");
     _ = @import("tcp_coll.zig");
     _ = @import("tcp_proxy.zig");
@@ -64,6 +65,7 @@ test {
     _ = @import("draft.zig");
     _ = @import("round.zig");
     _ = @import("prompt.zig");
+    _ = @import("shared_gu.zig");
     _ = @import("lanes.zig");
     _ = @import("stop_marker.zig");
     _ = @import("pair_exit.zig");

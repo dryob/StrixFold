@@ -249,6 +249,10 @@ serve_env() {
   fi
   [ -n "${PREFILL_SPLIT:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT="$PREFILL_SPLIT")
   [ -n "${PREFILL_SPLIT_ZIP:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT_ZIP="$PREFILL_SPLIT_ZIP")
+  # Pass the optional binding through env -i on both ranks.
+  if [ "${STRIX_SHARED_GU:-0}" = 1 ]; then
+    SERVE_ENV+=(TF_DS_STRIX_SHARED_GU=1 TF_DS_STRIX_SHARED_GU_MODULE="${STRIX_SHARED_GU_MODULE:-}")
+  fi
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
