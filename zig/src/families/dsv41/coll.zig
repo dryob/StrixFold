@@ -101,6 +101,8 @@ pub const Coll = struct {
     /// Its all-gather may be captured into a graph (NCCL, or a device-proxy transport); a host-staged transport is not,
     /// so the rounds run eagerly with it (TF_DS_GRAPHS=1 is refused at open).
     capturable: bool,
+    /// The TP2 transport's negotiated invocation, renewed on every connection (diagnostics only).
+    session_epoch: ?[16]u8 = null,
     /// TF_DS_COLL_TIME's per-kind wall time (Timer; null, the default: the calls go straight to the transport).
     timer: ?*Timer = null,
 

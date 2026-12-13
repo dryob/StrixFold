@@ -630,6 +630,10 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
         .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp[rg][0].?, p.GroupedCp }, .{ xk.cp[rg][1].?, p.GroupedCp },
     });
+    try expectPacked(exl3_experts.decodeMarked(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0, .{ .ops = &o, .buf = 0x5000 }), .{
+        .{ xk.decode_prep, p.DecodePrep }, .{ o.gpu_clock.?, p.Clock },      .{ xk.cp[rg][0].?, p.GroupedCp },
+        .{ o.gpu_clock.?, p.Clock },       .{ xk.cp[rg][1].?, p.GroupedCp }, .{ o.gpu_clock.?, p.Clock },
+    });
 }
 
 test "coverage names each missing specialization the weights reach, once" {

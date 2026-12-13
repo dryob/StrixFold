@@ -29,6 +29,8 @@ fi
 serve_env
 serve_cmd
 extra=(TF_DS_R9700_PROBE="$here/skip" TF_DS_PROMPT_DISK_DIR="$pd")
+# Diagnostic pair only. The engine compares the settings; env -i otherwise drops them.
+for v in TF_DS_RANK_PHASE TF_DS_RANK_PHASE_RUN; do [ -n "${!v:-}" ] && extra+=("$v=${!v}"); done
 [ "$MODE" = fuse ] && extra+=(TF_DS_SHARED_FUSE=1)
 # the probe build's own kit (r9700.hip's kernels), both ranks alike: the handshake compares its manifest
 kit=$here/kit/gfx1151/dsv41

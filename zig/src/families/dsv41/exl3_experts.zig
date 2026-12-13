@@ -9,6 +9,7 @@
 //! grouped_cp_kernel for down with the rows' combine, the last two programmatic dependents.
 //! The map: pipeline/EXL3-EXPERTS-LAUNCHES.md.
 const std = @import("std");
+const rank_phase = @import("rank_phase.zig");
 const gpu = @import("gpu");
 const elf = @import("elf.zig");
 const weights = @import("weights.zig");
@@ -492,6 +493,10 @@ pub const DecodeLaunch = struct {
 /// before_down nothing waits before down. Three launches on `s`: decode_prep plain, gate / up and down as programmatic
 /// dependents.
 pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    return decodeMarked(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit, null);
+}
+
+pub fn decodeMarked(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, marks: ?rank_phase.Markers) !void {
     var ls = try decodeLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
     var fs: [3]gpu.Function = undefined;
     for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
@@ -499,7 +504,16 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeS
         .gate_up => k.cp[l.range][0] orelse return error.MissingKernel,
         .down => k.cp[l.range][1] orelse return error.MissingKernel,
     };
-    for (&ls, fs) |*l, f| try gpu.launch.launch(f, l.cfg, s, &l.args);
+    if (marks == null) {
+        for (&ls, fs) |*l, f| try gpu.launch.launch(f, l.cfg, s, &l.args);
+        return;
+    }
+    try gpu.launch.launch(fs[0], ls[0].cfg, s, &ls[0].args);
+    try rank_phase.Markers.mark(marks, s, .gate_up_begin);
+    try gpu.launch.launch(fs[1], ls[1].cfg, s, &ls[1].args);
+    try rank_phase.Markers.mark(marks, s, .gate_up_end);
+    try gpu.launch.launch(fs[2], ls[2].cfg, s, &ls[2].args);
+    try rank_phase.Markers.mark(marks, s, .down_end);
 }
 
 /// decode's three launches in order: experts.py _routed_fused, experts.cu exl3x_decode_prep_cuda and
