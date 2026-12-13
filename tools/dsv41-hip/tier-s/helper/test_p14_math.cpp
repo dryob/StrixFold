@@ -108,7 +108,7 @@ static void test_norm_rope() {
         for (int i = 0; i < 2*d; ++i) x[i] = bf((i / d ? -1.f : 1.f) * (i % 4 + 1));
         for (int i = 0; i < d; ++i) w[i] = bf(1 - (i % 5) * .25f);
         for (int i = 0; i < 2*d; ++i) want[i] = bf(fp(w[i % d]) * (fp(x[i]) / std::sqrt(7.5f)));
-        host::run(2, [&]{ p14_rms(x.data(), w.data(), x.data(), d); });
+        host::run(2, [&]{ p14_rms(x.data(), w.data(), x.data(), d, d==128); });
         assert(x == want);
     }
     constexpr int d = 128;
@@ -116,13 +116,13 @@ static void test_norm_rope() {
     std::array<float, 64> cos{}, sin{};
     cos.fill(1.f);
     for (int k = 32; k < 64; ++k) { cos[k] = 0.f; sin[k] = 1.f; }
-    const auto check = [&](int h, int inv, uint16_t exact) {
+    const auto check = [&](int h, int inv, int compressor, uint16_t exact) {
         x.fill(bf(3));
         for (int i = 0; i < 2*h; ++i)
             for (int p = 64; p < d; p += 2) { x[i*d+p] = bf(2); x[i*d+p+1] = bf(1); }
         cos[0] = -0x1.bb42ap-2f; sin[0] = 0x1.cd8b9ap-1f;
         for (int i = 0; i < h; ++i) { x[i*d+64] = 0x3f9e; x[i*d+65] = 0x4022; }
-        host::run(2*h, [&]{ p14_rope(x.data(), cos.data(), sin.data(), h, d, inv); });
+        host::run(2*h, [&]{ p14_rope(x.data(), cos.data(), sin.data(), h, d, inv, compressor); });
         for (int i = 0; i < 2*h; ++i) {
             assert(x[i*d+63] == bf(3));
             if (i < h && !inv) assert(x[i*d+65] == exact);
@@ -130,9 +130,10 @@ static void test_norm_rope() {
             assert(x[i*d+127] == bf(i < h ? 1 : (inv ? -2 : 2)));
         }
     };
-    check(1, 0, 0x3c8c);  // Exact (one head) and aux (heads) fuse different imaginary terms.
-    check(2, 0, 0x3c8b);
-    check(2, 1, 0);
+    check(1, 0, 1, 0x3c8c);  // Exact (one head) and aux (heads) fuse different imaginary terms.
+    check(1, 0, 0, 0x3c8b);  // Single-head window KV uses the forward query tree.
+    check(2, 0, 0, 0x3c8b);
+    check(2, 1, 0, 0);
 }
 
 static void test_route_edit_activation() {
@@ -291,10 +292,31 @@ static void test_layouts() {
             assert(cat[r*4096+j] == attention[r*16384+(j/1024)*4096 + j%1024]);
 }
 
+// Fixed CPU counterexamples computed independently from the gfx1151 reduction
+// trees: Triton query, Triton window KV, and Exact.rmsNorm (compressor).
+static int check_rms_rounding() {
+    struct Case { int d; unsigned seed; int at; uint16_t expected; bool exact; };
+    int differences=0;
+    for (auto c : {Case{1280,5461,178,0x3dba,false}, Case{512,3623,16,0x3e64,false}, Case{512,4034,352,0x3b88,true}}) {
+        std::vector<uint16_t> x(c.d), weight(c.d,bf(1.f));
+        unsigned state=c.seed;
+        for (auto& v : x) {
+            state=1664525u*state+1013904223u;
+            v=0x3b00+((state>>16)&2047);
+        }
+        host::run(1,[&]{p14_rms(x.data(),weight.data(),x.data(),c.d,c.exact);});
+        std::printf("RMS d=%d exact=%d seed=%u at=%d got=%04x ref=%04x\n",c.d,c.exact,c.seed,c.at,x[c.at],c.expected);
+        differences += x[c.at]!=c.expected;
+    }
+    return differences;
+}
+
 int main() {
+    const int differences=check_rms_rounding();
     test_norm_rope();
     test_route_edit_activation();
     test_quant_window();
     test_layouts();
-    std::puts("P14 host oracle: all 12 entry points passed");
+    std::printf("P14 CPU oracle: 12 entry points, RMS differences=%d\n",differences);
+    return differences != 0;
 }

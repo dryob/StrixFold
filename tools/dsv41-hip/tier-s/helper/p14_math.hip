@@ -57,7 +57,7 @@ __device__ inline float group_max(float x, int width) {
 // Same range reduction / Horner steps as the production AMD Triton router.
 __device__ inline float route_exp(float x) {
     x = fminf(fmaxf(x, -150.f), 100.f);
-    const float n = floorf(x * 1.4426950408889634f + 0.5f);
+    const float n = floorf(fmaf(x, 1.4426950408889634f, 0.5f));
     float r = fmaf(n, -0.693145751953125f, x);
     r = fmaf(n, -1.4286068203094172e-06f, r);
     float p = fmaf(r, 1.f / 5040.f, 1.f / 720.f);
@@ -75,47 +75,70 @@ __device__ inline float route_score(float x) {
 }
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(256) void p14_rms(const bf16* x, const bf16* norm, bf16* y, int d) {
+// gfx1151 Triton sums each 16-lane row first (8,4,2,1), then crosses
+// the wave boundary at 16. XOR gives the same finite sum on every lane.
+__device__ inline float prompt_sum(float x) {
+    for (int off = 8; off; off >>= 1) x += __shfl_xor(x, off, wave);
+    return x + __shfl_xor(x, 16, wave);
+}
+__device__ inline float query_octet(const bf16* p) {
+    float pair[4];
+    for (int i = 0; i < 4; ++i) {
+        const float a = widen(p[2*i]), b = widen(p[2*i+1]);
+        pair[i] = fmaf(a, a, b*b);
+    }
+    return (pair[0] + pair[1]) + (pair[2] + pair[3]);
+}
+
+extern "C" __global__ __launch_bounds__(256) void p14_rms(const bf16* x, const bf16* norm, bf16* y, int d, int exact) {
     const int row = blockIdx.x, t = threadIdx.x;
     x += int64_t(row) * d;
     y += int64_t(row) * d;
     __shared__ float a[4], b[4], inv;
-    if (d == 128) {
-        // The L20 index norm uses Exact.rmsNorm: 32 lanes, four contiguous products per lane.
+    if (exact) {
+        // L20 compressor and index use Exact.rmsNorm, not the window norm.
+        // At 2048 rows both widths use L=32 and four independent accumulators.
         if (t < wave) {
-            const float x0 = widen(x[4*t]), x1 = widen(x[4*t+1]);
-            const float x2 = widen(x[4*t+2]), x3 = widen(x[4*t+3]);
-            const float sum = wave_sum(((x0*x0 + x1*x1) + x2*x2) + x3*x3);
-            if (t == 0) inv = rsqrtf(sum * (1.f / 128.f) + 1e-20f);
+            float sums[4] = {};
+            for (int j = 4*t; j < d; j += 4*wave) {
+                for (int u = 0; u < 4; ++u) {
+                    const float v = widen(x[j+u]);
+                    sums[u] += v*v;
+                }
+            }
+            const float sum = wave_sum(((sums[0]+sums[1])+sums[2])+sums[3]);
+            if (t == 0) inv = rsqrtf(sum * (1.f / float(d)) + 1e-20f);
         }
     } else if (t < 128) {
-        float s0 = 0.f, s1 = 0.f;
+        float s0, s1 = 0.f;
         if (d == head) {
-            // Match the window KV norm's separate even and odd square sums.
-            for (int j = 2*t; j < head; j += 256) {
-                const float v0 = widen(x[j]), v1 = widen(x[j+1]);
-                s0 += v0 * v0;
-                s1 += v1 * v1;
-            }
-            s1 = wave_sum(s1);
+            const float e0 = widen(x[2*t]), e1 = widen(x[256+2*t]);
+            const float o0 = widen(x[2*t+1]), o1 = widen(x[257+2*t]);
+            s0 = fmaf(e0, e0, e1*e1);
+            s1 = prompt_sum(fmaf(o0, o0, o1*o1));
         } else {
-            // The 1280-wide query norm reduces across four wave32s.
-            for (int j = t; j < d; j += 128) {
-                const float v = widen(x[j]);
-                s0 += v * v;
-            }
+            // _rmsnorm vectorizes 8 adjacent BF16, plus a masked second octet.
+            s0 = query_octet(x+8*t);
+            if (t < 32) s0 += query_octet(x+1024+8*t);
         }
-        s0 = wave_sum(s0);
+        s0 = prompt_sum(s0);
         if (t % wave == 0) {
             a[t / wave] = s0;
             b[t / wave] = s1;
         }
     }
-    __syncthreads();  // Finish all reduction reads before an aliased output is written.
-    if (d != 128) {
+    __syncthreads();
+    if (!exact) {
         if (t == 0) {
             const float sum = ((a[0]+a[2]) + (a[1]+a[3])) + ((b[0]+b[2]) + (b[1]+b[3]));
-            inv = 1.f / sqrtf(sum * (d == head ? 1.f / head : 1.f / 1280.f) + 1e-20f);
+            const float mean = d == head ? fmaf(sum, 1.f/head, 1e-20f) : __fdiv_rn(sum,1280.f)+1e-20f;
+#if defined(__HIP_DEVICE_COMPILE__)
+            float root;
+            asm("v_sqrt_f32_e32 %0, %1" : "=v"(root) : "v"(mean));
+#else
+            const float root = sqrtf(mean);
+#endif
+            inv = __fdiv_rn(1.f,root);
         }
         __syncthreads();
     }
@@ -123,7 +146,7 @@ extern "C" __global__ __launch_bounds__(256) void p14_rms(const bf16* x, const b
 }
 
 extern "C" __global__ __launch_bounds__(256) void p14_rope(bf16* x, const float* cos, const float* sin,
-                                                         int heads, int d, int inv) {
+                                                         int heads, int d, int inv, int exact) {
     const int h = blockIdx.x, k = threadIdx.x;
     if (k >= 32) return;
     const int64_t p = int64_t(h / heads) * 32 + k;
@@ -132,7 +155,7 @@ extern "C" __global__ __launch_bounds__(256) void p14_rope(bf16* x, const float*
     const float c = cos[p], s = inv ? -sin[p] : sin[p];
     pair[0] = narrow(fmaf(a, c, -(b*s)));
     // The one-head L20 cache uses Exact.rope; the attention heads use aux_rope.
-    pair[1] = narrow(inv || heads == 1 ? fmaf(b, c, a*s) : fmaf(a, s, b*c));
+    pair[1] = narrow(inv || exact ? fmaf(b, c, a*s) : fmaf(a, s, b*c));
 }
 
 extern "C" __global__ __launch_bounds__(256) void p14_window(const bf16* x, const bf16* ring, bf16* window,

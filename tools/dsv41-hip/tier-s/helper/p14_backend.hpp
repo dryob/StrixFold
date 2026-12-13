@@ -249,8 +249,8 @@ struct Backend {
         copy(scales+start*16,codes+nrow*128,nrow*16);
         math("widen",nrow,selection,idx);
         const Address co=pack.get("cos",pack.limit*128)+start*128, si=pack.get("sin",pack.limit*128)+start*128;
-        auto rope=[&](Address p,int heads,int dim,int inv=0){math("rope",nrow*heads,p,co,si,heads,dim,inv);};
-        auto rms=[&](Address p,int dim,const string& norm){math("rms",nrow,p,pack.get(norm,dim*2),p,dim);};
+        auto rope=[&](Address p,int heads,int dim,int inv=0,int exact=0){math("rope",nrow*heads,p,co,si,heads,dim,inv,exact);};
+        auto rms=[&](Address p,int dim,const string& norm,int exact=0){math("rms",nrow,p,pack.get(norm,dim*2),p,dim,exact);};
         for(int li=0;li<2;li++) {
             const string layer=to_string(18+li);
             hc(layer+".am",h,pre,li*2);
@@ -278,9 +278,9 @@ struct Backend {
             moe(layer,li);
         }
         hc("20.am",h,pre,4);
-        dense("20.comp",x,kv,hidden,512);rms(kv,512,"20.norm");
-        dense("20.idx",kv,keys,512,128);rms(keys,128,"20.inorm");
-        rope(kv,1,512);rope(keys,1,128);
+        dense("20.comp",x,kv,hidden,512);rms(kv,512,"20.norm",1);
+        dense("20.idx",kv,keys,512,128);rms(keys,128,"20.inorm",1);
+        rope(kv,1,512,0,1);rope(keys,1,128,0,1);
         math("quant",nrow,kv,out,out+nrow*256,512);
         math("quant",nrow,keys,out+nrow*288,out+nrow*352,128);
         copy(out+nrow*356,rings,2*ring_size);
