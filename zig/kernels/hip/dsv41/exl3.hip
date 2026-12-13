@@ -1045,6 +1045,470 @@ TF_DS_EXL3_GEMM(16, 128, 2)
 TF_DS_EXL3_GEMM(16, 256, 2)
 #undef TF_DS_EXL3_GEMM
 
+// jmejiaperez b3f3441: separate entry points keep legacy kernels and decode intact.
+namespace jm_pf {
+typedef __attribute__((__vector_size__(8 * sizeof(uint32_t)))) uint32_t u32x8;
+template <typename T>
+__device__ __forceinline__ __attribute__((address_space(1))) T* glw(T* p) {
+    return (__attribute__((address_space(1))) T*)p;
+}
+
+__device__ __forceinline__ void jm_load4(const void* p, int dtype, size_t i, float (&v)[4]) {
+    if (dtype == F32) {
+        const float4 u = *gl(reinterpret_cast<const float4*>(static_cast<const float*>(p) + i));
+        v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
+    } else {
+        const uint2 u = *gl(reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(p) + i));
+        if (dtype == BF16) {
+            v[0] = bf16_bits_to_f(u.x & 0xffffu); v[1] = bf16_bits_to_f(u.x >> 16);
+            v[2] = bf16_bits_to_f(u.y & 0xffffu); v[3] = bf16_bits_to_f(u.y >> 16);
+        } else {
+            v[0] = __half2float(__ushort_as_half(u.x & 0xffffu)); v[1] = __half2float(__ushort_as_half(u.x >> 16));
+            v[2] = __half2float(__ushort_as_half(u.y & 0xffffu)); v[3] = __half2float(__ushort_as_half(u.y >> 16));
+        }
+    }
+}
+
+__device__ __forceinline__ void jm_store4(void* p, int dtype, size_t i, const float (&v)[4]) {
+    if (dtype == F32) {
+        *glw(reinterpret_cast<float4*>(static_cast<float*>(p) + i)) = make_float4(v[0], v[1], v[2], v[3]);
+    } else if (dtype == BF16) {
+        *glw(reinterpret_cast<uint2*>(static_cast<uint16_t*>(p) + i)) =
+            make_uint2(f_to_bf16_bits(v[0]) | f_to_bf16_bits(v[1]) << 16, f_to_bf16_bits(v[2]) | f_to_bf16_bits(v[3]) << 16);
+    } else {
+        *glw(reinterpret_cast<uint2*>(static_cast<uint16_t*>(p) + i)) =
+            make_uint2(f_to_h_bits(v[0]) | f_to_h_bits(v[1]) << 16, f_to_h_bits(v[2]) | f_to_h_bits(v[3]) << 16);
+    }
+}
+__device__ __forceinline__ void jm_finish(float (&v)[4], int lane, const __half* svh, const __half* bias, int col) {
+    fwht128(v, lane);
+    const auto sv_g = gl(svh);
+    const auto bi_g = gl(bias);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float t = v[j] * HAD_SCALE, sv = __half2float(sv_g[col + j]);
+        v[j] = bias ? fmaf(t, sv, __half2float(bi_g[col + j])) : t * sv;
+    }
+}
+__device__ __forceinline__ f16x16 jm_frag8(const uint4& lo, const uint4& hi) {
+    return __builtin_bit_cast(f16x16, u32x8{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w});  // bitcast-ok: whole u32x8 to f16x16, no lane extract
+}
+// Row-tiled batched input rotation (16 rows per WG, up to 4 layers): holds suh in registers across all 16 rows
+// (16x fewer WGs and suh loads than rot_in) and reads shared x once when args.shared_x != 0 (e.g. wq_a + wkv).
+extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_rot_in_batch(tf_ds_exl3_prot_args args) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int bid = (int)blockIdx.x;
+    if (args.shared_x) {
+        const int K = args.l[0].k;
+        const int n_blk_x = ((K >> 7) + 3) >> 2;
+        const int bx = bid % n_blk_x, row0 = (bid / n_blk_x) * 16;
+        const int blk = bx * 4 + wave;
+        if (blk * 128 >= K) return;
+        const int k = blk * 128 + 4 * lane;
+        float s[TF_DS_EXL3_PBATCH_MAX][4];
+#pragma unroll
+        for (int li = 0; li < TF_DS_EXL3_PBATCH_MAX; ++li)
+            if (li < args.n) jm_load4(reinterpret_cast<const void*>(args.l[li].suh), F16, k, s[li]);
+        const void* xp = reinterpret_cast<const void*>(args.l[0].x);
+        const int x_dtype = args.l[0].x_dtype;
+        const size_t ldx = (size_t)args.l[0].ldx;
+        for (int r = 0; r < 16; ++r) {
+            const int row = row0 + r;
+            if (row >= args.m) break;
+            float xv[4];
+            jm_load4(xp, x_dtype, (size_t)row * ldx + k, xv);
+#pragma unroll
+            for (int li = 0; li < TF_DS_EXL3_PBATCH_MAX; ++li) {
+                if (li < args.n) {
+                    float v[4] = {xv[0], xv[1], xv[2], xv[3]};
+                    rot128_in(v, s[li], lane);
+                    jm_store4(reinterpret_cast<void*>(args.l[li].xh), F16, (size_t)row * K + k, v);
+                }
+            }
+        }
+        return;
+    }
+    int li = 0;
+#pragma unroll
+    for (int q = 1; q < TF_DS_EXL3_PBATCH_MAX; ++q)
+        if (q < args.n && bid >= args.l[q].first_blk) li = q;
+    const tf_ds_exl3_prot_item& L = args.l[li];
+    const int local = bid - L.first_blk;
+    if (local >= L.n_blks) return;
+    const int K = L.k;
+    const int n_blk_x = ((K >> 7) + 3) >> 2;
+    const int bx = local % n_blk_x, row0 = (local / n_blk_x) * 16;
+    const int blk = bx * 4 + wave;
+    if (blk * 128 >= K) return;
+    const int k = blk * 128 + 4 * lane;
+    float s[4];
+    jm_load4(reinterpret_cast<const void*>(L.suh), F16, k, s);
+    const void* xp = reinterpret_cast<const void*>(L.x);
+    void* xhp = reinterpret_cast<void*>(L.xh);
+    const size_t ldx = (size_t)L.ldx;
+    for (int r = 0; r < 16; ++r) {
+        const int row = row0 + r;
+        if (row >= args.m) break;
+        float v[4];
+        jm_load4(xp, L.x_dtype, (size_t)row * ldx + k, v);
+        rot128_in(v, s, lane);
+        jm_store4(xhp, F16, (size_t)row * K + k, v);
+    }
+}
+// ldx elements): a wave a 128-column block, four blocks a program, a row a grid row.
+extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_rot_in_jm(const void* x, int32_t x_dtype, int64_t ldx,
+                                                                   const __half* suh, __half* xh, int32_t K) {
+    const int blk = blockIdx.x * 4 + (threadIdx.x >> 5), row = blockIdx.y, lane = threadIdx.x & 31;
+    if (blk * 128 >= K) return;
+    const int k = blk * 128 + 4 * lane;
+    float v[4], s[4];
+    jm_load4(x, x_dtype, (size_t)row * (size_t)ldx + k, v);
+    jm_load4(suh, F16, k, s);
+    rot128_in(v, s, lane);
+    jm_store4(xh, F16, (size_t)row * K + k, v);
+}
+// ==== the dense prompt GEMM: exl3.gemm (exl3_prefill.zig matmul on HIP) ==========================================
+// out [M, N] (row stride o_stride, bf16 or fp32) = H128(xh @ W_q) / sqrt(128) * svh for the rotated rows xh [M, K]
+// (rot_in's) and a layer's words in the strips layout: the trellis decoded inside the GEMM, so W_q is never written
+// (exl3.unpack + tri._gemm's work in one launch). The body is w-pf's pf_gemm (node0 ~/tfp/pf 867e6f5, after
+// w-exl3's w_gemm): a block is BM rows x one 128-column Hadamard strip over the whole K (no split); 8 waves (4 rows x
+// 2 columns of the block), each decoding one of the strip's 8 tiles per k tile into LDS ([k half][column][8] halves,
+// bank-conflict free) from raw words staged in its own LDS slot, the decode of stage s + 1 split around the WMMAs
+// of stage s, raw words PFS stages ahead in registers, the A rows double-buffered in LDS. BM = 256 with one k tile a
+// stage (16 accumulators a wave) where the grid keeps >= 120 blocks, else BM = 128; two k tiles a stage either way
+// (BM = 256 with one: wo_b 20%, wq_b 6% slower at the same bits; p-pre ~/tfp/ppre/bench/gemmbench). Changes here: strips
+// addressing (stride_k, stride_nb), global loads, bf16 / fp32 output with jm_finish()'s epilogue order (H, *
+// 1/sqrt(128), * svh), even K2 only (every dense linear of the checkpoint).
+namespace {
+
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+
+// LDS-only workgroup barrier (matches exl3_pf.hip): avoids GL0 cache invalidation on every K-stage and epilogue pass.
+__device__ __forceinline__ void jm_gemm_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// Full-rate 16-bit MUL1 products (matches exl3_pf.hip PF_PK16): v_mul_lo_u32 is quarter rate on gfx11.5, whereas
+// v_pk_mul_lo_u16 + v_mad_u32_u16 run at full rate and compute the exact same 32-bit products mod 2^32.
+__device__ __forceinline__ uint32_t jm_gemm_mul1_hi(uint32_t r) {
+    uint32_t h, p;
+    asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(h) : "v"(r), "s"(0x83dc0000u));
+    asm("v_mad_u32_u16 %0, %1, %2, %3 op_sel:[1,0,0,0]" : "=v"(p) : "v"(r), "s"(0xd12du), "v"(h));
+    return p;
+}
+__device__ __forceinline__ uint32_t jm_gemm_mul1_lo(uint32_t w) {
+    uint32_t h, p;
+    asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(h) : "v"(w), "s"(0x83dc0000u));
+    asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(p) : "v"(w), "s"(0xd12du), "v"(h));
+    return p;
+}
+template <int K>
+__device__ __forceinline__ uint32_t jm_gemm_decode_pair(uint32_t r) {
+    const uint32_t s0 = __builtin_amdgcn_sad_u8(jm_gemm_mul1_hi(r), 0u, 0x64006400u);
+    const uint32_t s = __builtin_amdgcn_sad_hi_u8(jm_gemm_mul1_lo(__builtin_amdgcn_alignbit(r, r, 16 - K)), 0u, s0);
+    h2 hv = __builtin_bit_cast(h2, s);  // bitcast-ok: a whole u32 to f16x2, no lane extract
+    hv = __builtin_elementwise_fma(hv, __builtin_bit_cast(h2, 0x1eee1eeeu), __builtin_bit_cast(h2, 0xc931c931u));  // bitcast-ok: whole-vector constants
+    return __builtin_bit_cast(uint32_t, hv);  // bitcast-ok: a whole f16x2 to u32, no lane extract
+}
+
+// the tile window of a pair: words j, j + 1 of the staged tile (a wrap word after its last), alignbit shift sh
+template <int K>
+struct jm_GemmLaneDec {
+    int j[4], sh[4];
+    __device__ __forceinline__ explicit jm_GemmLaneDec(int lane) {
+        constexpr int TB = 256 * K;
+        const int col = lane & 15, h = lane >> 4;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int p0 = 32 * (col & 7) + 8 * q + 4 * (col >> 3) + 2 * h;
+            int b = ((p0 + 1) * K - 16 + TB) % TB;
+            if (b == 0) b = TB;
+            j[q] = (b - 1) >> 5;
+            sh[q] = 32 - (b - 32 * j[q]);
+        }
+    }
+};
+
+// one tile's raw words, lane-strided
+template <int K>
+struct jm_GemmRaw {
+    static constexpr int TW = 8 * K, NL = (TW + 31) / 32;
+    uint32_t w[NL];
+    __device__ __forceinline__ void load(const uint32_t* p, int lane) {
+#pragma unroll
+        for (int i = 0; i < NL; ++i) {
+            const int idx = i * 32 + lane;
+            // Cacheable branchless global loads: every dense weight strip is reused across all M/BM row tiles.
+            w[i] = *(gl(p) + (idx < TW ? idx : 0));
+        }
+    }
+    __device__ __forceinline__ void stage(uint32_t* st, int lane) const {   // st[0..TW), st[TW] = st[0]
+#pragma unroll
+        for (int i = 0; i < NL; ++i) {
+            const int idx = i * 32 + lane;
+            if (idx < TW) {
+                st[idx] = w[i];
+                if (idx == 0) st[TW] = w[i];
+            }
+        }
+    }
+};
+
+typedef _Float16 jm_GemmBTile[2][16][8];
+
+template <int K>
+struct jm_GemmWords {
+    uint32_t w[4][2];
+    __device__ __forceinline__ void read(const uint32_t* st, const jm_GemmLaneDec<K>& d) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            w[q][0] = st[d.j[q]];
+            w[q][1] = st[d.j[q] + 1];
+        }
+    }
+    __device__ __forceinline__ void decode_store(const jm_GemmLaneDec<K>& d, jm_GemmBTile& bt, int lane) const {
+        uint32_t v[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) v[q] = jm_gemm_decode_pair<K>(__builtin_amdgcn_alignbit(w[q][0], w[q][1], d.sh[q]));
+        *reinterpret_cast<u32x4*>(&bt[lane >> 4][lane & 15][0]) = (u32x4){v[0], v[1], v[2], v[3]};
+    }
+};
+
+__device__ __forceinline__ f16x16 jm_gemm_load_b(const jm_GemmBTile& bt, int col) {
+    const u32x4 lo = *reinterpret_cast<const u32x4*>(&bt[0][col][0]);
+    const u32x4 hi = *reinterpret_cast<const u32x4*>(&bt[1][col][0]);
+    return __builtin_bit_cast(f16x16, u32x8{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w});  // bitcast-ok: whole u32x8 to f16x16, no lane extract
+}
+
+__device__ __forceinline__ f16x16 jm_gemm_load_a(const _Float16* row16) {
+    const uint4* p = reinterpret_cast<const uint4*>(row16);
+    return jm_frag8(p[0], p[1]);
+}
+
+template <int K2, int BM, int BK>
+__device__ __forceinline__ void jm_gemm_body(const _Float16* xh, const uint32_t* words, int64_t stride_k, int64_t stride_nb,
+                                          const __half* svh, void* out, int out_f32, int64_t o_stride, int M, int Kd, int N,
+                                          int bid) {
+    static_assert((K2 & 1) == 0, "exl3.gemm: even K2");
+    constexpr int K = K2 / 2, TW = 8 * K;
+    constexpr int THREADS = 256;
+    constexpr int RBW = BM / 64;                     // row blocks per wave (waves 4 rows x 2 columns)
+    constexpr int AROW = BK * 16 + 8;                // halves per staged A row (8 halves of bank padding)
+    constexpr int SEGS = BM * BK * 2, SPT = SEGS / THREADS;   // 16-byte A segments per stage
+    constexpr int PFS = BK == 1 ? 4 : 2;             // stages of raw words in flight (4 k tiles)
+    constexpr int CSW = 132;                         // epilogue floats per row
+    constexpr int AS_B = 2 * BM * AROW * 2, BS_B = 2 * BK * 8 * (int)sizeof(jm_GemmBTile), CS_B = 32 * CSW * 4;
+    static_assert(SEGS % THREADS == 0, "A segments");
+    __shared__ __attribute__((aligned(16))) unsigned char smem[AS_B + BS_B > CS_B ? AS_B + BS_B : CS_B];
+    __shared__ __attribute__((aligned(16))) uint32_t sts[8][BK][TW + 1];
+    _Float16 (*As)[BM][AROW] = reinterpret_cast<_Float16 (*)[BM][AROW]>(smem);
+    jm_GemmBTile (*Bs)[BK][8] = reinterpret_cast<jm_GemmBTile (*)[BK][8]>(smem + AS_B);
+    float* cs = reinterpret_cast<float*>(smem);
+
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    // Swizzle blocks in groups of GROUP_N strips across all M-tiles so concurrent WGs reuse both weight strips
+    // (m_tiles x) and input row tiles (GROUP_N x) inside L2 (4 MiB) and MALL (32 MiB).
+    const int strips = N / 128;
+    const int m_tiles = (M + BM - 1) / BM;
+    constexpr int GROUP_N = 8;
+    const int group_size = GROUP_N * m_tiles;
+    const int group_id = bid / group_size;
+    const int strip0 = group_id * GROUP_N;
+    const int rem_strips = strips - strip0;
+    const int gn = rem_strips < GROUP_N ? rem_strips : GROUP_N;
+    const int in_group = bid - group_id * group_size;
+    const int strip = strip0 + (in_group % gn);
+    const int m0 = (in_group / gn) * BM;
+    const int KT = Kd / 16, NS = KT / BK;
+    const int wr = wave >> 1, wc = wave & 1;
+    const uint32_t* tbase = words + strip * stride_nb + wave * TW;   // this wave's tile of the strip, k tile 0
+    const jm_GemmLaneDec<K> ld(lane);
+    uint32_t (*st)[TW + 1] = sts[wave];
+
+    u32x4 areg[SPT];
+#define TF_DS_EXL3_A_LOAD(s_)                                                                                           \
+    _Pragma("unroll") for (int i = 0; i < SPT; ++i) {                                                                   \
+        const int sg_ = tid + i * THREADS, r_ = sg_ / (BK * 2), q_ = sg_ % (BK * 2), row_ = m0 + r_;                     \
+        const int rr_ = row_ < M ? row_ : (M - 1);                                                                      \
+        areg[i] = *gl(reinterpret_cast<const u32x4*>(xh + (size_t)rr_ * Kd + (s_) * BK * 16 + q_ * 8));                 \
+    }
+#define TF_DS_EXL3_A_STORE(buf_)                                                                                        \
+    _Pragma("unroll") for (int i = 0; i < SPT; ++i) {                                                                   \
+        const int sg_ = tid + i * THREADS, r_ = sg_ / (BK * 2), q_ = sg_ % (BK * 2);                                     \
+        *reinterpret_cast<u32x4*>(&As[buf_][r_][q_ * 8]) = areg[i];                                                     \
+    }
+
+    f32x8 acc[RBW][4];
+#pragma unroll
+    for (int i = 0; i < RBW; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = (f32x8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    // raw ring: ring[u] holds stage s + 1 at stage s = s0 + u (u = s % PFS); stage 0 decoded here
+    jm_GemmRaw<K> ring[PFS][BK];
+    {
+        jm_GemmRaw<K> r0[BK];
+#pragma unroll
+        for (int kk = 0; kk < BK; ++kk) r0[kk].load(tbase + (int64_t)kk * stride_k, lane);
+#pragma unroll
+        for (int u = 0; u < PFS; ++u)
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk)
+                if (u + 1 < NS) ring[u][kk].load(tbase + (int64_t)((u + 1) * BK + kk) * stride_k, lane);
+        TF_DS_EXL3_A_LOAD(0)
+#pragma unroll
+        for (int kk = 0; kk < BK; ++kk) r0[kk].stage(st[kk], lane);
+        __builtin_amdgcn_wave_barrier();
+#pragma unroll
+        for (int kk = 0; kk < BK; ++kk) {
+            jm_GemmWords<K> w;
+            w.read(st[kk], ld);
+            w.decode_store(ld, Bs[0][kk][wave], lane);
+        }
+        TF_DS_EXL3_A_STORE(0)
+    }
+    jm_gemm_lds_barrier();
+
+    // Steady-state unguarded K-loop: eliminates divergent branches and lets vmcnt keep ring prefetches in flight.
+    int s0 = 0;
+    for (; s0 + 2 * PFS < NS; s0 += PFS) {
+#pragma unroll
+        for (int u = 0; u < PFS; ++u) {
+            const int s = s0 + u;
+            const int buf = s & 1;
+            TF_DS_EXL3_A_LOAD(s + 1)
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk) {
+                ring[u][kk].stage(st[kk], lane);
+                ring[u][kk].load(tbase + (int64_t)((s + 1 + PFS) * BK + kk) * stride_k, lane);
+            }
+            __builtin_amdgcn_wave_barrier();
+            jm_GemmWords<K> wn[BK];
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk) wn[kk].read(st[kk], ld);
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk) {
+                f16x16 B[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) B[j] = jm_gemm_load_b(Bs[buf][kk][wc * 4 + j], lane & 15);
+#pragma unroll
+                for (int i = 0; i < RBW; ++i) {
+                    const f16x16 A = jm_gemm_load_a(&As[buf][wr * (RBW * 16) + i * 16 + (lane & 15)][kk * 16]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[i][j] = wmma(A, B[j], acc[i][j]);
+                }
+            }
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk) wn[kk].decode_store(ld, Bs[buf ^ 1][kk][wave], lane);
+            TF_DS_EXL3_A_STORE(buf ^ 1)
+            jm_gemm_lds_barrier();
+        }
+    }
+    for (; s0 < NS; s0 += PFS) {
+#pragma unroll
+        for (int u = 0; u < PFS; ++u) {
+            const int s = s0 + u;
+            if (s >= NS) break;
+            const int buf = s & 1;
+            const bool next = s + 1 < NS;
+            if (next) {
+                TF_DS_EXL3_A_LOAD(s + 1)
+#pragma unroll
+                for (int kk = 0; kk < BK; ++kk) {
+                    ring[u][kk].stage(st[kk], lane);
+                    if (s + 1 + PFS < NS) ring[u][kk].load(tbase + (int64_t)((s + 1 + PFS) * BK + kk) * stride_k, lane);
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
+            jm_GemmWords<K> wn[BK];
+            if (next) {
+#pragma unroll
+                for (int kk = 0; kk < BK; ++kk) wn[kk].read(st[kk], ld);
+            }
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk) {
+                f16x16 B[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) B[j] = jm_gemm_load_b(Bs[buf][kk][wc * 4 + j], lane & 15);
+#pragma unroll
+                for (int i = 0; i < RBW; ++i) {
+                    const f16x16 A = jm_gemm_load_a(&As[buf][wr * (RBW * 16) + i * 16 + (lane & 15)][kk * 16]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[i][j] = wmma(A, B[j], acc[i][j]);
+                }
+            }
+            if (next) {
+#pragma unroll
+                for (int kk = 0; kk < BK; ++kk) wn[kk].decode_store(ld, Bs[buf ^ 1][kk][wave], lane);
+                TF_DS_EXL3_A_STORE(buf ^ 1)
+            }
+            jm_gemm_lds_barrier();
+        }
+    }
+#undef TF_DS_EXL3_A_LOAD
+#undef TF_DS_EXL3_A_STORE
+
+    // epilogue in passes of 32 rows: C -> LDS (fp32), each row's 128 columns through jm_finish (H, 1/sqrt(128), svh)
+    constexpr int PPW = RBW / 2;                     // passes per wave row group
+#pragma unroll
+    for (int pass = 0; pass < 4 * PPW; ++pass) {
+        if (wr == pass / PPW) {
+            const int i0 = (pass % PPW) * 2;
+#pragma unroll
+            for (int ii = 0; ii < 2; ++ii)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        cs[(ii * 16 + 2 * r + (lane >> 4)) * CSW + (wc * 4 + j) * 16 + (lane & 15)] = acc[i0 + ii][j][r];
+        }
+        jm_gemm_lds_barrier();
+        for (int rr = wave; rr < 32; rr += 8) {
+            const int row = m0 + pass * 32 + rr;
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = cs[rr * CSW + lane * 4 + i];
+            jm_finish(v, lane, svh, nullptr, strip * 128 + lane * 4);
+            if (row < M) jm_store4(out, out_f32 ? F32 : BF16, (size_t)row * o_stride + strip * 128 + lane * 4, v);
+        }
+        jm_gemm_lds_barrier();
+    }
+}
+
+}  // namespace
+
+// exl3.gemm {k2, cb 2, bm 128 | 256}: grid (N / 128) * ceil(M / bm), block 256, no dynamic LDS
+#define TF_DS_EXL3_GEMM(K2_, BM_, BK_)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_gemm_jm_k##K2_##_m##BM_(                                  \
+        const _Float16* xh, const uint32_t* words, int64_t stride_k, int64_t stride_nb, const __half* svh, void* out,  \
+        int64_t o_stride, int32_t m, int32_t k, int32_t n, int32_t out_f32) {                                          \
+        jm_gemm_body<K2_, BM_, BK_>(xh, words, stride_k, stride_nb, svh, out, out_f32, o_stride, m, k, n, (int)blockIdx.x);\
+    }                                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_gemm_batch_k##K2_##_m##BM_(tf_ds_exl3_pgemm_args args) { \
+        const int gbid = (int)blockIdx.x;                                                                               \
+        int li = 0;                                                                                                     \
+        _Pragma("unroll") for (int q = 1; q < TF_DS_EXL3_PBATCH_MAX; ++q)                                               \
+            if (q < args.n && gbid >= args.l[q].first_wg) li = q;                                                       \
+        const tf_ds_exl3_pgemm_item& L = args.l[li];                                                                    \
+        jm_gemm_body<K2_, BM_, BK_>(reinterpret_cast<const _Float16*>(L.xh), reinterpret_cast<const uint32_t*>(L.words),   \
+                                 L.stride_k, L.stride_nb, reinterpret_cast<const __half*>(L.svh),                       \
+                                 reinterpret_cast<void*>(L.out), L.out_f32, L.o_stride, args.m, L.k, L.n,               \
+                                 gbid - L.first_wg);                                                                    \
+    }
+TF_DS_EXL3_GEMM(8, 128, 1)
+TF_DS_EXL3_GEMM(8, 256, 2)
+TF_DS_EXL3_GEMM(10, 128, 1)
+TF_DS_EXL3_GEMM(10, 256, 2)
+TF_DS_EXL3_GEMM(12, 128, 1)
+TF_DS_EXL3_GEMM(12, 256, 2)
+TF_DS_EXL3_GEMM(16, 128, 1)
+TF_DS_EXL3_GEMM(16, 256, 2)
+#undef TF_DS_EXL3_GEMM
+} // namespace jm_pf
+
+
 // ==== routed experts (exl3_experts.zig): experts.cu's plain kernels =================================================
 
 namespace {
