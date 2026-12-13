@@ -100,4 +100,5 @@ fi
 # this host's CPU list for the rank (taskset -c syntax) instead of the conf's ENGINE_CPUS, in $here/engine-cpus: on the helper's host
 # it must leave out the helper's CPU (an engine thread on it delays the helper's poll, and a late reply trips the deadline)
 if [ -s "$here/engine-cpus" ]; then ec=$(head -n 1 "$here/engine-cpus" | tr -cd '0-9,-'); [ -n "$ec" ] && ENGINE_CPUS=$ec; fi
-exec flock -n /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"
+# Keep the lock in the rank process, so a signal to this PID reaches the engine.
+exec flock -n -F /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"
