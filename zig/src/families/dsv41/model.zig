@@ -775,6 +775,7 @@ pub const Model = struct {
         }
         if (inline_keep) m.bindCuts(try m.arena.take(2 * m.snapBytes()));
         if (m.tail.enabled) try m.tail.reserve(m, a);
+        errdefer m.tail.closeEarly();
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
@@ -892,6 +893,7 @@ pub const Model = struct {
         m.joinAhead();
         m.stream.synchronize() catch {};
         m.tail.client.close();
+        m.tail.closeEarly();
         m.zip_trace.flush();
         m.zip_trace.deinit();
         if (m.eh) |*eh| if (eh.prefetch) |ring| ring.deinit();
@@ -1627,9 +1629,14 @@ pub const Model = struct {
             // Post L17 on the producer; the helper repeats the L18 mix using only h and carried pre.
             if (n != 4096 or s != 2048 or start + n > replay or sh[0].kv_layer != 14 or sh[1].kv_layer != 14 or
                 sh[0].kk != 512 or sh[1].kk != 512) return error.OutOfStep;
+            // ZIP has private h/pre/cidx for each half. The keys at L14 are
+            // already final. Drain every queued reader before a rewind or reuse.
+            errdefer m.tail.drainEarly() catch {};
             try prompt.attnMixes(e, hs[0], 18);
+            try m.tail.postEarly(m, hs[0], start, 0);
             if (pend) |q| try e.comm.gatherEnd(q, e.s);
             try prompt.attnMixes(e, hs[1], 18);
+            try m.tail.postEarly(m, hs[1], start, 1);
             try m.tail.stage(m, hs, start);
             return false;
         }

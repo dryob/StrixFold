@@ -28,8 +28,71 @@ pub const Cursor = struct {
     }
 };
 
+// Rank 0 only. One producer stream consumes the two immutable halves after
+// their individual HC posts. The socket retains the other host slot until join.
+const Stage = if (gpu.backend == .hip) struct {
+    stream: gpu.Stream,
+    posted: [2]gpu.Event,
+    first_done: gpu.Event,
+    post_ns: u64 = 0,
+    slots: [2]gpu.HostBuffer,
+    indices: gpu.HostBuffer,
+
+    fn init(d: *const gpu.Driver) !Stage {
+        var stream = try gpu.Stream.init(d, true);
+        errdefer stream.deinit();
+        var a = try gpu.Event.init(d, false);
+        errdefer a.deinit();
+        var b = try gpu.Event.init(d, false);
+        errdefer b.deinit();
+        var done = try gpu.Event.init(d, false);
+        errdefer done.deinit();
+        var first = try gpu.HostBuffer.alloc(d, input_bytes);
+        errdefer first.free();
+        var second = try gpu.HostBuffer.alloc(d, input_bytes);
+        errdefer second.free();
+        return .{ .stream = stream, .posted = .{ a, b }, .first_done = done, .slots = .{ first, second }, .indices = try gpu.HostBuffer.alloc(d, batch * 512 * 8) };
+    }
+
+    fn download(s: *Stage, dst: []u8, src: u64) !void {
+        const d = s.stream.d;
+        try d.check(d.api.hipMemcpyDtoHAsync(dst.ptr, gpu.abi.ptr(src), dst.len, s.stream.handle), "P14 pinned D2H");
+    }
+
+    fn push(s: *Stage, m: anytype, ch: *prompt.Chunk, start: usize, i: usize) !void {
+        if (ch.start != start + i * half or ch.n != half) return error.BadChunk;
+        if (i == 0) s.post_ns = m.now();
+        try s.posted[i].record(m.stream);
+        try s.stream.wait(s.posted[i]);
+        const dst = s.slots[(start / batch) % 2].bytes[i * (input_bytes / 2) ..][0 .. input_bytes / 2];
+        const end = half * (40960 + 16 + 2048);
+        try s.download(dst[0 .. half * 40960], ch.h);
+        try s.download(dst[half * 40960 ..][0 .. half * 16], ch.pre);
+        try s.download(s.indices.bytes[i * half * 4096 ..][0 .. half * 4096], ch.cidx);
+        try s.download(dst[end..][0 .. half * 128], m.view.comp_codes[14] + ch.start * 128);
+        try s.download(dst[end + half * 128 ..], m.view.comp_scales[14] + ch.start * 16);
+        if (i == 0) try s.first_done.record(s.stream);
+    }
+
+    fn convert(s: *Stage, start: usize, i: usize) !void {
+        const src = s.indices.slice(i64)[i * half * 512 ..][0 .. half * 512];
+        const dst = s.slots[(start / batch) % 2].bytes[i * (input_bytes / 2) + half * (40960 + 16) ..][0 .. half * 2048];
+        try narrow(src, dst, start + i * half);
+    }
+
+    fn close(s: *Stage) void {
+        s.stream.synchronize() catch return; // failed device: do not release an in-flight page
+        s.stream.deinit();
+        for (&s.posted) |*ev| ev.deinit();
+        s.first_done.deinit();
+        for (&s.slots) |*buf| buf.free();
+        s.indices.free();
+    }
+} else void;
+
 pub const State = struct {
     enabled: bool = false,
+    early: ?Stage = null,
     client: @import("tail_ipc.zig").Client = .{},
     running: bool = false,
     cursor: Cursor = .{},
@@ -41,12 +104,31 @@ pub const State = struct {
     wide: []i64 = &.{},
     result: []u8 = &.{},
 
+    pub fn closeEarly(t: *State) void {
+        if (gpu.backend == .hip) if (t.early) |*s| s.close();
+        t.early = null;
+    }
+    pub fn drainEarly(t: *State) !void {
+        if (gpu.backend == .hip) if (t.early) |*s| try s.stream.synchronize();
+    }
+    pub fn postEarly(t: *State, m: anytype, ch: *prompt.Chunk, start: usize, i: usize) !void {
+        if (gpu.backend == .hip) if (t.early) |*s| try s.push(m, ch, start, i);
+    }
+
     pub fn reserve(t: *State, m: anytype, a: std.mem.Allocator) !void {
         t.stride = m.snapBytes();
         if (m.eng.ringBytes() != ring_bytes or m.cfg.layers != 40 or m.cfg.ratios[20] != 1 or m.cfg.ratios[14] != 2) return error.BadSetting;
         t.snapshots = try m.arena.take(5 * t.stride);
         t.result = try a.alloc(u8, output_bytes);
         if (m.rank == 0) {
+            if (gpu.backend == .hip) if (std.c.getenv("TF_DS_TAIL_EARLY_D2H")) |opt| {
+                if (std.mem.eql(u8, std.mem.span(opt), "1")) {
+                    t.early = try Stage.init(m.ctx.d);
+                    for (&t.input, t.early.?.slots) |*dst, src| dst.* = src.bytes;
+                    std.log.info("P14 rank0 early D2H: two pinned slots, independent half events", .{});
+                    return;
+                }
+            };
             for (&t.input) |*slot| slot.* = try a.alloc(u8, input_bytes);
             t.wide = try a.alloc(i64, half * 512);
         }
@@ -82,6 +164,19 @@ pub const State = struct {
         try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, t.image(start, 0), m.eng.cuts[0].buf, t.stride);
         try m.snapCopy(t.slot, t.image(start, 1), true);
         if (m.rank != 0) return;
+        if (gpu.backend == .hip) if (t.early) |*s| {
+            const entered = m.now();
+            try s.first_done.synchronize();
+            // Never rewind for a bad A selection until B and both snapshots drain.
+            const first = s.convert(start, 0);
+            try s.stream.synchronize();
+            try m.stream.synchronize();
+            try m.coll.check();
+            try first;
+            try s.convert(start, 1);
+            std.log.info("P14 early D2H start={d} post_to_stage_ns={d} stage_ns={d}", .{ start, entered - s.post_ns, m.now() - entered });
+            return;
+        };
         // Drain both closed gathers before copying and reusing the ZIP buffers.
         try m.stream.synchronize();
         try m.coll.check();
