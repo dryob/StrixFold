@@ -246,8 +246,20 @@ pub fn hcPrePf(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, no
             break :blk ps.h_out;
         } else h;
         try t.runHip("aux.hc_hot", fm, tri_aux.hcGrid(rows), ma);
+        const op = @import("optrace.zig");
+        if (op.active != null) {
+            try op.mix("h", src, rows * d * 8);
+            try op.mix("cc", out, rows * d * 2);
+            try op.mix("part", part, rows * 40 * 32 * 4);
+        }
         const fa: tri_aux.HcFinishArgs = .{ .x = src, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w, .out = out, .pre_out = pre_out, .post = post, .comb = comb, .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = 1 };
         try t.runHip("aux.hc_finish", ff, .{ u(rows), 1, 1 }, fa);
+        if (op.active != null) {
+            try op.mix("x", out, rows * d * 2);
+            try op.mix("pre", pre_out, rows * 16);
+            try op.mix("post", post, rows * 16);
+            try op.mix("comb", comb, rows * 64);
+        }
         return src;
     };
     const src = try hcMixPf(t, h, fn_w, part, posted, post, comb, rows, d);

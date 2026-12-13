@@ -186,6 +186,7 @@ pub fn rotInBatch(k: *const Kernels, stream: gpu.Stream, xs: []const u64, x_dtyp
 /// rotated rows go straight into it; else unpack writes W_q and the Triton GEMM reads it.
 pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x: u64, x_dtype: DType, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !void {
     try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
+    try @import("optrace.zig").rotated(out, ws.xh, m * l.k * 2);
     if (k.gemm[l.k2][gemmTile(l.n, m)] != null) return gemm(k, t.stream, l, ws.xh, out, out_type, os, m);
     try unpack(k, t.stream, l, ws.w);
     try tri_markov.matmul(t, ws.xh, ws.w, ws.h, l.svh, null, out, out_type, os, m, l.k, l.n);
@@ -223,6 +224,7 @@ pub fn matmulBatch(k: *const Kernels, t: tri.Tri, ws: Workspace, ls: []const wei
             const bm: usize = if (tile == 1) 256 else 128;
             const mt = (m + bm - 1) / bm;
             var gargs: PGemmArgs = .{ .n = @intCast(ls.len), .m = @intCast(m) };
+            for (ls, 0..) |l, i| try @import("optrace.zig").rotated(outs[i], xhs[i], m * l.k * 2);
             var total_wgs: usize = 0;
             for (ls, 0..) |l, i| {
                 const s = exl3_linear.strides(l);

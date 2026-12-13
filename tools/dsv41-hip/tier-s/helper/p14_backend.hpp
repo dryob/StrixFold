@@ -194,6 +194,14 @@ struct Backend {
     Address logits{}, ids{}, wts{}, shared{}, up{}, gate{}, act{}, xg{}, xu{}, xd{}, z{}, order{}, jobs_buf{}, meta{};
     uint64_t next=0, serial=0;
     bool warming=true;
+    // Only armed by the standalone diagnostic after normal warm-up. No live IPC.
+    using Tap = void (*)(void*,const string&,Address,size_t);
+    Tap trace=nullptr;
+    void* trace_ctx=nullptr;
+    int trace_start=0;
+    void dump(const string& tag,Address addr,size_t bytes,int rank=-1) {
+        if(trace) trace(trace_ctx,to_string(trace_start)+"."+tag+(rank<0?"":".r"+to_string(rank)),addr,bytes);
+    }
     static uint64_t mono() {
         timespec t{}; clock_gettime(CLOCK_MONOTONIC,&t);
         return uint64_t(t.tv_sec)*1000000000ULL+t.tv_nsec;
@@ -231,6 +239,7 @@ struct Backend {
         check((tr.k2==8||tr.k2==10||tr.k2==12||tr.k2==16) && tr.size==uint64_t(k)*n*k2/16,"linear "+name);
         const int64_t stride=32*k2;
         launch("tf_ds_exl3_rot_in_jm",(k+511)/512,nrow,128,in,1,int64_t(k),pack.get(name+".suh",k*2),rot,k);
+        if(trace && (name.ends_with(".qa") || name.ends_with(".kv"))) dump(name+"_rot",rot,nrow*k*2);
         launch("tf_ds_exl3_gemm_jm_k"+to_string(k2)+"_m256",n/128*(nrow/256),1,256,
                rot,tr.addr,stride,(k/16)*stride,pack.get(name+".svh",n*2),out,int64_t(n),nrow,k,n,int(fp32));
     }
@@ -244,15 +253,31 @@ struct Backend {
         tf_ds_aux_hc_hot_args hot{h,dst,gathered,post,comb,pack.get(name+".fn",24*4*hidden*4),part,
             nrow*hidden,nrow,posted?2:1,posted?3:2,0,pre,x};
         launch("tf_ds_aux_hc_hot_d5120",10*(nrow/32),1,256,hot);
+        if(trace) {
+            dump(name+".h",dst,nrow*hidden*8);
+            dump(name+".cc",x,nrow*hidden*2);
+            dump(name+".part",part,nrow*40*32*4);
+        }
         tf_ds_aux_hc_finish_args finish{dst,part,pack.get(name+".base",24*4),pack.get(name+".scale",3*4),pre,
             pack.get(name+".norm",hidden*2),x,pre_out,post,comb,1e-20f,1e-6f,nrow,20,1,0};
         launch("tf_ds_aux_hc_finish_d5120",nrow,1,256,finish);
+        if(trace) {
+            dump(name+".x",x,nrow*hidden*2);
+            dump(name+".pre",pre_out,nrow*16);
+            dump(name+".post",post,nrow*16);
+            dump(name+".comb",comb,nrow*64);
+        }
         h=dst;pre=pre_out;
     }
     void moe(const string& layer,int li) {
         tf_ds_aux_gate_args ga{x,pack.get(layer+".gate.weight",experts*hidden*2),logits,nrow,experts,0,0};
         launch("tf_ds_aux_gate_logits_d5120",nrow/128,experts/64,256,ga);
+        if(trace) dump(layer+".logits",logits,nrow*experts*4);
         math("route",nrow,logits,pack.get(layer+".gate.bias",experts*4),ids,wts);
+        if(trace) {
+            dump(layer+".ids",ids,nrow*picks*4);
+            dump(layer+".wts",wts,nrow*picks*4);
+        }
         for(int r=0;r<2;r++) {
             const string name=layer+".ranks."+to_string(r);
             const auto& set=routed[li][r];
@@ -265,12 +290,27 @@ struct Backend {
             for(int k:set.gu) pf(string(k==12?"":"jm_")+"gu64_k"+to_string(k),jobs*(width/128));
             for(int k:set.down) pf(string(k==12?"":"jm_")+"down64_k"+to_string(k),jobs*(hidden/256));
             pf("jm_combine",std::min((nrow*(hidden/4)+255)/256,8192));
+            if(trace) {
+                dump(layer+".order",order,nrow*picks*4,r);
+                dump(layer+".xg",xg,nrow*picks*hidden*2,r);
+                dump(layer+".xu",xu,nrow*picks*hidden*2,r);
+                dump(layer+".xd",xd,nrow*picks*width*2,r);
+                dump(layer+".z",z,nrow*picks*hidden*4,r);
+                dump(layer+".routed",a.out,nrow*hidden*4,r);
+            }
             dense(name+".shared.w1",x,gate,hidden,width,true);
             dense(name+".shared.w3",x,up,hidden,width,true);
             math("swiglu",nrow*width/256,gate,up,act);
             dense(name+".shared.w2",act,shared,width,hidden,true);
+            if(trace) {
+                dump(layer+".gate",gate,nrow*width*4,r);
+                dump(layer+".up",up,nrow*width*4,r);
+                dump(layer+".act",act,nrow*width*2,r);
+                dump(layer+".down",shared,nrow*hidden*4,r);
+            }
             edit(name+".se",shared);
             math("add",nrow*hidden/256,a.out,shared);
+            if(trace) dump(layer+".moe",a.out,nrow*hidden*4,r);
         }
     }
     void half(int i,int start) {
@@ -282,39 +322,66 @@ struct Backend {
         copy(history+start*128,codes,nrow*128);
         copy(scales+start*16,codes+nrow*128,nrow*16);
         math("widen",nrow,selection,idx);
+        if(trace) {
+            trace_start=start;
+            dump("18.pre_in",pre,nrow*16);
+            dump("18.selection",idx,nrow*512*8);
+            dump("18.codes14",history+start*128,nrow*128);
+            dump("18.scales14",scales+start*16,nrow*16);
+        }
         const Address co=pack.get("cos",pack.limit*128)+start*128, si=pack.get("sin",pack.limit*128)+start*128;
         auto rope=[&](Address p,int heads,int dim,int inv=0,int exact=0){math("rope",nrow*heads,p,co,si,heads,dim,inv,exact);};
         auto rms=[&](Address p,int dim,const string& norm,int exact=0){math("rms",nrow,p,pack.get(norm,dim*2),p,dim,exact);};
         for(int li=0;li<2;li++) {
             const string layer=to_string(18+li);
             hc(layer+".am",h,pre,li*2);
-            dense(layer+".qa",x,qr,hidden,1280);rms(qr,1280,layer+".qn");
-            dense(layer+".kv",x,kv,hidden,512);rms(kv,512,layer+".kn");rope(kv,1,512);
+            dense(layer+".qa",x,qr,hidden,1280);
+            if(trace) dump(layer+".qa",qr,nrow*1280*2);
+            rms(qr,1280,layer+".qn");
+            dense(layer+".kv",x,kv,hidden,512);
+            if(trace) {dump(layer+".kv",kv,nrow*512*2);dump(layer+".qn",qr,nrow*1280*2);}
+            rms(kv,512,layer+".kn");rope(kv,1,512);
             const Address ring=rings+li*ring_size;
             math("window",nrow,kv,ring,win,start,nrow);
             math("ring",144,win,ring,start,nrow);
+            if(trace) dump(layer+".window",win,(nrow+std::min(start,127))*512*2);
             for(int r=0;r<2;r++) {
                 const string name=layer+".ranks."+to_string(r);
-                dense(name+".qb",qr,q,1280,16384);rope(q,32,512);
+                dense(name+".qb",qr,q,1280,16384);
+                if(trace) dump(layer+".qb",q,nrow*16384*2,r);
+                rope(q,32,512);
+                if(trace) dump(layer+".qrope",q,nrow*16384*2,r);
                 tf_ds_aux_attn_args a{q,win,pos+8*std::max(0,start-127),history,scales,idx,pos+8*start,0,0,0,
                     pack.get(name+".sink",32*4),att,0,0,0,512,nrow,32,128,1,14,0,0.04419417382415922f,0};
                 launch("tf_ds_aux_sparse_attn_h32_d512",nrow,1,256,a);
+                if(trace) dump(layer+".att",att,nrow*16384*2,r);
                 rope(att,32,512,1);
+                if(trace) dump(layer+".inv",att,nrow*16384*2,r);
                 for(int g=0;g<4;g++) {
                     math("slice",nrow,att,slice,g);
                     dense(name+".oa."+to_string(g),slice,group,4096,1024);
                     math("join",nrow,group,joined,g);
                 }
                 const Address partial=gathered+r*nrow*hidden*4;
-                dense(name+".ob",joined,partial,4096,hidden,true); edit(name+".oe",partial);
+                dense(name+".ob",joined,partial,4096,hidden,true);
+                if(trace) {dump(layer+".oa",joined,nrow*4096*2,r); dump(layer+".ob",partial,nrow*hidden*4,r);}
+                edit(name+".oe",partial);
+                if(trace) dump(layer+".oe",partial,nrow*hidden*4,r);
             }
             hc(layer+".fm",h,pre,li*2+1);
             moe(layer,li);
         }
         hc("20.am",h,pre,4);
-        dense("20.comp",x,kv,hidden,512);rms(kv,512,"20.norm",1);
-        dense("20.idx",kv,keys,512,128);rms(keys,128,"20.inorm",1);
+        dense("20.comp",x,kv,hidden,512);
+        if(trace) dump("20.comp",kv,nrow*512*2);
+        rms(kv,512,"20.norm",1);
+        if(trace) dump("20.norm",kv,nrow*512*2);
+        dense("20.idx",kv,keys,512,128);
+        if(trace) dump("20.idx",keys,nrow*128*2);
+        rms(keys,128,"20.inorm",1);
+        if(trace) dump("20.inorm",keys,nrow*128*2);
         rope(kv,1,512,0,1);rope(keys,1,128,0,1);
+        if(trace) {dump("20.krope",kv,nrow*512*2);dump("20.irope",keys,nrow*128*2);}
         math("quant",nrow,kv,out,out+nrow*256,512);
         math("quant",nrow,keys,out+nrow*288,out+nrow*352,128);
         copy(out+nrow*356,rings,2*ring_size);
