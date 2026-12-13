@@ -43,6 +43,20 @@ const max_rows = round.max_rows;
 /// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
 pub const window_rows = 6;
 
+// The target writes a window's KV rows before reading its oldest row's attention, and the drafter eagerly absorbs
+// even rejected rows. Neither ring can spend more than its spare rows on a single chain without overwriting history.
+const copy_ring_rows = @min(max_rows, @import("prompt.zig").ring_extra, draft.ring_extra, draft.max_absorb);
+
+fn copyWindowRows(round_rows: usize, offload_rows: ?usize) usize {
+    return @min(copy_ring_rows, round_rows, offload_rows orelse max_rows);
+}
+
+test "adaptive copy: DS41 caps single chains at both rings, the configured round and the Tier S slab" {
+    try std.testing.expectEqual(@as(usize, 16), copyWindowRows(48, null));
+    try std.testing.expectEqual(@as(usize, 14), copyWindowRows(14, null));
+    try std.testing.expectEqual(@as(usize, 10), copyWindowRows(48, 10));
+}
+
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 32 << 10;
 
@@ -124,7 +138,7 @@ fn tracedSource(greedy: bool) Traced {
 }
 
 /// The longest round_sha line: its keys, then one quoted 64-hex digest a row of a window.
-const round_sha_line_max = 160 + window_rows * 68;
+const round_sha_line_max = 160 + copy_ring_rows * 68;
 
 /// round_sha's line for the window of rows row0 .. row0 + n of a round's logits (V fp32 a row), without a newline.
 fn roundShaLine(buf: []u8, seq: u64, nround: u64, at: u64, traced: []const f32, row0: usize, n: usize, V: usize) ![]u8 {
@@ -781,6 +795,7 @@ pub const Lanes = struct {
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
+    copy_adaptive_depth: bool = false, // rank 0, TF_DS_COPY_ADAPTIVE_DEPTH=1
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
@@ -823,12 +838,18 @@ pub const Lanes = struct {
         } };
     }
 
-    /// The facts the round loop reads: windows of the pending row and up to the drafter's block, several streams'
-    /// windows in one forward of at most 16 rows (four streams), the drafter's chances, the served lane's round ms.
+    fn adaptiveCopyRows(self: *const Lanes) usize {
+        if (!self.copy_adaptive_depth or !self.m.drafting()) return 0;
+        // Keep the same limit even if Tier S trips: a wide copy never forces its one-round plain path on re-arm.
+        return copyWindowRows(self.m.eng.round_rows, if (r9700.shared) r9700.rows_cap else null);
+    }
+
+    /// Ordinary windows still use the qualified head width; a separate opt-in admits a bounded greedy copy chain.
     pub fn facts(self: *const Lanes) lanes.Model {
         const drafting = self.m.drafting();
         return .{
             .exact_width = window_rows,
+            .copy_only_rows = @intCast(self.adaptiveCopyRows()),
             .gpu_tokens = false,
             .mtp = drafting,
             .speculate = drafting,
@@ -1301,7 +1322,9 @@ pub const Lanes = struct {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
             const rows = w.rows();
-            if (rows > window_rows) return error.WindowTooWide;
+            if (rows > window_rows and (windows.len != 1 or !w.copy_only or w.held != 0 or w.early or
+                !w.stream.drafts or !w.stream.copyChainGreedy() or l.grammar != null or rows > self.adaptiveCopyRows()))
+                return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;

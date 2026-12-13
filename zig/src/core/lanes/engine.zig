@@ -251,7 +251,7 @@ pub const Engine = struct {
         const priced = s.priced;
         s.priced = null;
         const a = e.arena.allocator();
-        var plans = [_]Plan{try win.plan(e, s, copied)};
+        var plans = [_]Plan{try win.plan(e, s, copied, true)};
         // a backend that cannot draft now (Backend.noDrafts): the pending row alone, as a shared round at the bypass load
         const undrafted = e.backend.noDrafts();
         if (undrafted and plans[0].kind != .forced) {
@@ -312,7 +312,7 @@ pub const Engine = struct {
         e.clock.start();
         const a = e.arena.allocator();
         const plans = try a.alloc(Plan, entries.len);
-        for (entries, plans) |s, *p| p.* = try win.plan(e, s, null);
+        for (entries, plans) |s, *p| p.* = try win.plan(e, s, null, entries.len == 1);
         if ((e.cfg.draft_bypass_at != 0 and plans.len >= e.cfg.draft_bypass_at) or e.backend.noDrafts()) {
             // at the bypass load every stream verifies its pending row alone, as with drafts off: held or copied rows
             // would advance the streams unevenly, and streams decoding alike in step share their rows' experts
@@ -400,8 +400,8 @@ pub const Engine = struct {
                 s.accepted += kept;
                 if (p.kind == .copy) {
                     if (s.proposer) |pr| pr.observe(@intCast(rows - 1), @intCast(kept));
-                    if (e.alone) {
-                        const width = s.copy_width orelse e.cfg.first_copy;
+                    if (e.alone and p.ramp_copy == 0) {
+                        const width = @min(s.copy_width orelse e.cfg.first_copy, e.cfg.max_copy);
                         s.copy_width = if (kept == rows - 1) @min(e.cfg.max_copy, 2 * width + 1) else e.cfg.first_copy;
                     }
                 } else if (p.kind == .head) {
@@ -442,6 +442,15 @@ pub const Engine = struct {
         const landed = try s.commit(e.gpa, committed.items);
         const got = committed.items[0..landed];
         if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
+        if (p.ramp_copy != 0) {
+            s.copy_width = if (cut == null and !s.finished and path.len == 1 + p.ramp_copy)
+                @min(e.cfg.max_adaptive_copy, 2 *| p.ramp_copy +| 1)
+            else
+                e.cfg.first_copy;
+        } else if ((s.copy_width orelse 0) > e.cfg.max_copy) {
+            // A short, absent, unsupported or allocated-away proof does not carry a wide tier forward.
+            s.copy_width = e.cfg.first_copy;
+        }
         const keep = path.len;
         s.cache_len += keep;
         s.pending = committed.items[keep - 1];

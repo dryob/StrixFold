@@ -301,6 +301,10 @@ pub const Stream = struct {
         return @as(i64, s.max_new) - @as(i64, @intCast(s.emitted().len));
     }
 
+    pub fn copyChainGreedy(s: *const Stream) bool {
+        return s.structure == null and (s.sampling == null or s.sampling.?.temperature <= 0);
+    }
+
     /// Whether the request was cancelled (false with no hook); a prompt pass asks before each chunk.
     pub fn isCancelled(s: *const Stream) bool {
         const c = s.cancel_check orelse return false;
