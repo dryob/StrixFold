@@ -56,10 +56,13 @@ pub const State = extern struct {
     total_r: [rows_max]u64,
     totalmax_r: [rows_max]u64,
     waited_r: [rows_max]u64,
+    trip_ticks: u64,
+    trip_deadline: u64,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(State) == 96 + 6 * 8 * rows_max);
+    std.debug.assert(@offsetOf(State, "trip_ticks") == 96 + 6 * 8 * rows_max);
+    std.debug.assert(@sizeOf(State) == 112 + 6 * 8 * rows_max);
 }
 
 pub const params = struct {
@@ -505,6 +508,12 @@ pub const R9700 = struct {
             seq,                                                                    done,                   if (done == seq) "its reply is there now" else "no reply yet",
             @as(f64, @floatFromInt(mono -| hb)) / 1e6,                              r.us(r.grace.ticks()), if (r.grace.on) "the grace one" else "the normal one",
         });
+        // The stream is idle; only the GPU's winning failure block wrote these ticks.
+        if (@atomicLoad(u32, &r.state.reason, .acquire) == 3 and r.state.trip_deadline != 0) {
+            std.log.info("r9700: deadline trip epoch={d} seq={d} await_elapsed_us={d:.3} deadline_us={d:.3}", .{
+                r.state.epoch, seq, r.us(r.state.trip_ticks), r.us(r.state.trip_deadline),
+            });
+        }
     }
 
     /// After a drafter pass's stream synchronized (TF_DS_DRAFT_EXPERTS=r9700): why a request of it failed, null when
