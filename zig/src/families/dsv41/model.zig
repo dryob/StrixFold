@@ -334,6 +334,8 @@ pub const Model = struct {
     zip_trace: @import("zip_trace.zig").Trace,
     tail: @import("tail_state.zig").State,
     tail_dump: ?[]const u8,
+    op_dir: ?[]const u8,
+    op_taken: bool,
     tail_next: ?usize,
     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
     // Engram rows during this one (fillChunk), joined before the prompt can change (joinAhead)
@@ -515,12 +517,16 @@ pub const Model = struct {
         m.tail = .{};
         m.tail.enabled = if (std.c.getenv("TF_DS_TAIL_LIVE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         if (m.tail.enabled and (gpu.backend != .hip or o.world != 2 or exec_rows != 4096 or keep_grain != 256 or o.open_coll == null or
-            std.c.getenv("TF_DS_TAIL_CAPTURE") != null or std.c.getenv("TF_DS_ZIP_TAIL_TRACE") != null)) return error.BadSetting;
+            std.c.getenv("TF_DS_TAIL_CAPTURE") != null or std.c.getenv("TF_DS_ZIP_TAIL_TRACE") != null or
+            std.c.getenv("TF_DS_P14_OP_DIR") != null)) return error.BadSetting;
         if (m.tail.enabled and o.rank == 0) {
             const socket = std.c.getenv("TF_DS_TAIL_SOCKET") orelse return error.BadSetting;
             try m.tail.client.claim(std.mem.span(socket));
         }
         errdefer m.tail.client.close();
+        m.op_dir = if (gpu.backend == .hip and exec_rows == 4096 and o.world == 2)
+            (if (std.c.getenv("TF_DS_P14_OP_DIR")) |v| std.mem.span(v) else null) else null;
+        m.op_taken = false;
         m.tail_dump = if (gpu.backend == .hip and o.rank == 0 and exec_rows == 4096)
             (if (std.c.getenv("TF_DS_TAIL_CAPTURE")) |v| std.mem.span(v) else null) else null;
         m.tail_next = null;
@@ -1293,7 +1299,7 @@ pub const Model = struct {
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
         m.fill_slot = slot;
         m.tail.cursor = .{};
-        m.tail_next = if (m.tail_dump != null) 0 else null;
+        m.tail_next = if (m.tail_dump != null and !m.op_taken) 0 else null;
     }
 
     /// The prompt's chunk of n rows from position `start` (seq: the stream's ids through the chunk's end) through every
@@ -1486,7 +1492,17 @@ pub const Model = struct {
         const c = e.c;
         const trace = m.zip_trace.take(m.rank, m.fill_slot, start, n, s, replay);
         const capture = m.tail_next == start and n == 4096 and s == 2048 and start+n <= replay and m.ch.spans.len == 0;
-        m.tail_next = if (capture) start+n else null;
+        const op = @import("optrace.zig");
+        var recording: op.Trace = undefined;
+        if (!m.op_taken and start == 0 and n == 4096 and s == 2048 and replay >= n and m.ch.spans.len == 0) {
+            if (m.op_dir) |dir| {
+                recording = .{ .dir = dir, .io = m.io, .alloc = m.gpa, .driver = m.ctx.d, .stream = m.stream, .rank = m.rank };
+                op.active = &recording;
+                m.op_taken = true;
+            }
+        }
+        defer op.active = null;
+        m.tail_next = if (capture and op.active == null) start+n else null;
         if (trace) |r| try r.stamp(e.s, .begin);
         const hs = [2]*prompt.Chunk{ &m.ch, &m.ch2.? };
         const image_id: i64 = if (c.image_token) |t| t else 0;
@@ -1589,6 +1605,13 @@ pub const Model = struct {
                 }
                 try prompt.attnMixes(e, ch, li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
+                // Capture the FFN carry after posting L17 once; the replay repeats only the mix.
+                if (op.active != null and li == 18) {
+                    try op.save("pre_in", ch.pre, ch.n * 16);
+                    try op.save("selection", ch.cidx, ch.n * 512 * 8);
+                    try op.save("codes14", m.view.comp_codes[14] + ch.start * 128, ch.n * 128);
+                    try op.save("scales14", m.view.comp_scales[14] + ch.start * 16, ch.n * 16);
+                }
                 if (capture and li == 18) try m.dumpTail(ch.start, "in", &.{
                     .{ ch.h, ch.n * 4 * 5120 * 2 }, .{ ch.pre, ch.n * 4 * 4 }, .{ ch.cidx, ch.n * 512 * 8 },
                     .{ m.view.comp_codes[14] + ch.start / 2 * 256, ch.n / 2 * 256 },

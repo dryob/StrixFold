@@ -57,8 +57,15 @@ static void hipStreamDestroy(int){} static void hipEventDestroy(int){} static vo
 #define HIP(x) do {if ((x)!=0) throw std::runtime_error(#x);} while(0)
 #include "p14_backend.hpp"
 #include "p14_server.hpp"
+#include "p14_replay.hpp"
 static_assert(p14::half_input_bytes == p14::in_half && p14::output_bytes == 2*p14::out_half);
 int main(){
+    if (const char* file=std::getenv("TF_TEST_CAPTURE")) {
+        std::vector<uint8_t> half(p14::in_half);
+        p14::load_half(file,half.data(),0);
+        std::cout<<"narrowed="<<half.size()<<" valid="<<p14::detail::valid_indices(half.data(),0)
+                 <<" first="<<int(half.front())<<" last="<<int(half.back())<<'\n';
+    }
     p14::Backend b;
     b.mem.init();b.modules.init("test");b.pack.limit=8192;
     const bool single=std::getenv("TF_P5_PREFILL_SINGLE_STREAM") && std::string(std::getenv("TF_P5_PREFILL_SINGLE_STREAM"))=="1";
@@ -88,6 +95,14 @@ int main(){
         }
     }
     b.prepare();
+    std::ofstream plan;
+    if (const char* dir=std::getenv("TF_TEST_PLAN")) {
+        plan.open(dir);
+        b.trace_ctx=&plan;
+        b.trace=[](void* ctx,const std::string& name,uintptr_t,size_t bytes){
+            *static_cast<std::ofstream*>(ctx)<<name<<" "<<bytes<<"\n";
+        };
+    }
     auto counts=[](const char* s){return std::count(logbook.begin(),logbook.end(),s);};
     if(b.next || counts("return")!=1 || counts("reset")!=2) return 2;
     logbook.clear();
@@ -103,6 +118,7 @@ int main(){
         b.enqueue(1,start);
         if(logbook[middle]!="record2" || (!single && logbook[middle+1]!="wait2") || b.next!=uint64_t(start)) return 4;
         b.finish(start);
+        b.trace=nullptr;
         const std::vector<std::string> end={"record4","return","record5","observe2","observe4","observe5","sync1"};
         if(logbook.size()<end.size() || !std::equal(end.rbegin(),end.rend(),logbook.rbegin())) return 6;
     }

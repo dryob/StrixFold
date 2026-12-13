@@ -670,6 +670,7 @@ static Stats stats;
 #include <memory>
 #include "p14_backend.hpp"
 #include "p14_server.hpp"
+#include "p14_replay.hpp"
 
 void server(Mapping& m,Engine& e,int rate_khz,const char* kit){
     stats.rate_khz=rate_khz;
@@ -1035,13 +1036,18 @@ static void check_prefill_device(const hipDeviceProp_t& prop){
 }
 
 int main(int argc,char** argv){try {
-    require(argc==4,"usage: helper serve|verify|sigstop|kill WEIGHTS KIT_DIR");
+    require(argc==4,"usage: helper serve|verify|sigstop|kill|optrace WEIGHTS KIT_DIR");
     std::string mode=argv[1];bool serve=mode=="serve";
-    require(serve||mode=="verify"||mode=="sigstop"||mode=="kill","bad mode");
+    const bool diagnostic=mode=="optrace";
+    require(serve||diagnostic||mode=="verify"||mode=="sigstop"||mode=="kill","bad mode");
     // TF_P5_ARCH: the helper on another architecture (a loopback protocol test on the main GPU: gfx1151)
     const char* arch_env=getenv("TF_P5_ARCH");
-    const char* arch=arch_env&&*arch_env?arch_env:(serve?"gfx1201":"gfx1151");
-    const bool prefill=serve && getenv("TF_P5_PREFILL_PACK") && *getenv("TF_P5_PREFILL_PACK");
+    const char* arch=arch_env&&*arch_env?arch_env:((serve||diagnostic)?"gfx1201":"gfx1151");
+    const char* pack_path=getenv("TF_P5_PREFILL_PACK");
+    const bool prefill=(serve||diagnostic) && pack_path && *pack_path;
+    const char* input=diagnostic?getenv("TF_P5_OP_INPUT"):nullptr;
+    const char* output=diagnostic?getenv("TF_P5_OP_OUTPUT"):nullptr;
+    if(diagnostic) require(prefill && input && *input && output && *output,"missing optrace directories or pack");
     int num=0,rate=0;hipDeviceProp_t prop{};
     HIP(hipGetDeviceCount(&num));require(num==1,"expected one isolated HIP device");
     HIP(hipSetDevice(0));HIP(hipGetDeviceProperties(&prop,0));
@@ -1050,6 +1056,13 @@ int main(int argc,char** argv){try {
     auto path=getenv("TF_DS_R9700_SLAB");
     const char* slab_path=path&&*path?path:"/dev/shm/tf-r9700-slab";
     if(prefill)check_prefill_device(prop);
+    if(diagnostic) {
+        p14::Backend backend(pack_path,std::string(argv[3])+"/p14");
+        p14::replay(backend,input,output);
+        HIP(hipDeviceSynchronize());
+        fprintf(stderr,"P14 native optrace finished rows=4096\n");
+        return 0;
+    }
     Mapping m(slab_path,serve);
     const bool compute_weights=serve||mode=="verify";
     if(compute_weights){

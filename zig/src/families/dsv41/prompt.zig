@@ -11,6 +11,7 @@
 //! Not yet: ring mode (verify windows), a pool that leaves blocks out, a chunk starting inside a compressor group;
 //! those return error.NotPortedYet.
 const std = @import("std");
+const optrace = @import("optrace.zig");
 const gpu = @import("gpu");
 const Config = @import("config.zig").Config;
 const weights = @import("weights.zig");
@@ -858,6 +859,11 @@ fn swapStreams(ch: *Chunk, src: u64) void {
 /// Layer `li`'s attention mixes: x = RMSNorm of the streams mixed by pre, pre_a / post / comb from their own mixes;
 /// with a pending MoE gather, hc_pre_pf posts it into the streams first.
 pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
+    optrace.at(ch.start, li, false);
+    if (optrace.active != null) {
+        optrace.qa = ch.qa;
+        optrace.kv = ch.y;
+    }
     const lay = e.w.layers[li];
     const c = e.c;
     if (ch.pending) {
@@ -936,12 +942,17 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
     try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
+    try optrace.save("qa", ch.qa, n * 1280 * 2);
+    try optrace.save("kv", ch.y, n * 512 * 2);
+    try optrace.save("qn", ch.qr, n * 1280 * 2);
     const iq_done = batch and lay.ratio != 0 and lay.idx_wq_b != null and (start + n) / lay.ratio <= ch.max_comp;
     if (iq_done) {
         const wqb = lay.idx_wq_b.?;
         try mmBatch(e, ch, &.{ lay.wq_b, wqb }, &.{ ch.qr, ch.qr }, &.{ lay.wq_a.n, lay.wq_a.n }, &.{ ch.q, ch.iq }, &.{ .bf16, .bf16 }, &.{ hl * hd, c.index_heads * c.index_head_dim });
     } else try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
+    try optrace.save("qb", ch.q, n * hl * hd * 2);
     try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
+    try optrace.save("qrope", ch.q, n * hl * hd * 2);
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
     const lo = @max(floor, start -| (c.window - 1));
     const wsrc_rows = if (ring_mode) ring_rows else start - lo + n;
@@ -965,6 +976,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const kv = ch.wsrc + (start - lo) * hd * 2;
     // slots -1: the keys go to wsrc only (ring_mode is off); the ring is written after the attention
     if (!ring_mode) try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.neg, c.eps, true, rd, kv, n, hd);
+    try optrace.save("window", ch.wsrc, wsrc_rows * hd * 2);
     var comp: tri_attn.Comp = .none;
     var n_idx: usize = 0;
     var padded = false;
@@ -1010,7 +1022,9 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         .window = c.window,
         .one_split = one_split,
     });
+    try optrace.save("att", ch.o, n * hl * hd * 2);
     try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+    try optrace.save("inv", ch.o, n * hl * hd * 2);
     if (li < c.layers / 2) for (&e.cuts) |*cut| {
         if (cut.at > start) try cut.capture(e, start, n, kv, cut.buf + li * e.ringBytes(), ring_rows, hd * 2);
     };
@@ -1053,8 +1067,11 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     }
     if (two2d(e)) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
+    try optrace.save("oa", ch.u, n * uw * 2);
+    try optrace.save("ob", ch.attnOut(e), n * c.hidden * 4);
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), c.hidden, ch.attnOut(e), c.hidden, c.hidden, ch.n, false);
+    try optrace.save("oe", ch.attnOut(e), n * c.hidden * 4);
 }
 
 /// kv_source_update of a kv-source layer on the chunk (no earlier pending row: a chunk starting on a group boundary):
@@ -1074,7 +1091,9 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
     const full = n / r;
     if (r == 1) {
         try mm(e, ch, cwkv, ch.x, c.hidden, ch.lat2, .bf16, hd);
+        try optrace.save("comp", ch.lat2, n * hd * 2);
         try e.exact.rmsNorm(e.s, ch.lat2, hd, lay.comp_norm, ch.lat, hd, n, hd, c.eps);
+        try optrace.save("norm", ch.lat, n * hd * 2);
     } else {
         if (r != 2) return notPorted(@src());
         if (!done) {
@@ -1118,13 +1137,17 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
     if (lay.idx_wk) |iwk| {
         const id = c.index_head_dim;
         try mmRows(e, ch, full, iwk, ch.lat, hd, ch.lat2, .bf16, id);
+        try optrace.save("idx", ch.lat2, full * id * 2);
         try e.exact.rmsNorm(e.s, ch.lat2, id, lay.idx_k_norm, ch.ik, id, full, id, c.eps);
+        try optrace.save("inorm", ch.ik, full * id * 2);
         try e.exact.rope(e.s, ch.ik, id, id - rd, rot.cos, rot.sin, ch.gpos, full, rd / 2, false);
+        try optrace.save("irope", ch.ik, full * id * 2);
         // switch "comp": the packed cache's rows in one launch (fp4_store: store_rows' bytes)
         try tri_attn.fp4Store(e.t, ch.ik, id, cs.idx_codes[li], cs.idx_scales[li], ch.groups, full, id, 32, false);
     }
     try e.ops.copyRows(e.s, ch.lat, hd * 2, ch.lat2, hd * 2, hd * 2, full);
     try e.exact.rope(e.s, ch.lat2, hd, hd - rd, rot.cos, rot.sin, ch.gpos, full, rd / 2, false);
+    try optrace.save("krope", ch.lat2, full * hd * 2);
     try tri_attn.fp4Store(e.t, ch.lat2, hd, cs.comp_codes[li], cs.comp_scales[li], ch.groups, full, hd, 16, true);
 }
 
@@ -1234,6 +1257,7 @@ pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64, site: coll
 /// Layer `li`'s FFN mixes: hc_pre_pf with the gathered attention partials posted into the streams first; x the MoE's
 /// input rows, pre_f / post / comb the FFN's.
 pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
+    optrace.at(ch.start, li, true);
     const lay = e.w.layers[li];
     const c = e.c;
     const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
@@ -1269,6 +1293,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
     ch.route_kc = kc;
     try routeSpans(e, ch, lay, shared_id, sl, kc);
+    try optrace.save("logits", ch.logits, n * c.experts * 4);
     if (two2d(e)) |t| {
         if (lay.shared != null) return error.NotPortedYet; // (a dense shared expert on the 2D split)
         return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
@@ -1280,6 +1305,8 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     if (lay.shared != null) {
         // the routed slots alone through the table; the shared expert (the last slot, weight 1) after them below
         try compactSlots(e, ch.pick, ch.wts, ch.pick_r, ch.wts_r, sl, n);
+        try optrace.save("ids", ch.pick_r, n * (sl - 1) * 4);
+        try optrace.save("wts", ch.wts_r, n * (sl - 1) * 4);
         pick = ch.pick_r;
         wts = ch.wts_r;
         xsd.slots = sl - 1;
@@ -1290,9 +1317,25 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
     } else {
         try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+        if (optrace.active != null and li >= 18 and li <= 19) {
+            try optrace.save("order", xs.order, n * xs.slots * 4);
+            try optrace.save("xg", xs.xg, n * xs.slots * d * 2);
+            try optrace.save("xu", xs.xu, n * xs.slots * d * 2);
+            try optrace.save("xd", xs.xd, n * xs.slots * lay.experts.width * 2);
+            try optrace.save("z", xs.z, n * xs.slots * d * 4);
+            try optrace.save("routed", ch.moeOut(e), n * d * 4);
+        }
         if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
     }
     if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+    if (optrace.active != null and li >= 18 and li <= 19) {
+        const width = lay.shared.?.w1.n;
+        try optrace.save("gate", ch.sh_g, n * width * 4);
+        try optrace.save("up", ch.sh_u, n * width * 4);
+        try optrace.save("act", ch.sh_h, n * width * 2);
+        try optrace.save("down", ch.sh_y, n * d * 4);
+        try optrace.save("moe", ch.moeOut(e), n * d * 4);
+    }
 }
 
 /// TF_DS_PF_HIST=1 (debug: synchronizes after every prompt MoE, so never in a timed run): each prompt chunk's routed
