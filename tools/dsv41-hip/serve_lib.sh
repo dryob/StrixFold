@@ -224,6 +224,14 @@ serve_env() {
   [ -n "$TP_STRIPE" ] && SERVE_ENV+=(TF_TP_STRIPE="$TP_STRIPE")
   [ -n "$ROUND_MS" ] && SERVE_ENV+=(TF_DS_ROUND_MS="$ROUND_MS")
   [ -n "$DRAFT_MS" ] && SERVE_ENV+=(TF_DS_DRAFT_MS="$DRAFT_MS")
+  if [ "$RANK" = 1 ]; then
+    if [ "${DECODE_SWEEP:-0}" = 1 ]; then
+      SERVE_ENV+=(TF_DS_DECODE_SWEEP=1 "TF_DS_DECODE_SWEEP_MODULE=${DECODE_SWEEP_MODULE:-}")
+    fi
+    if [ "${STRIX_DENSE_VERIFY:-0}" = 1 ]; then
+      SERVE_ENV+=(TF_DS_STRIX_DENSE_VERIFY=1 "TF_DS_STRIX_DENSE_VERIFY_MODULE=${STRIX_DENSE_VERIFY_MODULE:-}")
+    fi
+  fi
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
