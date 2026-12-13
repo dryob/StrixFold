@@ -115,7 +115,7 @@ inline bool valid_indices(const uint8_t* input, uint64_t start) {
 } // namespace detail
 
 // Backend outlives Server; all calls below happen on the one worker thread.
-// Backend owns the prewarmed buffers and stream. run() completes both output halves;
+// enqueue() submits one complete half without waiting. finish() fences the full reply;
 // drain() must settle outstanding backend work after failures, before any buffer reuse.
 // Shutdown interrupts socket I/O, not an executing backend call.
 template<class Backend>
@@ -184,10 +184,10 @@ class Server {
                     return;
                 needs_drain = true; // A throwing reset/upload may already have queued work.
                 if (first && i == 0) backend_.reset();
-                backend_.upload(i);
+                backend_.enqueue(i, start); // queue compute immediately, before receiving the next half
             }
             if (stop_.load()) return;
-            backend_.run(start);
+            backend_.finish(start);
             auto* output = backend_.output();
             // Echo every identity byte unchanged and publish nothing before both halves complete.
             std::memcpy(header.data(), "TFP14OK1", 8);

@@ -78,7 +78,19 @@ int main(){
     auto counts=[](const char* s){return std::count(logbook.begin(),logbook.end(),s);};
     if(b.next || counts("return")!=1 || counts("reset")!=2) return 2;
     logbook.clear();
-    for(int start:{0,4096}){b.upload(0);b.upload(1);b.run(start);}
+    for(int start:{0,4096}) {
+        auto begin=logbook.size();
+        b.enqueue(0,start);
+        auto a=logbook.begin()+begin;
+        // No B upload, host fence or output before the entire A launch sequence.
+        if(*a!="record3" || a[1]!="wait3" || std::count(a,logbook.end(),"p14_quant")!=2 ||
+           std::count(a,logbook.end(),"sync1") || std::count(a,logbook.end(),"return") ||
+           std::count(a,logbook.end(),"record4")) return 3;
+        auto middle=logbook.size();
+        b.enqueue(1,start);
+        if(logbook[middle]!="record4" || logbook[middle+1]!="wait4" || b.next!=uint64_t(start)) return 4;
+        b.finish(start);
+    }
     std::cout<<"two batches: modules="<<modules.size()<<" functions="<<names.size()<<" dispatches="<<logbook.size()<<" HC="<<counts("tf_ds_aux_hc_hot_d5120")<<" return="<<counts("return")<<" end="<<b.next<<'\n';
     return !(b.next==8192 && counts("wait3")==2 && counts("wait4")==2 && counts("return")==2 && counts("tf_ds_aux_hc_hot_d5120")==20 && counts("p14_quant")==8 && counts("tf_ds_aux_sparse_attn_h32_d512")==16);
 }

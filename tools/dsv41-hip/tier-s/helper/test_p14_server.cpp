@@ -142,7 +142,11 @@ struct Backend {
               "upload missing complete, separate half");
         record(i ? "B" : "A");
     }
-    void run(uint64_t start) {
+    void enqueue(unsigned i, uint64_t start) {
+        upload(i);
+        record("compute" + std::to_string(start + i * 2048));
+    }
+    void finish(uint64_t start) {
         record(std::to_string(start));
         if (fail_run) throw std::runtime_error("fixture error");
         for (size_t i = 0; i < result.size(); ++i)
@@ -172,7 +176,9 @@ void ordering() {
     const auto first = request(gen, id), second = request(gen, id + 1, 4096);
     header(c, first);
     half(c, 0, UINT32_MAX); // -1 is the only valid key at row zero.
-    b.await({"reset", "A"}); // No B bytes have even been sent yet.
+    b.await({"reset", "A", "compute0"}); // No B bytes have even been sent yet.
+    uint8_t byte;
+    check(::recv(c.fd, &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN, "partial reply before B");
     half(c, 1, 1023);
     reply(c, first, 0);
     header(c, second);
@@ -181,7 +187,7 @@ void ordering() {
     reply(c, second, 1);
     header(c, request(gen, id + 2, 8192));
     c.closed_without_reply();
-    b.await({"reset", "A", "B", "0", "A", "B", "4096"});
+    b.await({"reset", "A", "compute0", "B", "compute2048", "0", "A", "compute4096", "B", "compute6144", "4096"});
 }
 
 void reject_bad_identities() {
@@ -228,10 +234,10 @@ void recover_failed_batches() {
         Client c(path.path);
         header(c, request(1, 0));
         half(c, 0, UINT32_MAX);
-        b.await({"reset", "A"});
+        b.await({"reset", "A", "compute0"});
         c.send("partial B", 9);
     }
-    b.await({"reset", "A", "drain"});
+    b.await({"reset", "A", "compute0", "drain"});
     for (auto stale : {0, 1}) {
         Client c(path.path);
         header(c, request(stale, 0));
@@ -252,7 +258,7 @@ void recover_failed_batches() {
         half(c, 1, 1023);
         reply(c, h, 0);
     }
-    b.await({"reset", "A", "drain", "reset", "A", "drain", "reset", "A", "B", "0"});
+    b.await({"reset", "A", "compute0", "drain", "reset", "A", "compute0", "drain", "reset", "A", "compute0", "B", "compute2048", "0"});
 }
 
 void shutdown_and_ownership() {
@@ -270,11 +276,11 @@ void shutdown_and_ownership() {
         Client c(path.path);
         header(c, request(0, 0));
         half(c, 0, UINT32_MAX);
-        b.await({"reset", "A"});
+        b.await({"reset", "A", "compute0"});
         c.send("B", 1);
         server.reset(); // Client remains connected and will not send the rest.
         c.closed_without_reply();
-        b.await({"reset", "A", "drain"});
+        b.await({"reset", "A", "compute0", "drain"});
         check(::access(path.path.c_str(), F_OK) != 0 && errno == ENOENT, "owned path left behind");
     }
     server = std::make_unique<Server>(b, path.path.c_str(), 4096);
@@ -292,7 +298,7 @@ void shutdown_and_ownership() {
         ssize_t n;
         while ((n = ::recv(c.fd, data.data(), data.size(), 0)) > 0) received += n;
         check(n == 0 && received < output_bytes, "shutdown did not interrupt reply");
-        b.await({"reset", "A", "drain", "reset", "A", "B", "0", "drain"});
+        b.await({"reset", "A", "compute0", "drain", "reset", "A", "compute0", "B", "compute2048", "0", "drain"});
     }
     server = std::make_unique<Server>(b, path.path.c_str(), 4096);
     check(::unlink(path.path.c_str()) == 0, "replace original socket");
@@ -311,7 +317,7 @@ void backend_failure() {
     half(c, 0, UINT32_MAX);
     half(c, 1, 1023);
     c.closed_without_reply();
-    b.await({"reset", "A", "B", "0", "drain"});
+    b.await({"reset", "A", "compute0", "B", "compute2048", "0", "drain"});
 }
 } // namespace
 

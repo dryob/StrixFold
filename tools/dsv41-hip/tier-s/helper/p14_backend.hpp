@@ -292,16 +292,19 @@ struct Backend {
         // Prefix keys are overwritten before first use; the receiver validates every selection.
         HIP(hipMemsetAsync(ptr(rings),0,2*ring_size,mem.compute));
     }
-    void upload(unsigned i) {
+    // A and B own independent host/device slots. Schedule A before the server
+    // reads B; its compute stream can execute while B is received and copied.
+    void enqueue(unsigned i,uint64_t start) {
+        check(i<2 && start==next && start+2*nrow<=pack.limit,"noncontiguous input");
         HIP(hipMemcpyAsync(ptr(input_dev[i]),inputs[i],in_half,hipMemcpyHostToDevice,mem.copy));
         HIP(hipEventRecord(mem.ready[i],mem.copy));
+        HIP(hipStreamWaitEvent(mem.compute,mem.ready[i],0));
+        // Same compute FIFO for both halves: B cannot race A's ring/history
+        // updates or A's snapshot copy even if its upload has already finished.
+        half(int(i),int(start)+int(i)*nrow);
     }
-    void run(uint64_t start) {
-        check(start==next && start+2*nrow<=pack.limit,"noncontiguous input");
-        for(int i=0;i<2;i++) {
-            HIP(hipStreamWaitEvent(mem.compute,mem.ready[i],0));
-            half(i,int(start)+i*nrow);
-        }
+    void finish(uint64_t start) {
+        check(start==next,"unexpected completion");
         HIP(hipMemcpyAsync(reply,ptr(result),2*out_half,hipMemcpyDeviceToHost,mem.compute));
         HIP(hipStreamSynchronize(mem.compute));
         next+=2*nrow;
@@ -328,9 +331,9 @@ struct Backend {
         for(int i=0;i<2;i++) {
             memset(inputs[i],0,in_half);
             memset(inputs[i]+nrow*(40960+16),0xff,nrow*2048);
-            upload(i);
+            enqueue(i,0);
         }
-        run(0);reset();drain();
+        finish(0);reset();drain();
     }
 };
 } // namespace p14
