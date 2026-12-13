@@ -62,6 +62,7 @@ ulimit -c 0
 [ -n "${R9_SLAB:-}" ] && extra+=(TF_DS_R9700_SLAB="$R9_SLAB")
 # the safety branch's settings, when the caller passes them (rank 0)
 for v in TF_DS_R9700_ROWS TF_DS_R9700_REARM_S TF_DS_R9700_REARM_MAX TF_DS_R9700_STALE_MS TF_DS_R9700_GRACE_S TF_DS_R9700_GRACE_US TF_DS_R9700_WARMUP_US; do [ -n "${!v:-}" ] && extra+=("$v=${!v}"); done
+if [[ $RANK == 0 && ${TF_DS_R9700_FAST_DRAFT_REARM:-} == 1 ]]; then extra+=(TF_DS_R9700_FAST_DRAFT_REARM=1); fi
 # the graph cache's bound (TF_DS_GRAPHS_MAX, each rank its own): the number in $here/graphs-max when that file exists
 # (builds without the setting ignore it; no file = unbounded, as before)
 if [ -s "$here/graphs-max" ]; then gm=$(tr -cd 0-9 < "$here/graphs-max" | head -c 9); [ -n "$gm" ] && extra+=(TF_DS_GRAPHS_MAX="$gm"); fi
