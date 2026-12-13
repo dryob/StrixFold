@@ -25,11 +25,39 @@ typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 
 constexpr float HAD_SCALE = 0.088388347648f;
 
+#if TF_DS_PF_DPP && defined(__gfx1151__)
+// Each active wave transforms a complete row. Within either 16-lane half,
+// row_xmask selects the same partner as XOR; the last stage exchanges halves.
+template <int M>
+__device__ __forceinline__ void fwht_cross(float* v, int lane)
+{
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        const unsigned bits = __float_as_uint(v[i]);
+        unsigned peer;
+        if constexpr (M == 16)
+            peer = __builtin_amdgcn_permlanex16(0u, bits, 0x76543210u, 0xfedcba98u, false, true);
+        else
+            peer = __builtin_amdgcn_update_dpp(0, bits, 0x160 | M, 0xf, 0xf, true);
+        const float o = __uint_as_float(peer);
+        v[i] = (lane & M) ? (o - v[i]) : (v[i] + o);
+    }
+}
+#endif
+
 // In-place unnormalised 128-point Walsh-Hadamard over a wave: lane holds elements 4 lane + i
 __device__ __forceinline__ void fwht128(float* v, int lane)
 {
     const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
     v[0] = a0 + a2; v[2] = a0 - a2; v[1] = a1 + a3; v[3] = a1 - a3;
+#if TF_DS_PF_DPP && defined(__gfx1151__)
+    fwht_cross<1>(v, lane);
+    fwht_cross<2>(v, lane);
+    fwht_cross<4>(v, lane);
+    fwht_cross<8>(v, lane);
+    fwht_cross<16>(v, lane);
+#else
     #pragma unroll
     for (int m = 1; m < 32; m <<= 1)
         #pragma unroll
@@ -38,6 +66,7 @@ __device__ __forceinline__ void fwht128(float* v, int lane)
             const float o = __shfl_xor(v[i], m);
             v[i] = (lane & m) ? (o - v[i]) : (v[i] + o);
         }
+#endif
 }
 
 __device__ __forceinline__ half sat_half(float f) { return __float2half_rn(fminf(fmaxf(f, -65504.0f), 65504.0f)); }
@@ -862,6 +891,7 @@ __device__ void count_body(const MoeView& a, int nmax)
     for (int j = meta[1025 + E] + tid; j < (int) a.maxjobs; j += 1024) { jobs[3 * j] = 0; jobs[3 * j + 1] = 0; jobs[3 * j + 2] = 0; }
 }
 
+template <int Stripes = 1>
 __device__ void place_body(const MoeView& a, int nmax)
 {
     const int lane = threadIdx.x & 31;
@@ -875,13 +905,22 @@ __device__ void place_body(const MoeView& a, int nmax)
     const AS1 int* sel = gp<const int>(a.sel);
     AS1 int* order = gp<int>(a.order);
     int pos = o0;
-    for (int base = 0; base < nas && pos < o1; base += 32)
+    // Read several consecutive wave stripes before the ballot dependency chain.
+    // Retire stripes in source order, including a partial last stripe.
+    for (int base = 0; base < nas && pos < o1; base += 32 * Stripes)
     {
-        const int i = base + lane;
-        const bool hit = i < nas && sel[i] == e;
-        const unsigned long long msk = __ballot(hit);
-        if (hit) order[pos + __popcll(msk & ((1ull << lane) - 1))] = i;
-        pos += __popcll(msk);
+        bool hit[Stripes];
+        #pragma unroll
+        for (int j = 0; j < Stripes; ++j) {
+            const int i = base + 32 * j + lane;
+            hit[j] = i < nas && sel[i] == e;
+        }
+        #pragma unroll
+        for (int j = 0; j < Stripes; ++j) {
+            const unsigned long long msk = __ballot(hit[j]);
+            if (hit[j]) order[pos + __popcll(msk & ((1ull << lane) - 1))] = base + 32 * j + lane;
+            pos += __popcll(msk);
+        }
     }
     const int n = o1 - o0, nj = (n + nmax - 1) / nmax, j0 = meta[1025 + e];
     AS1 int* jobs = gp<int>(a.jobs);
@@ -977,13 +1016,49 @@ __device__ void combine_body(const MoeView& a)
     }
 }
 
+// Full prompt rows: five 256-thread blocks per row, four columns per thread.
+// Issue the independent slot loads before the ordered FMA chain. A masked
+// slot contributes nothing, even when its unused scratch contains a NaN.
+template <int Slots>
+__device__ __forceinline__ void combine_5120(const MoeView& a)
+{
+    typedef float f32x4 __attribute__((ext_vector_type(4)));
+    constexpr int width = 5120 / 4;
+    const int c = (blockIdx.x % 5) * 256 + threadIdx.x;
+    for (int r = blockIdx.x / 5; r < (int)a.rows; r += gridDim.x / 5) {
+        const int first = r * Slots;
+        const auto* parts = gp<const f32x4>(a.ypart) + (size_t)first * width + c;
+        f32x4 y[Slots];
+        #pragma unroll
+        for (int k = 0; k < Slots; ++k) y[k] = parts[k * width];
+        f32x4 sum = {};
+        #pragma unroll
+        for (int k = 0; k < Slots; ++k) {
+            const int e = gp<const int>(a.sel)[first + k];
+            if ((unsigned)e >= a.E) continue;
+            const float w = gp<const float>(a.wts)[first + k];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) sum[j] = __builtin_fmaf(w, y[k][j], sum[j]);
+        }
+        gp<f32x4>(a.y)[(size_t)r * width + c] = sum;
+    }
+}
+
 } // namespace pfmoe
 
 // ---- the kit's entries (abi.h tf_ds_exl3_pf_args; registry.json exl3.pf_experts.*: gu / down by {k2, cb, nm}) ----
 extern "C" __global__ __launch_bounds__(1024) void tf_ds_exl3_pf_experts_count(tf_ds_exl3_pf_args a) { pfmoe::count_body(view_of(a), (int) a.nmax); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_place(tf_ds_exl3_pf_args a) { pfmoe::place_body(view_of(a), (int) a.nmax); }
+extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_place4(tf_ds_exl3_pf_args a) { pfmoe::place_body<4>(view_of(a), (int) a.nmax); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot(tf_ds_exl3_pf_args a) { pfmoe::rot_body(view_of(a)); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine(tf_ds_exl3_pf_args a) { pfmoe::combine_body(view_of(a)); }
+extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine_wide(tf_ds_exl3_pf_args a) {
+    if (a.d == 5120 && a.ldo == 5120 && !a.accumulate && gridDim.x % 5 == 0) {
+        if (a.slots == 6) return pfmoe::combine_5120<6>(view_of(a));
+        if (a.slots == 7) return pfmoe::combine_5120<7>(view_of(a));
+    }
+    pfmoe::combine_body(view_of(a));
+}
 #define PF_EXPERTS_ENTRY(KB, K2B) \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 64>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64>(view_of(a)); } \

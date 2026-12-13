@@ -524,6 +524,7 @@ pub const Model = struct {
             m.lg = try hip_load.exl3Linear(m.kit);
             m.exk = try hip_load.exl3Experts(m.kit);
             m.aux = try hip_load.aux(m.kit, m.aux_which);
+            if (std.c.getenv("TF_DS_PREFILL_GRID_CEIL")) |v| m.aux.prompt_grid_ceil = std.mem.eql(u8, std.mem.span(v), "1");
             var nb: [32]u8 = undefined;
             std.log.info("dsv41: w-tri's HIP kernels in place of Triton: {s} (TF_DS_AUX)", .{m.aux_which.name(&nb)});
             // every specialization these weights reach, now rather than at its first launch (the sets hold only the
@@ -615,6 +616,12 @@ pub const Model = struct {
         }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null };
         m.eng.round_rows = o.round_rows;
+        if (gpu.backend == .hip) if (std.c.getenv("TF_DS_PREFILL_REUSE_INDICES")) |v| {
+            m.eng.reuse_indices = std.mem.eql(u8, std.mem.span(v), "1");
+        };
+        if (gpu.backend == .hip) if (std.c.getenv("TF_DS_PREFILL_LEAN_INDEX")) |v| {
+            m.eng.lean_index = std.mem.eql(u8, std.mem.span(v), "1");
+        };
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
         if (m.split_min > 0) {

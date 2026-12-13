@@ -10,6 +10,7 @@ pub const Options = struct {
     include: []const u8,
     device_lib: []const u8,
     rocm: []const u8,
+    pf_dpp: bool = false,
 };
 
 /// The exact architectures this port builds code objects for (module.zig machOf lists their ELF values).
@@ -37,7 +38,8 @@ pub fn options(b: *std.Build) Options {
     const rocm = b.option([]const u8, "rocm", "ROCm root (default /opt/rocm)") orelse "/opt/rocm";
     const include = b.option([]const u8, "hip-include", "HIP header directory (default <rocm>/include)") orelse b.pathJoin(&.{ rocm, "include" });
     const device_lib = b.option([]const u8, "hip-device-lib", "ROCm device bitcode directory (default <rocm>/lib/llvm/amdgcn/bitcode)") orelse b.pathJoin(&.{ rocm, "lib", "llvm", "amdgcn", "bitcode" });
-    return .{ .arch = arch, .hipcc = hipcc, .include = include, .device_lib = device_lib, .rocm = rocm };
+    const pf_dpp = b.option(bool, "hip-pf-dpp", "Use wave32 DPP exchanges for EXL3 prompt FWHT") orelse false;
+    return .{ .arch = arch, .hipcc = hipcc, .include = include, .device_lib = device_lib, .rocm = rocm, .pf_dpp = pf_dpp };
 }
 
 /// The `gpu` module of a HIP build (zig/src/gpu/hip_facade.zig), with the two C files that read the installed headers.
@@ -98,6 +100,7 @@ pub fn buildKit(b: *std.Build, o: Options, tool: *std.Build.Step.Compile, kit: [
     run.addArg("--hipcc-version-file");
     run.addFileArg(version);
     for (hip_flags) |f| run.addArgs(&.{ "--flag", f });
+    if (o.pf_dpp) run.addArgs(&.{ "--flag", "-DTF_DS_PF_DPP=1" });
     for ([_][]const u8{ "registry.json", "abi.h" }) |name| {
         run.addArg("--input");
         run.addPrefixedFileArg(b.fmt("{s}=", .{name}), b.path(b.fmt("zig/kernels/hip/dsv41/{s}", .{name})));
@@ -130,6 +133,7 @@ pub fn codeObject(b: *std.Build, o: Options, src: []const u8, name: []const u8, 
     run.addFileInput(version);
     run.addFileInput(b.path("zig/kernels/hip/dsv41/abi.h"));
     run.addArgs(&hip_flags);
+    if (o.pf_dpp) run.addArg("-DTF_DS_PF_DPP=1");
     run.addArg(b.fmt("--rocm-path={s}", .{o.rocm}));
     run.addArg(b.fmt("--rocm-device-lib-path={s}", .{o.device_lib}));
     run.addPrefixedDirectoryArg("-I", b.path("zig/kernels/hip/dsv41"));

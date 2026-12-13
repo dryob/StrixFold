@@ -69,6 +69,11 @@ if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -
 # the drafter's experts on the card (TF_DS_DRAFT_EXPERTS=r9700, EVERY rank alike: the file on both hosts or on neither; needs the
 # helper started with its drafter pack): no rank loads the DSpark stages' experts; without a usable helper the pair drafts nothing
 [ -e "$here/draft-experts" ] && extra+=(TF_DS_DRAFT_EXPERTS=r9700)
+[ -e "$here/prefill-wide-combine" ] && extra+=(TF_DS_PREFILL_WIDE_COMBINE=1)
+[ -e "$here/prefill-grid-ceil" ] && extra+=(TF_DS_PREFILL_GRID_CEIL=1)
+[ -e "$here/prefill-reuse-indices" ] && extra+=(TF_DS_PREFILL_REUSE_INDICES=1)
+[ -e "$here/prefill-lean-index" ] && extra+=(TF_DS_PREFILL_LEAN_INDEX=1)
+[ -e "$here/prefill-place4" ] && extra+=(TF_DS_PREFILL_PLACE4=1)
 # Engram host settings, each rank its own: the reader threads (TF_DS_ENGRAM_READERS=N; 64 without the file) and the earlier
 # read-ahead (TF_DS_ENGRAM_EARLY=1: the next chunk's rows are read from this chunk's first Engram layer on)
 if [ -s "$here/engram-readers" ]; then er=$(tr -cd 0-9 < "$here/engram-readers" | head -c 4); [ -n "$er" ] && extra+=(TF_DS_ENGRAM_READERS="$er"); fi
