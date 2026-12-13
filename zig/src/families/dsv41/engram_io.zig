@@ -51,6 +51,10 @@ pub const Tables = struct {
                 if (opened == null) {
                     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
                     if (fd < 0) return error.FileNotFound;
+                    // Buffered random lookups only; leave the separate O_DIRECT descriptors alone.
+                    if (@import("builtin").os.tag == .linux) if (std.c.getenv("TF_DS_JM_FADV")) |v| {
+                        if (std.mem.eql(u8, std.mem.span(v), "1")) _ = std.os.linux.fadvise(fd, 0, 0, std.os.linux.POSIX_FADV.RANDOM);
+                    };
                     try t.fds.append(gpa, fd);
                     opened = fd;
                     // and through O_DIRECT where the file system allows it

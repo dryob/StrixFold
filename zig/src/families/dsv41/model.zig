@@ -248,6 +248,7 @@ pub const Model = struct {
     kit: HipKit, // HIP: the AMD kit every kernel comes from
     aux_which: tri_aux.Which = tri_aux.Which.triton, // HIP: TF_DS_AUX, which Triton launches take w-tri's HIP kernels
     aux: tri_aux.Aux = .{}, // their kernels (Engine.t.aux)
+    prompt_aux: tri_aux.Aux = .{},
     dk: ?dense.Kernels = null, // HIP: dense.hip's kernels, when the kit has them (Engine.dk)
     r9: ?r9700.R9700 = null, // HIP rank 0 with TF_DS_R9700=shared (Engine.r9)
     r9_want: bool = false, // rank 0 with TF_DS_R9700=shared: an offloaded round needs r9
@@ -459,6 +460,9 @@ pub const Model = struct {
         m.aio = null;
         m.paio = null;
         m.eh = null;
+        m.ahead = null;
+        m.ahead_planned = false;
+        m.fill_seq = &.{};
         m.rdma_mod = null;
         m.ring = null;
         m.graphs = null;
@@ -595,6 +599,8 @@ pub const Model = struct {
             m.lg = try hip_load.exl3Linear(m.kit);
             m.exk = try hip_load.exl3Experts(m.kit);
             m.aux = try hip_load.aux(m.kit, m.aux_which);
+            m.prompt_aux = m.aux;
+            if (o.world == 2) try hip_load.jmPrefill(m.kit, &m.pf, &m.exk, &m.prompt_aux);
             var nb: [32]u8 = undefined;
             std.log.info("dsv41: w-tri's HIP kernels in place of Triton: {s} (TF_DS_AUX)", .{m.aux_which.name(&nb)});
             // every specialization these weights reach, now rather than at its first launch (the sets hold only the
@@ -775,6 +781,9 @@ pub const Model = struct {
         errdefer if (m.epool) |p| p.deinit(gpa);
         errdefer if (m.aio) |x| x.deinit();
         errdefer if (m.paio) |x| x.deinit();
+        errdefer if (m.eh) |*eh| {
+            if (eh.prefetch) |ring| ring.deinit();
+        };
         if (o.engram_dir) |edir| {
             const map_text = try std.Io.Dir.cwd().readFileAlloc(io, o.token_map orelse return error.NoTokenMap, a, .limited(1 << 26));
             const map = try std.json.parseFromSliceLeaky([]i32, a, map_text, .{});
@@ -796,7 +805,17 @@ pub const Model = struct {
             m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
             // TF_DS_ENGRAM_EARLY=1 (this rank's own; off without it): a second read-ahead set, so the next chunk's rows
             // are read from this chunk's first Engram layer on instead of its last (the same rows, earlier)
-            if (std.c.getenv("TF_DS_ENGRAM_EARLY")) |v| if (std.mem.span(v).len > 0 and !std.mem.eql(u8, std.mem.span(v), "0")) {
+            const jm_prefetch = if (std.c.getenv("TF_DS_JM_PREFETCH")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+            const layers = c.engram_layers.slice();
+            if (jm_prefetch and gpu.backend == .hip and o.world == 2 and layers.len > 0 and layers.len <= 2) {
+                const eh = &m.eh.?;
+                const first = eh.tables.layers.get(@intCast(layers[0])) orelse return error.MissingEngramTable;
+                for (layers) |li| {
+                    const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
+                    if (t.row_w != first.row_w) return error.EngramShape;
+                }
+                eh.prefetch = try @import("engram_prefetch.zig").Ring.init(gpa, io, chunk_rows, (eh.hi - eh.lo) * first.row_w, layers.len, chunkLen);
+            } else if (std.c.getenv("TF_DS_ENGRAM_EARLY")) |v| if (std.mem.span(v).len > 0 and !std.mem.eql(u8, std.mem.span(v), "0")) {
                 try m.eh.?.enableEarly(a, c, chunk_rows);
             };
             if (readers != 64 or m.eh.?.early) std.log.info("dsv41: Engram host: {d} readers, read-ahead {s}", .{ readers, if (m.eh.?.early) "early (TF_DS_ENGRAM_EARLY: the next chunk's rows from this chunk's first Engram layer on)" else "as before" });
@@ -841,6 +860,7 @@ pub const Model = struct {
     pub fn close(m: *Model) void {
         m.joinAhead();
         m.stream.synchronize() catch {};
+        if (m.eh) |*eh| if (eh.prefetch) |ring| ring.deinit();
         if (m.img_buf) |*b| b.free();
         if (m.window_l) |*b| b.free();
         if (m.window_g) |*b| b.free();
@@ -1084,6 +1104,7 @@ pub const Model = struct {
     /// A stream's prompt is about to fill pool slot `slot`, its compressed rows in its extent from position `base`.
     /// Wait for the next chunk's Engram read-ahead, if one runs (before the prompt it reads changes or goes).
     pub fn joinAhead(m: *Model) void {
+        if (m.eh) |*eh| if (eh.prefetch) |ring| ring.stop();
         if (m.ahead) |th| th.join();
         m.ahead = null;
         m.ahead_planned = false;
@@ -1094,6 +1115,7 @@ pub const Model = struct {
     /// a rank's own plan is reset by the frames it gets between chunks and would order the gathers differently.
     pub fn preRead(m: *const Model, start: usize, n: usize) bool {
         const eh = if (m.eh) |*x| x else return false;
+        if (eh.prefetch) |ring| return ring.covers(start, n);
         return m.ahead_planned and eh.sets[eh.planned].start == start and eh.sets[eh.planned].n == n;
     }
 
@@ -1252,8 +1274,15 @@ pub const Model = struct {
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        const saved_aux = m.eng.t.aux;
+        if (gpu.backend == .hip) m.eng.t.aux = &m.prompt_aux;
+        defer m.eng.t.aux = saved_aux;
         m.fill_replay = replay;
         if (inline_keep) try m.prepareCuts(start, start + n, replay);
+        if (m.eh) |*eh| if (eh.prefetch) |ring| {
+            const full = if (m.fill_seq.ptr == seq.ptr and m.fill_seq.len >= seq.len) m.fill_seq else seq;
+            try ring.ensureStarted(eh, m.eng.c, prompt.engramPrefetchRead, full, start, n, replay);
+        };
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1307,7 +1336,7 @@ pub const Model = struct {
         m.ahead = null;
         m.ahead_planned = false;
         defer if (ahead) |th| th.join();
-        if (m.eh) |*eh| {
+        if (m.eh) |*eh| if (eh.prefetch == null) {
             if (ahead != null and (eh.sets[eh.planned].start != start or eh.sets[eh.planned].n != n)) {
                 ahead.?.join();
                 ahead = null;
@@ -1321,7 +1350,7 @@ pub const Model = struct {
                 st.err = null;
                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0), eh.cur }) catch null;
             }
-        }
+        };
         for (0..c.layers) |li| {
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
@@ -1344,17 +1373,7 @@ pub const Model = struct {
                 }
                 if (eh.sets[eh.cur].err) |err| return err;
                 try prompt.engramApply(e, ch, eh, li, seq);
-                const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
-                const ne = @min(2, c.engram_layers.slice().len);
-                const more = m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr;
-                if (j + 1 < ne) {
-                    if (!eh.sets[eh.cur].ready[j + 1]) {
-                        ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1, eh.cur }) catch null;
-                    } else if (eh.early and more and !m.ahead_planned) m.planNext(eh, start, n); // (this chunk's rows are all in hand)
-                } else if (more and !m.ahead_planned) {
-                    // the next chunk's rows while this one's layers run
-                    m.planNext(eh, start, n);
-                }
+                try m.engramAheadNext(li, seq, start, n, &ahead);
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
             try prompt.attnMixes(e, ch, li);
@@ -1400,6 +1419,7 @@ pub const Model = struct {
     fn engramAheadNext(m: *Model, li: usize, seq: []const i32, start: usize, n: usize, ahead: *?std.Thread) !void {
         const c = m.eng.c;
         const eh = &m.eh.?;
+        if (eh.prefetch != null) return;
         const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
         const ne = @min(2, c.engram_layers.slice().len);
         const more = m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr;
@@ -1452,7 +1472,7 @@ pub const Model = struct {
         var ahead: ?std.Thread = m.ahead;
         m.ahead = null;
         defer if (ahead) |th| th.join();
-        if (m.eh) |*eh| {
+        if (m.eh) |*eh| if (eh.prefetch == null) {
             if (ahead != null and (eh.sets[eh.planned].start != start or eh.sets[eh.planned].n != n)) {
                 ahead.?.join();
                 ahead = null;
@@ -1466,7 +1486,7 @@ pub const Model = struct {
                 st.err = null;
                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0), eh.cur }) catch null;
             }
-        }
+        };
         // the one begun gather: the half queued last's
         var pend: ?coll.Coll.Pending = null;
         const Zip = struct {
@@ -2096,6 +2116,42 @@ test "inline keep restores only prefix rows across both ZIP halves and the disk 
             try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&live));
         }
     }
+}
+
+test "JM prefetch follows off-grid resume, cache cut, final tail and pause" {
+    const saved = keep_grain;
+    defer keep_grain = saved;
+    keep_grain = 256;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const ring = try @import("engram_prefetch.zig").Ring.init(std.testing.allocator, threaded.io(), chunk_rows, 1, 2, chunkLen);
+    defer ring.deinit();
+    const Reader = struct {
+        fn read(_: *anyopaque, _: *const Config, ids: []const i32, start: usize, n: usize, j: usize, out: []u16) !void {
+            for (ids[start..][0..n], out) |id, *row| row.* = @intCast(id + @as(i32, @intCast(j * 16384)));
+        }
+    };
+    var cfg: Config = undefined;
+    var seq: [10010]i32 = undefined;
+    for (&seq, 0..) |*v, i| v.* = @intCast(i);
+    var start: usize = 1536;
+    const replay = seq.len - 128;
+    var mismatch: usize = 0;
+    while (start < seq.len) {
+        const n = chunkLen(start, seq.len, replay);
+        try ring.ensureStarted(&cfg, &cfg, Reader.read, &seq, start, n, replay);
+        for (0..2) |j| {
+            const mid = n / 2;
+            for ([_]usize{ 0, mid }, [_]usize{ mid, n - mid }) |off, count| {
+                const got = try ring.waitLayer(start + off, count, j);
+                for (got, 0..) |row, i| mismatch += @intFromBool(row != start + off + i + j * 16384);
+                ring.consumeLayer(start + off + count, j);
+            }
+        }
+        if (start == 1536) ring.stop();
+        start += n;
+    }
+    try std.testing.expectEqual(@as(usize, 0), mismatch);
 }
 
 test "a split keeps the first half encoder-only and both halves within their chunks" {

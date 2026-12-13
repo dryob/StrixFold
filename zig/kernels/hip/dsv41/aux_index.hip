@@ -21,6 +21,7 @@
 typedef __bf16 tf_bf16x16 __attribute__((ext_vector_type(16)));
 typedef float tf_f32x8 __attribute__((ext_vector_type(8)));
 typedef uint32_t tf_u32x4 __attribute__((ext_vector_type(4)));
+typedef __attribute__((__vector_size__(8 * sizeof(uint32_t)))) uint32_t tf_u32x8;
 #define TF_GLOBAL __attribute__((address_space(1)))
 
 namespace {
@@ -81,6 +82,17 @@ __device__ inline tf_bf16x16 frag_g(const TF_GLOBAL __bf16* p) {
     __builtin_memcpy(&v, w, 32);
     return v;
 }
+template <class P> __device__ inline tf_bf16x16 jm_frag(const P* p) {
+    const tf_u32x4 lo = *reinterpret_cast<const tf_u32x4*>(p);
+    const tf_u32x4 hi = *reinterpret_cast<const tf_u32x4*>(p + 8);
+    return __builtin_bit_cast(tf_bf16x16, tf_u32x8{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w});  // bitcast-ok: whole u32x8 to bf16x16, no lane extract
+}
+
+__device__ inline tf_bf16x16 jm_frag_g(const TF_GLOBAL __bf16* p) {
+    const tf_u32x4 lo = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(p);
+    const tf_u32x4 hi = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(p + 8);
+    return __builtin_bit_cast(tf_bf16x16, tf_u32x8{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w});  // bitcast-ok: whole u32x8 to bf16x16, no lane extract
+}
 
 // topk_indices' int64 key of score s at column t
 __device__ inline int64_t score_key(float s, int64_t t) {
@@ -98,7 +110,7 @@ struct Quarter {
 };
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(tf_ds_aux_index_args a) {
+template<bool JM> __device__ __forceinline__ void index_body(tf_ds_aux_index_args a) {
     __shared__ __attribute__((aligned(32))) __bf16 kc[2][NT][KPAD];   // two key tiles, bf16, rows padded (2 x 17 KB)
 
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
@@ -116,7 +128,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
         for (int g = 0; g < 2; ++g) {
             const TF_GLOBAL __bf16* q = gp<const __bf16>(a.q) + ((int64_t)row * IH + g * 16 + l16) * ID;
 #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) qf[g][ks] = frag_g(q + ks * 16);
+            for (int ks = 0; ks < 8; ++ks) qf[g][ks] = JM ? jm_frag_g(q + ks * 16) : frag_g(q + ks * 16);
             const TF_GLOBAL uint16_t* wr = gp<const uint16_t>(a.w) + (int64_t)row * IH + g * 16;
 #pragma unroll
             for (int i = 0; i < 8; ++i) wv[g][i] = __uint_as_float((uint32_t)wr[2 * i + hi] << 16);
@@ -147,8 +159,40 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
         qd.c1 = cp[1];
         qd.scale = gp<const uint8_t>(a.ks)[t * (ID / 32) + sq];
     };
-    // decode a staged quarter exactly to bf16 into buffer b
     auto stage = [&](const Quarter& cur, int b) {
+        if constexpr (JM) {
+        const bool upper = sq >= 2;                           // elements 64..127: the high nibbles
+        const uint32_t cw[8] = {cur.c0.x, cur.c0.y, cur.c0.z, cur.c0.w, cur.c1.x, cur.c1.y, cur.c1.z, cur.c1.w};
+        tf_u32x4* dst = reinterpret_cast<tf_u32x4*>(&kc[b][sk][sq * 32]);
+        const int e = (int)cur.scale;
+        if (e >= 2 && e <= 252) {
+            // the scale only moves the exponent: the E2M1 values' bf16 bits by table, plus (e - 127) on the exponent
+            const uint32_t o16 = (uint32_t)((e - 127) << 7) & 0xFFFFu;
+            const uint32_t o2 = o16 | (o16 << 16);
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                uint32_t w0, w1, w2, w3;
+                fp4x4_e8(upper ? cw[2 * v] >> 4 : cw[2 * v], o2, w0, w1);
+                fp4x4_e8(upper ? cw[2 * v + 1] >> 4 : cw[2 * v + 1], o2, w2, w3);
+                dst[v] = tf_u32x4{w0, w1, w2, w3};
+            }
+        } else {
+            const float sc = __uint_as_float(cur.scale << 23);   // E8M0: 2^(byte - 127) (byte 0: 0, 255: inf)
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                uint32_t out4[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int i = 4 * v + k;
+                    const uint32_t word = cw[i >> 1];
+                    const uint32_t b0 = (word >> (16 * (i & 1))) & 0xFFu, b1 = (word >> (16 * (i & 1) + 8)) & 0xFFu;
+                    out4[k] = bf16_exact(e2m1(upper ? b0 >> 4 : b0 & 15u) * sc) |
+                              (bf16_exact(e2m1(upper ? b1 >> 4 : b1 & 15u) * sc) << 16);
+                }
+                dst[v] = tf_u32x4{out4[0], out4[1], out4[2], out4[3]};
+            }
+        }
+        } else {
         const bool upper = sq >= 2;                           // elements 64..127: the high nibbles
         const uint32_t cw[8] = {cur.c0.x, cur.c0.y, cur.c0.z, cur.c0.w, cur.c1.x, cur.c1.y, cur.c1.z, cur.c1.w};
         uint32_t wd[16];
@@ -172,6 +216,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
         tf_u32x4* dst = reinterpret_cast<tf_u32x4*>(&kc[b][sk][sq * 32]);
 #pragma unroll
         for (int v = 0; v < 4; ++v) dst[v] = tf_u32x4{wd[4 * v], wd[4 * v + 1], wd[4 * v + 2], wd[4 * v + 3]};
+        }
     };
 
     Quarter nxt;
@@ -214,7 +259,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
                 tf_f32x8 acc0 = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0}, acc1 = acc0;
 #pragma unroll
                 for (int ks = 0; ks < 8; ++ks) {
-                    const tf_bf16x16 kf = frag(&kc[b][j * 16 + l16][ks * 16]);
+                    const tf_bf16x16 kf = JM ? jm_frag(&kc[b][j * 16 + l16][ks * 16]) : frag(&kc[b][j * 16 + l16][ks * 16]);
                     acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[0][ks], kf, acc0);
                     acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[1][ks], kf, acc1);
                 }
@@ -254,3 +299,6 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
         lds_sync();
     }
 }
+
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(tf_ds_aux_index_args a) { index_body<false>(a); }
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_jm_h32_d128(tf_ds_aux_index_args a) { index_body<true>(a); }

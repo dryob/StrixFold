@@ -236,7 +236,26 @@ pub fn hcMixPf(t: Tri, h: u64, fn_w: u64, part: u64, posted: ?Posted, post: u64,
 
 /// hc_pre_pf: hc_pre's outputs for a prompt chunk (the same bits): hcMixPf, then hc_pre's finish of what it returns.
 pub fn hcPrePf(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: ?Posted, rows: usize, d: usize) !u64 {
+    if (t.aux) |x| if (x.hc_hot) |fm| if (x.hc_finish) |ff| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (if (posted) |ps| ps.world <= 2 else true)) {
+        // MALL-hot handoff: aux.hc_hot writes pre-collapsed cc into OUT while xo is in registers (flags bit 1);
+        // aux.hc_finish then reads 21 MB MALL-hot OUT instead of 83.9 MB DRAM X (flags bit 0), 0-ULP exact.
+        var ma: tri_aux.HcHotArgs = .{ .x = h, .xo = h, .g = h, .post = part, .comb = part, .@"fn" = fn_w, .part = part, .rs = 0, .rows = @intCast(rows), .world = 1, .flags = 2, .pre_in = pre_in, .out = out };
+        const src = if (posted) |ps| blk: {
+            std.debug.assert(ps.h_out != h);
+            ma = .{ .x = h, .xo = ps.h_out, .g = ps.gathered, .post = post, .comb = comb, .@"fn" = fn_w, .part = part, .rs = @intCast(rows * d), .rows = @intCast(rows), .world = @intCast(ps.world), .flags = 3, .pre_in = pre_in, .out = out };
+            break :blk ps.h_out;
+        } else h;
+        try t.runHip("aux.hc_hot", fm, tri_aux.hcGrid(rows), ma);
+        const fa: tri_aux.HcFinishArgs = .{ .x = src, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w, .out = out, .pre_out = pre_out, .post = post, .comb = comb, .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = 1 };
+        try t.runHip("aux.hc_finish", ff, .{ u(rows), 1, 1 }, fa);
+        return src;
+    };
     const src = try hcMixPf(t, h, fn_w, part, posted, post, comb, rows, d);
+    if (t.aux) |x| if (x.hc_finish) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1) {
+        const a: tri_aux.HcFinishArgs = .{ .x = src, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w, .out = out, .pre_out = pre_out, .post = post, .comb = comb, .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters) };
+        try t.runHip("aux.hc_finish", f, .{ u(rows), 1, 1 }, a);
+        return src;
+    };
     try t.run("_hc_finish", .{ u(rows), 1, 1 }, &finishArgs(src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps), &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024) });
     return src;
 }
@@ -538,4 +557,18 @@ fn expectConst(k: tri.Log.Kept, name: []const u8, v: i64) !void {
     for (k.consts) |c| if (std.mem.eql(u8, c.name, name)) return std.testing.expectEqual(@as(?i64, v), c.int);
     std.debug.print("{s}: constexpr {s} not passed\n", .{ k.name, name });
     return error.TestUnexpectedResult;
+}
+
+test "JM HC passes collapsed output to finish and preserves posted source" {
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const f: gpu.Function = undefined;
+    const aux: tri_aux.Aux = .{ .hc_hot = f, .hc_finish = f, .hc_partial = f };
+    const t: Tri = .{ .log = &log, .aux = &aux };
+    const src = try hcPrePf(t, 16, 32, 48, 64, 80, 96, 1e-6, 1e-6, 20, 112, 128, 144, 160, 176, .{ .gathered = 192, .world = 2, .h_out = 208 }, 33, 5120);
+    try @import("tri_basic.zig").hcPre(t, 16, 32, 48, 64, 80, 96, 1e-6, 1e-6, 20, 112, 128, 144, 160, 176, 33, 5120);
+    const mix = log.hipArgs(tri_aux.HcHotArgs, 0);
+    const finish_hot = log.hipArgs(tri_aux.HcFinishArgs, 1);
+    const plain = log.hipArgs(tri_aux.HcFinishArgs, 3);
+    try std.testing.expectEqualSlices(u64, &.{ 208, 3, 80, 112, 112, 1, 80, 0 }, &.{ src, @intCast(mix.flags), mix.pre_in, mix.out, finish_hot.out, @intCast(finish_hot.flags), log.items.items[2].grid[0], @intCast(plain.flags) });
 }

@@ -51,6 +51,12 @@ pub const params = struct {
     pub const AuxAttn = extern struct { a: tri_aux.AttnArgs };
     pub const AuxIndex = extern struct { a: tri_aux.IndexArgs };
     pub const AuxHcMix = extern struct { a: tri_aux.HcMixArgs };
+    pub const AuxHcHot = extern struct { a: tri_aux.HcHotArgs };
+    pub const AuxHcFinish = extern struct { a: tri_aux.HcFinishArgs };
+    pub const AuxHcPartial = extern struct { a: tri_aux.HcPartialArgs };
+    pub const AuxTopkTiles = extern struct { a: tri_aux.TopkTilesArgs };
+    pub const Exl3RotInBatch = extern struct { a: exl3_prefill.PRotArgs };
+    pub const Exl3GemmBatch = extern struct { a: exl3_prefill.PGemmArgs };
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
@@ -102,6 +108,14 @@ comptime {
     sameLayout(tri_aux.AttnArgs, C.tf_ds_aux_attn_args);
     sameLayout(tri_aux.IndexArgs, C.tf_ds_aux_index_args);
     sameLayout(tri_aux.HcMixArgs, C.tf_ds_aux_hc_mix_args);
+    sameLayout(tri_aux.HcHotArgs, C.tf_ds_aux_hc_hot_args);
+    sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
+    sameLayout(tri_aux.HcPartialArgs, C.tf_ds_aux_hc_partial_args);
+    sameLayout(tri_aux.TopkTilesArgs, C.tf_ds_aux_topk_tiles_args);
+    sameLayout(exl3_prefill.PRotItem, C.tf_ds_exl3_prot_item);
+    sameLayout(exl3_prefill.PRotArgs, C.tf_ds_exl3_prot_args);
+    sameLayout(exl3_prefill.PGemmItem, C.tf_ds_exl3_pgemm_item);
+    sameLayout(exl3_prefill.PGemmArgs, C.tf_ds_exl3_pgemm_args);
     if (C.TF_DS_EXL3_GMAX != exl3_linear.gmax) @compileError("abi.h TF_DS_EXL3_GMAX is not exl3_linear.gmax");
 }
 
@@ -224,6 +238,8 @@ test "the aux kernels' specs are registry.json's" {
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), reg, .{});
     const want = [_]struct { []const u8, []const gpu.kit.SpecItem, i64 }{
         .{ "aux.sparse_attn", &aux_specs.attn, 256 },  .{ "aux.index_rows", &aux_specs.index, 256 },    .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
+        .{ "aux.hc_hot", &aux_specs.hc, 256 }, .{ "aux.hc_finish", &aux_specs.hc, 256 }, .{ "aux.hc_partial", &aux_specs.hc, 256 },
+        .{ "aux.index_rows_jm", &aux_specs.index, 256 }, .{ "aux.topk_i64_tiles", &aux_specs.rope, tri_aux.topk_tiles_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 }, .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block }, .{ "aux.rope_heads", &aux_specs.rope, 256 },
         .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
     };
@@ -331,6 +347,57 @@ fn specValue(e: *const gpu.kit.Entry, key: []const u8, max: i64) !usize {
 
 fn bindAt(kit: *const gpu.Kit, i: usize, comptime id: []const u8, comptime P: type) !gpu.Function {
     return (try gpu.Kernel(id, P).bindIndex(kit, i)).f;
+}
+
+/// Optional JM prefill entries. Bind into the prompt's own tables, never decode's Aux.
+pub fn jmPrefill(kit: *const gpu.Kit, pf: *exl3_prefill.Kernels, ex: *exl3_experts.Kernels, ax: *tri_aux.Aux) !void {
+    const P = params;
+    if (enabled("TF_DS_JM_HC") and ax.hc_mix != null) {
+        ax.hc_hot = (try gpu.Kernel("aux.hc_hot", P.AuxHcHot).bind(kit, &aux_specs.hc)).f;
+        ax.hc_finish = (try gpu.Kernel("aux.hc_finish", P.AuxHcFinish).bind(kit, &aux_specs.hc)).f;
+        ax.hc_partial = (try gpu.Kernel("aux.hc_partial", P.AuxHcPartial).bind(kit, &aux_specs.hc)).f;
+    }
+    if (enabled("TF_DS_JM_INDEX") and ax.index != null) {
+        ax.index = (try gpu.Kernel("aux.index_rows_jm", P.AuxIndex).bind(kit, &aux_specs.index)).f;
+        ax.topk_i64_tiles = try bind(kit, "aux.topk_i64_tiles", P.AuxTopkTiles);
+    }
+    if (enabled("TF_DS_JM_DENSE")) {
+        pf.rot_in = try bind(kit, "exl3.rot_in_jm", P.Exl3RotIn);
+        pf.rot_in_batch = try bind(kit, "exl3.rot_in_batch", P.Exl3RotInBatch);
+        for (kit.entries, 0..) |*e, i| {
+            const batch = std.mem.eql(u8, e.k.id, "exl3.gemm_batch");
+            if (!batch and !std.mem.eql(u8, e.k.id, "exl3.gemm_jm")) continue;
+            if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
+            const tile = switch (try specValue(e, "bm", 256)) {
+                128 => @as(usize, 0),
+                256 => @as(usize, 1),
+                else => return error.KitManifest,
+            };
+            const k2 = try specValue(e, "k2", 16);
+            if (batch) {
+                pf.gemm_batch[k2][tile] = try bindAt(kit, i, "exl3.gemm_batch", P.Exl3GemmBatch);
+            } else pf.gemm[k2][tile] = try bindAt(kit, i, "exl3.gemm_jm", P.Exl3Gemm);
+        }
+    }
+    if (ex.pf) |*k| {
+        if (enabled("TF_DS_JM_ROT")) k.rot_jobs = try bind(kit, "exl3.pf_experts.rot_jobs", P.PfExperts);
+        if (enabled("TF_DS_JM_MOE")) {
+            k.combine = try bind(kit, "exl3.pf_experts.jm_combine", P.PfExperts);
+            for (kit.entries, 0..) |*e, i| {
+                const gu = std.mem.eql(u8, e.k.id, "exl3.pf_experts.jm_gu");
+                if (!gu and !std.mem.eql(u8, e.k.id, "exl3.pf_experts.jm_down")) continue;
+                const k2 = try specValue(e, "k2", 16);
+                if (gu) {
+                    k.gu[0][k2] = try bindAt(kit, i, "exl3.pf_experts.jm_gu", P.PfExperts);
+                } else k.down[0][k2] = try bindAt(kit, i, "exl3.pf_experts.jm_down", P.PfExperts);
+            }
+        }
+    }
+}
+
+fn enabled(name: [*:0]const u8) bool {
+    const v = std.c.getenv(name) orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
 }
 
 /// The prompt chunks' dense EXL3 path: exl3.rot_in, exl3.unpack by {k2, cb}, and (optional: matmul falls back to
@@ -573,6 +640,14 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     // 640 rows of 1,536 columns: 12 strips x 3 tiles of 256 rows < 120 programs, and those would cover 768 rows, the
     // 128-row tile
     try expectPacked(exl3_prefill.gemm(&pf, s, lin, 0x2000, 0x5000, .bf16, 1536, 640), .{.{ pf.gemm[6][0].?, p.Exl3Gemm }});
+    // Same K2 across a shared input (wq_a + wkv) or separate wo_a column slices.
+    pf.rot_in_batch = fake(&n);
+    pf.gemm_batch[8] = .{ fake(&n), fake(&n) };
+    var proj = lin;
+    proj.k2 = 8;
+    const ws: exl3_prefill.Workspace = .{ .xh = 0x1000000, .w = 0, .h = 0 };
+    try expectPacked(exl3_prefill.matmulBatch(&pf, t, ws, &.{ proj, proj }, &.{ 16, 16 }, .bf16, &.{ 5120, 5120 }, &.{ 32, 48 }, &.{ .bf16, .fp32 }, &.{ 1536, 1536 }, 640), .{ .{ pf.rot_in_batch.?, p.Exl3RotInBatch }, .{ pf.gemm_batch[8][0].?, p.Exl3GemmBatch } });
+    try expectPacked(exl3_prefill.matmulBatch(&pf, t, ws, &.{ proj, proj, proj, proj }, &.{ 16, 32, 48, 64 }, .bf16, &.{ 20480, 20480, 20480, 20480 }, &.{ 80, 96, 112, 128 }, &.{ .bf16, .bf16, .bf16, .bf16 }, &.{ 6144, 6144, 6144, 6144 }, 1024), .{ .{ pf.rot_in, p.Exl3RotIn }, .{ pf.rot_in, p.Exl3RotIn }, .{ pf.rot_in, p.Exl3RotIn }, .{ pf.rot_in, p.Exl3RotIn }, .{ pf.gemm_batch[8][1].?, p.Exl3GemmBatch } });
     try std.testing.expectEqual(@as(usize, 1), exl3_prefill.gemmTile(16384, 2048));
     // under 120 programs: the 256-row tile where it covers the rows 128-row tiles do (from 512 rows)
     try std.testing.expectEqual(@as(usize, 1), exl3_prefill.gemmTile(1280, 1024));
@@ -623,6 +698,12 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const P = p.PfExperts;
     try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
         .{ pfk.count, P },          .{ pfk.place, P },          .{ pfk.rot, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
+        .{ pfk.down[0][4].?, P },   .{ pfk.down[0][6].?, P },   .{ pfk.combine, P },
+    });
+    pfk.rot_jobs = fake(&n);
+    xk.pf = pfk;
+    try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
+        .{ pfk.count, P },          .{ pfk.place, P },          .{ pfk.rot_jobs.?, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
         .{ pfk.down[0][4].?, P },   .{ pfk.down[0][6].?, P },   .{ pfk.combine, P },
     });
     xk.pf = null;

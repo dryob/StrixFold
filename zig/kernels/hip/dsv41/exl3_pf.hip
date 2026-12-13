@@ -294,10 +294,10 @@ __device__ __forceinline__ f16x16 load_b(const BSlot& bd, int t, int col)
 // (p ? base1 : base0) + r * ld,
 // LDS as[p][r][AW]; one coalesced 16-byte segment per (row, proj, part) spread over the block
 // ROWS: the rows staged (the job's live row blocks, RB * 16 <= NM), in the NM-row layout
-template <int NP, int NM, int ROWS = NM>
+template <int NP, int NM, int ROWS = NM, int KC = kc_of<NM>()>
 struct AChunk
 {
-    static constexpr int NMAX = NM, KC = kc_of<NM>(), AW = aw_of<NM>(), QP = KC * 2, SEGS = ROWS * NP * QP, SPT = (SEGS + THREADS - 1) / THREADS;
+    static constexpr int NMAX = NM, AW = KC * 16 + 8, QP = KC * 2, SEGS = ROWS * NP * QP, SPT = (SEGS + THREADS - 1) / THREADS;
     u32x4 r[SPT];
     __device__ __forceinline__ void load(const AS1 _Float16* base0, const AS1 _Float16* base1, int ld, int n, int c, int tid)
     {
@@ -572,12 +572,12 @@ struct RawReg
     }
 };
 
-template <int K, int NP, int RB, int NM>
+template <int K, int NP, int RB, int NM, bool JM>
 __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* abase, const AS1 _Float16* abase1, int ald, int n,
                                        _Float16* as, int aproj, BSlot& bd, f32x8 (&acc)[2][NM / 16], int tid)
 {
     constexpr int NMAX = NM;
-    constexpr int KC = kc_of<NM>(), AW = aw_of<NM>();
+    constexpr int KC = JM ? 2 : kc_of<NM>(), AW = KC * 16 + 8;
     static_assert(KC == 2 || KC == 4, "the 4-k-tile unrolled loop needs KC to divide 4");
     static_assert(RB <= 4, "kloop3: up to 4 row blocks");
     const int lane = tid & 31, col = lane & 15;
@@ -585,7 +585,7 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
     const int NCH = KT / KC;
     constexpr size_t BUF = (size_t) NP * NMAX * AW;
     RawReg<K> R[4];
-    AChunk<NP, NM, (RB * 16 < NM ? RB * 16 : NM)> A;
+    AChunk<NP, NM, (RB * 16 < NM ? RB * 16 : NM), KC> A;
     #pragma unroll
     for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lr);
     A.load(abase, abase1, ald, n, 0, tid);
@@ -602,14 +602,31 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
             if (v % KC == 0) A.load(abase, abase1, ald, n, min(c + 1, NCH - 1), tid);
             const f16x16 b0 = load_b(bd, 0, col), b1 = load_b(bd, 1, col);
             const _Float16* arow = as + (c & 1) * BUF + ((size_t) aproj * NMAX + col) * AW + (v % KC) * 16;
-            f16x16 af[RB];
-            #pragma unroll
-            for (int rb = 0; rb < RB; ++rb) af[rb] = load_afrag(arow + rb * 16 * AW);
-            #pragma unroll
-            for (int rb = 0; rb < RB; ++rb)
-            {
-                acc[0][rb] = wmma(af[rb], b0, acc[0][rb]);
-                acc[1][rb] = wmma(af[rb], b1, acc[1][rb]);
+            if constexpr (JM) {
+                #pragma unroll
+                for (int rb = 0; rb < RB; rb += 2)
+                {
+                    const f16x16 af0 = load_afrag(arow + rb * 16 * AW);
+                    acc[0][rb] = wmma(af0, b0, acc[0][rb]);
+                    acc[1][rb] = wmma(af0, b1, acc[1][rb]);
+                    if (rb + 1 < RB)
+                    {
+                        const f16x16 af1 = load_afrag(arow + (rb + 1) * 16 * AW);
+                        acc[0][rb + 1] = wmma(af1, b0, acc[0][rb + 1]);
+                        acc[1][rb + 1] = wmma(af1, b1, acc[1][rb + 1]);
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            } else {
+                f16x16 af[RB];
+                #pragma unroll
+                for (int rb = 0; rb < RB; ++rb) af[rb] = load_afrag(arow + rb * 16 * AW);
+                #pragma unroll
+                for (int rb = 0; rb < RB; ++rb)
+                {
+                    acc[0][rb] = wmma(af[rb], b0, acc[0][rb]);
+                    acc[1][rb] = wmma(af[rb], b1, acc[1][rb]);
+                }
             }
             R[(v + 1) & 3].decode_store(lr, bd);   // k tile kt + 1 (LDS is in order per wave: kt's B reads first)
             R[(v + 1) & 3].load(wbase + (size_t) min(kt + 5, KT - 1) * kstride, lr);
@@ -669,14 +686,14 @@ __device__ __forceinline__ void kloop_g3(const AS1 uint32_t* wbase, size_t kstri
 // 2(w&3), 2(w&3)+1 of the strip for every row of the job. Epilogue per row block: H128 * svh on
 // gate and up, DeepSeek SwiGLU with clamps, routing weight (table form only), down's suh, down's
 // input H128 -> act.
-template <int K, int NM>
+template <int K, int NM, bool JM = false>
 __device__ void gu_body(const MoeView& a)
 {
     constexpr int TW = 8 * K, NMAX = NM, RBM = NM / 16;
-    constexpr int AS_B = PF_GA_GU ? 0 : 2 * 2 * NMAX * aw_of<NM>() * 2, CZ_B = 2 * 16 * CZW * 4;
+    constexpr int AS_B = PF_GA_GU ? 0 : 2 * 2 * NMAX * (JM ? 40 : aw_of<NM>()) * 2, CZ_B = 2 * 16 * CZW * 4;
     __shared__ __attribute__((aligned(16))) unsigned char smem[AS_B > CZ_B ? AS_B : CZ_B];
     __shared__ __attribute__((aligned(16))) BSlot bds[8];
-    __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K>::ST_W];
+    __shared__ __attribute__((aligned(16))) uint32_t sts[JM && PF_RAWREG ? 1 : 8][JM && PF_RAWREG ? 1 : Raw2<K>::ST_W];
     __shared__ int s_asg[NMAX];
     float (*cz)[16][CZW] = reinterpret_cast<float (*)[16][CZW]>(smem);   // [proj][row][col]
 
@@ -704,10 +721,10 @@ __device__ void gu_body(const MoeView& a)
     {
         switch (RB)
         {
-            case 1: kloop3<K, 2, 1, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
-            case 2: kloop3<K, 2, 2, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
-            case 3: kloop3<K, 2, 3, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
-            default: kloop3<K, 2, 4, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid);
+            case 1: kloop3<K, 2, 1, NM, JM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+            case 2: kloop3<K, 2, 2, NM, JM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+            case 3: kloop3<K, 2, 3, NM, JM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+            default: kloop3<K, 2, 4, NM, JM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid);
         }
     }
     else if constexpr (PF_GA_GU)
@@ -762,7 +779,7 @@ __device__ void gu_body(const MoeView& a)
 // Down: block = (job, pair of 128-column strips of H). Wave w owns column tiles 2w, 2w+1 of the
 // pair (strip pair*2 + w/4). A = act rows of the job (sorted positions). Epilogue: H128 * svh into
 // ypart[assignment] (fp32).
-template <int K, int NM>
+template <int K, int NM, bool JM = false>
 __device__ void down_body(const MoeView& a)
 {
     constexpr int TW = 8 * K, NMAX = NM, RBM = NM / 16;
@@ -829,8 +846,16 @@ __device__ void down_body(const MoeView& a)
                 for (int q = 0; q < 4; ++q) v[q] = cz[i][s2][lane * 4 + q];
                 fwht128(v, lane);
                 AS1 float* out = gp<float>(a.ypart) + (size_t) s_asg[row] * a.H + sp * 256 + s2 * 128 + lane * 4;
-                #pragma unroll
-                for (int q = 0; q < 4; ++q) out[q] = v[q] * (HAD_SCALE * (float) dsv[s2 * 128 + lane * 4 + q]);
+                if constexpr (JM) {
+                    typedef float f32x4 __attribute__((ext_vector_type(4)));
+                    f32x4 y;
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) y[q] = v[q] * (HAD_SCALE * (float) dsv[s2 * 128 + lane * 4 + q]);
+                    __builtin_nontemporal_store(y, reinterpret_cast<AS1 f32x4*>(out));
+                } else {
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) out[q] = v[q] * (HAD_SCALE * (float) dsv[s2 * 128 + lane * 4 + q]);
+                }
             }
         }
         lds_barrier();
@@ -944,9 +969,67 @@ __device__ void rot_body(const MoeView& a)
     }
 }
 
+typedef _Float16 h4 __attribute__((ext_vector_type(4)));
+// Job-tiled input rotation (grid = maxjobs * ((H/128 + 7) / 8), gtile outer so each sweep touches 1/5th of x in L2):
+// each WG holds suh_g/suh_u in registers across all rows of a job and streams xg/xu non-temporally to avoid MALL eviction.
+__device__ void rot_jobs_body(const MoeView& a)
+{
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int mj = (int) a.maxjobs;
+    const int gtile = (int) blockIdx.x / mj, job = (int) blockIdx.x % mj;
+    const Job jb = load_job(a, job);
+    if (jb.n == 0) return;
+    __shared__ int s_row[128];
+    if (tid < jb.n) s_row[tid] = gp<const int>(a.order)[jb.first + tid] / (int) a.topk;
+    lds_barrier();
+    const int G = (int) (a.H / 128);
+    const int g = gtile * 8 + wave;
+    if (g >= G) return;
+    const Ex ep = expert(a, jb.e);
+    const int k = g * 128 + lane * 4;
+    const h4 gs4 = *reinterpret_cast<const AS1 h4*>(gp<const _Float16>(ep.gs) + k);
+    const h4 us4 = *reinterpret_cast<const AS1 h4*>(gp<const _Float16>(ep.us) + k);
+    const float gsf[4] = {(float) gs4[0], (float) gs4[1], (float) gs4[2], (float) gs4[3]};
+    const float usf[4] = {(float) us4[0], (float) us4[1], (float) us4[2], (float) us4[3]};
+    typedef uint32_t u32x2 __attribute__((ext_vector_type(2)));
+    for (int i = 0; i < jb.n; ++i)
+    {
+        const size_t xrow = (size_t) s_row[i] * a.ldx;
+        const size_t p = (size_t) (jb.first + i);
+        float vg[4], vu[4], xv4[4];
+        if (a.xbf16)
+        {
+            const u32x2 raw = *reinterpret_cast<const AS1 u32x2*>(gp<const uint16_t>(a.x) + xrow + k);
+            xv4[0] = __builtin_bit_cast(float, raw.x << 16); xv4[1] = __builtin_bit_cast(float, raw.x & 0xffff0000u);   // bitcast-ok: bf16 bits widened to fp32, u32 to float
+            xv4[2] = __builtin_bit_cast(float, raw.y << 16); xv4[3] = __builtin_bit_cast(float, raw.y & 0xffff0000u);   // bitcast-ok: bf16 bits widened to fp32, u32 to float
+        }
+        else
+        {
+            const h4 xh4 = *reinterpret_cast<const AS1 h4*>(gp<const _Float16>(a.x) + xrow + k);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) xv4[q] = (float) xh4[q];
+        }
+        #pragma unroll
+        for (int q = 0; q < 4; ++q)
+        {
+            vg[q] = xv4[q] * gsf[q];
+            vu[q] = xv4[q] * usf[q];
+        }
+        fwht128(vg, lane);
+        fwht128(vu, lane);
+        const h4 out_g = (h4) {sat_f16(vg[0] * HAD_SCALE), sat_f16(vg[1] * HAD_SCALE), sat_f16(vg[2] * HAD_SCALE), sat_f16(vg[3] * HAD_SCALE)};
+        const h4 out_u = (h4) {sat_f16(vu[0] * HAD_SCALE), sat_f16(vu[1] * HAD_SCALE), sat_f16(vu[2] * HAD_SCALE), sat_f16(vu[3] * HAD_SCALE)};
+        AS1 _Float16* og = gp<_Float16>(a.xg) + p * a.xld + k;
+        AS1 _Float16* ou = gp<_Float16>(a.xu) + p * a.xld + k;
+        __builtin_nontemporal_store(out_g, reinterpret_cast<AS1 h4*>(og));
+        __builtin_nontemporal_store(out_u, reinterpret_cast<AS1 h4*>(ou));
+    }
+}
+
 // Combine: y[r] = (y[r] if accumulate else 0) then, over the row's slots in slot order (slots with
 // an expert outside [0, E) skipped): table form y += ypart (weight already applied before w2, as
 // w_moe.hip), engine form y = fma(w, ypart, y). One thread per 4 columns (16-byte accesses).
+template<bool JM = false>
 __device__ void combine_body(const MoeView& a)
 {
     typedef float f32x4 __attribute__((ext_vector_type(4)));
@@ -964,7 +1047,8 @@ __device__ void combine_body(const MoeView& a)
             const int asg = r * (int) a.topk + k;
             const int e = sel[asg];
             if (e < 0 || e >= (int) a.E) continue;
-            const f32x4 y = *reinterpret_cast<const AS1 f32x4*>(gp<const float>(a.ypart) + (size_t) asg * a.H + c);
+            const auto yp = reinterpret_cast<const AS1 f32x4*>(gp<const float>(a.ypart) + (size_t) asg * a.H + c);
+            const f32x4 y = JM ? __builtin_nontemporal_load(yp) : *yp;
             if (a.engine)
             {
                 const float w = wts[asg];
@@ -994,3 +1078,13 @@ PF_EXPERTS_ENTRY(3, 6)
 PF_EXPERTS_ENTRY(4, 8)
 PF_EXPERTS_ENTRY(5, 10)
 PF_EXPERTS_ENTRY(6, 12)
+
+extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot_jobs(tf_ds_exl3_pf_args a) { pfmoe::rot_jobs_body(view_of(a)); }
+extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_jm_combine(tf_ds_exl3_pf_args a) { pfmoe::combine_body<true>(view_of(a)); }
+#define PF_EXPERTS_ENTRY_OCC2(KB, K2B) \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_jm_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 64, true>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_jm_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, true>(view_of(a)); }
+PF_EXPERTS_ENTRY_OCC2(2, 4)
+PF_EXPERTS_ENTRY_OCC2(3, 6)
+PF_EXPERTS_ENTRY_OCC2(4, 8)
+PF_EXPERTS_ENTRY_OCC2(5, 10)
