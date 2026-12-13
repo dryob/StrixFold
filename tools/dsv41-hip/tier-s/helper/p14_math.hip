@@ -289,3 +289,18 @@ extern "C" __global__ __launch_bounds__(256) void p14_slice(const bf16* x, bf16*
     for (int j = threadIdx.x; j < group_in; j += threads)
         y[row*group_in + j] = x[row*(groups*group_in) + group*group_in + j];
 }
+
+#include "p14_hc12.hpp"
+// Each thread expands two elements. Their sign/fraction bytes coalesce, as do
+// the paired exponent nibbles. Patches are a separate, ordered sparse scatter.
+extern "C" __global__ __launch_bounds__(256) void p14_hc12_decode(const uint8_t* src, uint16_t* dst) {
+    const unsigned i=blockIdx.x*256+threadIdx.x;
+    const unsigned j=(i/16)*32+i%16;
+    const unsigned pair=src[p14::hc12::count+i];
+    dst[j]=p14::hc12::decode(src[j],pair&15);
+    dst[j+16]=p14::hc12::decode(src[j+16],pair>>4);
+}
+extern "C" __global__ __launch_bounds__(256) void p14_hc12_patch(const uint32_t* ex,uint16_t* dst,unsigned n) {
+    const unsigned i=blockIdx.x*256+threadIdx.x;
+    if(i<n)dst[ex[i*2]]=uint16_t(ex[i*2+1]);
+}

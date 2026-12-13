@@ -45,8 +45,9 @@ static int hipEventSynchronize(int e){
     logbook.push_back("observe"+std::to_string(e-streams));return !event_owner.count(e);
 }
 static int hipStreamSynchronize(int s){logbook.push_back("sync"+std::to_string(s));return 0;}
+static std::vector<size_t> uploads;
 static int hipMemcpyAsync(void*,const void*,size_t n,int kind,int stream){
-    if(kind==hipMemcpyHostToDevice) return stream!=streams || n!=88408064;
+    if(kind==hipMemcpyHostToDevice) {uploads.push_back(n);return stream!=streams;}
     if(kind==hipMemcpyDeviceToHost) {logbook.push_back("return");return stream!=1||n!=2048000;}
     return stream!=1;
 }
@@ -90,7 +91,10 @@ int main(){
     b.prepare();
     auto counts=[](const char* s){return std::count(logbook.begin(),logbook.end(),s);};
     if(b.next || counts("return")!=1 || counts("reset")!=2) return 2;
-    logbook.clear();
+    logbook.clear();uploads.clear();
+    // A: normal plane with one exception. B: warm-up zeros (raw escape).
+    std::memset(b.input(0),0x3f,83886080);
+    b.input(0)[0]=b.input(0)[1]=0;
     for(int start:{0,4096}) {
         auto begin=logbook.size();
         b.enqueue(0,start);
@@ -106,6 +110,10 @@ int main(){
         const std::vector<std::string> end={"record4","return","record5","observe2","observe4","observe5","sync1"};
         if(logbook.size()<end.size() || !std::equal(end.rbegin(),end.rend(),logbook.rbegin())) return 6;
     }
+    const bool compact=std::getenv("TF_P5_PREFILL_HC12") && std::string(std::getenv("TF_P5_PREFILL_HC12"))=="1";
+    const std::vector<size_t> expected=compact?std::vector<size_t>{62914568,4521984,88408064,62914568,4521984,88408064}:std::vector<size_t>(4,88408064);
+    if(uploads!=expected || counts("p14_hc12_decode")!=(compact?2:0) || counts("p14_hc12_patch")!=(compact?2:0))return 7;
+    std::cout<<"packed halves="<<counts("p14_hc12_decode")<<" uploads="<<uploads.size()<<" ";
     std::cout<<"two batches: modules="<<modules.size()<<" functions="<<names.size()<<" dispatches="<<logbook.size()<<" HC="<<counts("tf_ds_aux_hc_hot_d5120")<<" return="<<counts("return")<<" end="<<b.next<<'\n';
     return !(b.next==8192 && streams==(single?1:2) && counts("wait1")==(single?0:2) && counts("wait2")== (single?0:2) && counts("return")==2 && counts("tf_ds_aux_hc_hot_d5120")==20 && counts("p14_quant")==8 && counts("tf_ds_aux_sparse_attn_h32_d512")==16);
 }

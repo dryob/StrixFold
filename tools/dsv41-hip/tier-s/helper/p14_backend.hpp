@@ -2,6 +2,7 @@
 // Included by the Tier S helper only. The process has already selected its one GPU.
 // No runtime, device selection, primary-context transition or model reader in rank0.
 #include "abi.h"
+#include "p14_hc12.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -60,7 +61,7 @@ struct Modules {
         load(kit,"aux_attn",{"tf_ds_aux_sparse_attn_h32_d512"});
         load(kit,"aux_gate",{"tf_ds_aux_gate_logits_d5120"});
         load(kit,"p14_math",{"p14_rms","p14_rope","p14_window","p14_ring","p14_edit","p14_route",
-              "p14_swiglu","p14_add","p14_quant","p14_widen","p14_slice","p14_join"});
+              "p14_swiglu","p14_add","p14_quant","p14_widen","p14_slice","p14_join","p14_hc12_decode","p14_hc12_patch"});
     }
 };
 
@@ -194,6 +195,9 @@ struct Backend {
     Address logits{}, ids{}, wts{}, shared{}, up{}, gate{}, act{}, xg{}, xu{}, xd{}, z{}, order{}, jobs_buf{}, meta{};
     uint64_t next=0, serial=0;
     bool warming=true;
+    uint8_t* compressed[2]{};
+    unsigned exceptions[2]{}; // > limit means this half uses the old raw path
+    static_assert(hc12::capacity<2*hc12::count && 2*hc12::count==nrow*40960);
     static uint64_t mono() {
         timespec t{}; clock_gettime(CLOCK_MONOTONIC,&t);
         return uint64_t(t.tv_sec)*1000000000ULL+t.tv_nsec;
@@ -201,7 +205,10 @@ struct Backend {
 
     void allocate() {
         auto a=[&](size_t bytes){return mem.alloc(bytes);};
+        const char* opt=std::getenv("TF_P5_PREFILL_HC12");
+        const bool compact=opt && !strcmp(opt,"1");
         for(int i=0;i<2;i++) {
+            if(compact) compressed[i]=mem.pinned(hc12::capacity);
             inputs[i]=mem.pinned(in_half);input_dev[i]=a(in_half);
             states[i]=a(nrow*hidden*4*2);carry[i]=a(nrow*4*4);
         }
@@ -276,6 +283,13 @@ struct Backend {
     void half(int i,int start) {
         const Address in=input_dev[i], out=result+i*out_half;
         Address h=in,pre=in+nrow*40960;
+        if(exceptions[i]<=hc12::limit) {
+            // z is dead until the first MoE. The L18 FFN HC post writes states[0]
+            // before that MoE can reuse z. Both halves share one compute FIFO.
+            h=z;
+            math("hc12_decode",hc12::count/(256*2),in,h);
+            if(exceptions[i]) math("hc12_patch",(exceptions[i]+255)/256,in+hc12::payload,h,exceptions[i]);
+        }
         const Address selection=pre+nrow*16;
         const Address codes=selection+nrow*2048;
         auto copy=[&](Address dst,Address src,size_t bytes){HIP(hipMemcpyAsync(ptr(dst),ptr(src),bytes,hipMemcpyDeviceToDevice,mem.compute));};
@@ -336,7 +350,20 @@ struct Backend {
                 (unsigned long long)++serial,(unsigned long long)start,(unsigned long long)submit_ns,mem.copy ? 2 : 1);
             HIP(hipEventRecord(mem.begin,mem.upload()));
         }
-        HIP(hipMemcpyAsync(ptr(input_dev[i]),inputs[i],in_half,hipMemcpyHostToDevice,mem.upload()));
+        const auto before=compressed[i]?mono():0;
+        exceptions[i]=compressed[i]?hc12::encode(inputs[i],compressed[i]):hc12::limit+1;
+        const bool packed=exceptions[i]<=hc12::limit;
+        constexpr size_t raw=hc12::count*2;
+        const size_t sent=packed?hc12::payload+8*exceptions[i]:raw;
+        if(compressed[i] && !warming) std::fprintf(stderr,
+            "P14 hc12 start=%llu half=%u packed=%d h2d_bytes=%zu pack_ns=%llu\n",
+            (unsigned long long)start,i,int(packed),sent+in_half-raw,(unsigned long long)(mono()-before));
+        if(packed) {
+            HIP(hipMemcpyAsync(ptr(input_dev[i]),compressed[i],sent,hipMemcpyHostToDevice,mem.upload()));
+            HIP(hipMemcpyAsync(ptr(input_dev[i]+raw),inputs[i]+raw,in_half-raw,hipMemcpyHostToDevice,mem.upload()));
+        } else {
+            HIP(hipMemcpyAsync(ptr(input_dev[i]),inputs[i],in_half,hipMemcpyHostToDevice,mem.upload()));
+        }
         HIP(hipEventRecord(mem.ready[i],mem.upload()));
         if(mem.copy) HIP(hipStreamWaitEvent(mem.compute,mem.ready[i],0));
         // Same compute FIFO for both halves: B cannot race A's ring/history
@@ -385,6 +412,9 @@ struct Backend {
         reset();
         for(int i=0;i<2;i++) {
             memset(inputs[i],0,in_half);
+            // The private warm-up must exercise both compact kernels. Use
+            // finite BF16s with one zero exception, leaving the B escape raw.
+            if(compressed[i] && i==0) memset(inputs[i]+2,0x3a,2*hc12::count-2);
             memset(inputs[i]+nrow*(40960+16),0xff,nrow*2048);
             enqueue(i,0);
         }

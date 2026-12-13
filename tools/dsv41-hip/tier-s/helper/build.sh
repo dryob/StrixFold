@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 KERN=${KERN:-$here/../../../../zig/kernels/hip/dsv41}
 OUT=${1:-$here/build}
 mkdir -p "$OUT/src"; cd "$OUT"
-cp "$here/helper.hip" "$here/slab.h" "$here/p14_backend.hpp" "$here/p14_server.hpp" .
+cp "$here/helper.hip" "$here/slab.h" "$here/p14_backend.hpp" "$here/p14_server.hpp" "$here/p14_hc12.hpp" .
 cp "$KERN/exl3.hip" "$KERN/dense.hip" "$KERN/abi.h" "$KERN/wmma_layout.h" src/
 hipcc --version
 python3 - <<'PY'
