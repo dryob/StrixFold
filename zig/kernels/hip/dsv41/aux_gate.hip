@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "abi.h"
+#include "wmma_layout.h"
 
 typedef __bf16 tf_bf16x16 __attribute__((ext_vector_type(16)));
 typedef float tf_f32x8 __attribute__((ext_vector_type(8)));
@@ -25,7 +26,8 @@ constexpr int D = 5120, BK = 32, PITCH = BK + 8;    // rows of 80 bytes: conflic
 
 template <class T> __device__ inline TF_GLOBAL T* gp(uint64_t a) { return (TF_GLOBAL T*)a; }
 
-__device__ inline void lds_sync() { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
+using tf_ds_wmma::bf16_mma;
+using tf_ds_wmma::lds_sync;
 
 // 16 consecutive bf16 of LDS (16-byte aligned) as a fragment
 __device__ inline tf_bf16x16 frag(const __bf16* p) {
@@ -64,7 +66,7 @@ __device__ inline void gate_logits(const tf_ds_aux_gate_args& a) {
     __shared__ __attribute__((aligned(16))) __bf16 wh[2][BN][PITCH];
     __shared__ __attribute__((aligned(16))) __bf16 wl[2][BN][PITCH];
 
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15;
     const int r0 = blockIdx.x * BM, e0 = blockIdx.y * BN, rows = a.rows, ne = a.ne;
     const int wm = w % WM, wn = w / WM;
 
@@ -127,8 +129,8 @@ __device__ inline void gate_logits(const tf_ds_aux_gate_args& a) {
             for (int i = 0; i < TM; ++i)
 #pragma unroll
                 for (int j = 0; j < TN; ++j) {
-                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af[i], bh[j], acc[i][j]);
-                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af[i], bl[j], acc[i][j]);
+                    acc[i][j] = bf16_mma(af[i], bh[j], acc[i][j], lane);
+                    acc[i][j] = bf16_mma(af[i], bl[j], acc[i][j], lane);
                 }
         }
         if (st + 1 < NST) {
@@ -137,12 +139,12 @@ __device__ inline void gate_logits(const tf_ds_aux_gate_args& a) {
         }
         lds_sync();
     }
-    // D layout: lane l holds expert 16 j + l % 16, rows 2 v + l / 16 of tile (i, j)
+    // D layout: lane l holds expert 16 j + l % 16; the row depends on the WMMA layout.
 #pragma unroll
     for (int i = 0; i < TM; ++i)
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            const int r = r0 + 16 * (TM * wm + i) + 2 * v + hi;
+            const int r = r0 + 16 * (TM * wm + i) + tf_ds_wmma::out_row(lane, v);
             if (r >= rows) continue;
 #pragma unroll
             for (int j = 0; j < TN; ++j)

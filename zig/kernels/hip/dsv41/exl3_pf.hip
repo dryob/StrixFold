@@ -17,6 +17,7 @@
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 #include "abi.h"
+#include "wmma_layout.h"
 
 namespace wcore {
 typedef __attribute__((__vector_size__(16 * sizeof(__fp16)))) __fp16 f16x16;
@@ -54,7 +55,7 @@ __device__ __forceinline__ f16x16 load_afrag(const _Float16* row16)   // 16 cont
 
 __device__ __forceinline__ f32x8 wmma(const f16x16& a, const f16x16& b, const f32x8& c)
 {
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    return tf_ds_wmma::f16_mma(a, b, c, threadIdx.x & 31);
 }
 } // namespace wcore
 
@@ -746,7 +747,7 @@ __device__ void gu_body(const MoeView& a)
         for (int t = 0; t < 2; ++t)
             #pragma unroll
             for (int r = 0; r < 8; ++r)
-                cz[m][2 * r + (lane >> 4)][(2 * wc + t) * 16 + (lane & 15)] = acc[t][rb][r];
+                cz[m][tf_ds_wmma::out_row(lane, r)][(2 * wc + t) * 16 + (lane & 15)] = acc[t][rb][r];
         lds_barrier();
         for (int i = wave; i < 16; i += 8)
         {
@@ -834,7 +835,7 @@ __device__ void down_body(const MoeView& a)
         for (int t = 0; t < 2; ++t)
             #pragma unroll
             for (int r = 0; r < 8; ++r)
-                cz[2 * r + (lane >> 4)][wave >> 2][((wave & 3) * 2 + t) * 16 + (lane & 15)] = acc[t][rb][r];
+                cz[tf_ds_wmma::out_row(lane, r)][wave >> 2][((wave & 3) * 2 + t) * 16 + (lane & 15)] = acc[t][rb][r];
         lds_barrier();
         for (int task = wave; task < 32; task += 8)
         {

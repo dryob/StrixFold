@@ -75,6 +75,8 @@ pub const StopCheck = struct {
 pub const CancelCheck = struct {
     ptr: *anyopaque,
     check: *const fn (ptr: *anyopaque) bool,
+    // Optional scheduler hint at a slice boundary, never a cancellation.
+    idle: ?*const fn (ptr: *anyopaque) bool = null,
 };
 
 /// A kept prompt state the backend restores before its prompt pass (core/prompt_cache.zig), and where it keeps new ones.

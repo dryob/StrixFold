@@ -24,10 +24,11 @@
  * FP4 decode, four barriers); the Triton kernel about 35 ms.
  * WMMA layouts (gfx11 wave32, v_wmma_f32_16x16x16_bf16; probed by t_hipattn.py): A: lane l holds row l % 16's 16 k;
  * B: lane l holds column l % 16's 16 k; D: lane l holds column l % 16, rows 2 i + l / 16 (element i). Lanes 16-31
- * repeat 0-15's A and B. */
+ * repeat 0-15's A and B. RDNA4 slices the K operands across lane groups and gives each group contiguous D rows. */
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "abi.h"
+#include "wmma_layout.h"
 
 typedef __bf16 tf_bf16x16 __attribute__((ext_vector_type(16)));
 typedef float tf_f32x8 __attribute__((ext_vector_type(8)));
@@ -57,11 +58,8 @@ __device__ inline float e4m3(uint32_t c) {
 // (a workgroup release/acquire fence) also waits for every global load in flight (vmcnt 0), which would serialise the
 // next chunk's key loads with this chunk's compute; those loads land in registers and are waited for where they are
 // used. The memory clobber keeps the compiler from moving LDS accesses across it.
-__device__ inline void lds_sync() { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
-
-__device__ inline tf_f32x8 wmma(tf_bf16x16 a, tf_bf16x16 b, tf_f32x8 c) {
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
-}
+using tf_ds_wmma::bf16_mma;
+using tf_ds_wmma::lds_sync;
 
 typedef uint32_t tf_u32x4 __attribute__((ext_vector_type(4)));
 
@@ -160,7 +158,7 @@ void tf_ds_aux_sparse_attn_h32_d512(tf_ds_aux_attn_args a) {
     // (42.7 KB in all: three workgroups a WGP)
 
     const int r = blockIdx.x, split = blockIdx.z, splits = gridDim.z;
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15;
     const bool ring = a.flags & 1, has_comp = a.flags & 2, packed = a.flags & 4, final_ = a.flags & 8,
                has_base = a.flags & 16;
     const TF_GLOBAL __bf16* q = gp<const __bf16>(a.q) + (int64_t)r * H * HD;
@@ -294,11 +292,11 @@ void tf_ds_aux_sparse_attn_h32_d512(tf_ds_aux_attn_args a) {
             tf_f32x8 s0 = {0, 0, 0, 0, 0, 0, 0, 0}, s1 = s0;
 #pragma unroll
             for (int ks = 0; ks < 8; ks += 2) {
-                s0 = wmma(qf[ks], frag_row(&kc[l16][s_kq * 128 + ks * 16]), s0);
-                s1 = wmma(qf[ks + 1], frag_row(&kc[l16][s_kq * 128 + ks * 16 + 16]), s1);
+                s0 = bf16_mma(qf[ks], frag_row(&kc[l16][s_kq * 128 + ks * 16]), s0, lane);
+                s1 = bf16_mma(qf[ks + 1], frag_row(&kc[l16][s_kq * 128 + ks * 16 + 16]), s1, lane);
             }
 #pragma unroll
-            for (int i = 0; i < 8; ++i) sp[s_kq][s_mt][2 * i + hi][l16] = s0[i] + s1[i];
+            for (int i = 0; i < 8; ++i) sp[s_kq][s_mt][tf_ds_wmma::out_row(lane, i)][l16] = s0[i] + s1[i];
         }
         lds_sync();
         // 2. the softmax step: 8 threads a head, 2 keys a thread; max and sum over the 8 by DPP xor shuffles; then
@@ -346,12 +344,12 @@ void tf_ds_aux_sparse_attn_h32_d512(tf_ds_aux_attn_args a) {
             const tf_bf16x16 fa = frag_swz(&pc[pv_mt * 16 + l16][0], (l16 >> 2) & 1);
             float al[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) al[i] = al_s[pv_mt * 16 + 2 * i + hi];
+            for (int i = 0; i < 8; ++i) al[i] = al_s[pv_mt * 16 + tf_ds_wmma::out_row(lane, i)];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc[j][i] *= al[i];
-                acc[j] = wmma(fa, frag_swz(&kt[(pv_n0 + j) * 16 + l16][0], (l16 >> 2) & 1), acc[j]);
+                acc[j] = bf16_mma(fa, frag_swz(&kt[(pv_n0 + j) * 16 + l16][0], (l16 >> 2) & 1), acc[j], lane);
             }
         }
         lds_sync();
@@ -363,7 +361,7 @@ void tf_ds_aux_sparse_attn_h32_d512(tf_ds_aux_attn_args a) {
         TF_GLOBAL __bf16* out = gp<__bf16>(a.out) + (int64_t)r * H * HD;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int h = pv_mt * 16 + 2 * i + hi;
+            const int h = pv_mt * 16 + tf_ds_wmma::out_row(lane, i);
             const float den = l_s[h] + expf(sink[h] - m_s[h]);
 #pragma unroll
             for (int j = 0; j < 8; ++j) out[h * HD + (pv_n0 + j) * 16 + l16] = (__bf16)(acc[j][i] / den);
@@ -380,7 +378,7 @@ void tf_ds_aux_sparse_attn_h32_d512(tf_ds_aux_attn_args a) {
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int h = pv_mt * 16 + 2 * i + hi;
+        const int h = pv_mt * 16 + tf_ds_wmma::out_row(lane, i);
         const int64_t base = ((int64_t)r * (H / 16) + h / 16) * splits + split;
 #pragma unroll
         for (int j = 0; j < 8; ++j) po[(base * 16 + h % 16) * HD + (pv_n0 + j) * 16 + l16] = acc[j][i];
