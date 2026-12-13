@@ -27,6 +27,7 @@ pub const Plan = struct {
     branch_from: u32 = 0, // the first row of suffix-match branches (0: none; lanes/fill.zig)
     tried: bool = false, // the planner read the head's chain back to graft branches
     lanes: ?*const shape.Shape = null, // the held drafts' tree shape (each lane's depth and rank)
+    ramp_copy: u32 = 0, // fully corroborated copy depth before allocation; zero means normal planning
 
     pub fn count(p: Plan) usize {
         return p.held + p.tokens.len;
@@ -34,7 +35,7 @@ pub const Plan = struct {
 };
 
 /// Forced tokens first, then a copied continuation, then the head's drafts (Python `_plan_window`).
-pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
+pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32, single_window: bool) !Plan {
     const a = e.arena.allocator();
     var p: Plan = .{ .stream = s, .position = s.cache_len, .kind = .none };
     const queued = s.next;
@@ -53,7 +54,14 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
         p.tokens = forced;
     } else {
         var copy: []const u32 = &.{};
-        if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
+        if (copied) |c| {
+            copy = c;
+        } else if (s.drafts) {
+            const ramp = single_window and e.cfg.max_adaptive_copy > e.cfg.max_copy and e.cfg.fill_lanes == 0 and s.copyChainGreedy();
+            const candidate = try proposeCopy(e, s, ramp);
+            copy = candidate.tokens;
+            p.ramp_copy = candidate.ramp;
+        }
         if (copy.len > 0) {
             p.kind = .copy;
             p.tokens = try a.dupe(u32, copy);
@@ -132,12 +140,24 @@ fn headTrunk(e: *Engine, s: *Stream, p: Plan, levels: usize) !?fill.Trunk {
 
 /// Copied spans backed by `enter_match` matching tokens (Python `_copy_proposal`); the proposer owns them.
 pub fn copyProposal(e: *Engine, s: *Stream) ![]const u32 {
-    const p = s.proposer orelse return &.{};
-    if (e.cfg.max_copy == 0 or s.force.items.len > 0) return &.{};
-    const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
-    const copied = p.propose(s.context.items, @min(@as(i64, width), s.draftRoom() - 1)) catch return &.{};
-    if (copied.len < 2 or p.lastMatch() < e.cfg.enter_match) return &.{};
-    return copied;
+    return (try proposeCopy(e, s, false)).tokens;
+}
+
+fn proposeCopy(e: *Engine, s: *Stream, ramp: bool) !struct { tokens: []const u32 = &.{}, ramp: u32 = 0 } {
+    const p = s.proposer orelse return .{};
+    if (e.cfg.max_copy == 0 or s.force.items.len > 0) return .{};
+    const normal = if (e.alone) @min(s.copy_width orelse e.cfg.first_copy, e.cfg.max_copy) else e.cfg.first_copy;
+    const room = s.draftRoom() - 1; // leave room for the target draw, in addition to the copied drafts
+    const wanted = @min(s.copy_width orelse e.cfg.first_copy, e.cfg.max_adaptive_copy);
+    const width = if (ramp and room >= wanted) wanted else normal;
+    const copied = p.propose(s.context.items, @min(@as(i64, width), room)) catch return .{};
+    const matched = p.lastMatch();
+    if (copied.len < 2 or matched < e.cfg.enter_match) return .{};
+    // The entire tier must be available, with at least as many matching tokens behind it as drafts ahead of it.
+    // Otherwise use the very same proposal's normal prefix, without a second, stateful proposer lookup.
+    if (ramp and width == wanted and copied.len >= wanted and matched >= wanted)
+        return .{ .tokens = copied[0..wanted], .ramp = wanted };
+    return .{ .tokens = copied[0..@min(copied.len, normal)] };
 }
 
 pub fn copyAhead(ptr: *anyopaque, w: *const depth.Who) bool {
@@ -162,8 +182,10 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
     const probs = try a.alloc([]const f64, plans.len);
     for (plans, fixed, probs) |p, *fx, *pr| {
         const n = p.count();
-        if (p.kind == .forced or n == 0) {
-            fx.* = 1 + @as(u32, @intCast(if (p.kind == .forced) n else 0));
+        const fixed_copy = plans.len == 1 and p.ramp_copy > e.cfg.max_copy;
+        if (p.kind == .forced or n == 0 or fixed_copy) {
+            // A corroborated wide chain gets its bounded trial; the normal copy prior tends to price it away.
+            fx.* = 1 + @as(u32, @intCast(n));
             pr.* = &.{};
         } else if (p.kind == .copy) {
             fx.* = 1;
@@ -220,7 +242,7 @@ pub fn build(e: *Engine, p: Plan, early: bool) !be.Window {
     const ds = try accept.depths(a, parents);
     const positions = try a.alloc(u64, rows);
     for (positions, ds) |*x, d| x.* = p.position + 1 + d;
-    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early };
+    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .copy_only = p.ramp_copy > e.cfg.max_copy };
 }
 
 pub fn rowParents(e: *Engine, w: be.Window) ![]const i32 {
