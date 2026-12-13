@@ -29,6 +29,7 @@ const exl3_experts2d = @import("exl3_experts2d.zig");
 const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
+const rank_phase = @import("rank_phase.zig");
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -250,6 +251,9 @@ pub const Round = struct {
     pf_join: ?gpu.Event = null,
     pf_out: bool = false,
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
+    rank_phase_buf: u64,
+    rank_phase_layer: ?usize,
+    rank_phase_path: rank_phase.Sample.Path,
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
     launches: [32]u64 = @splat(0),
@@ -282,6 +286,9 @@ pub const Round = struct {
         const nb_max = bucketFor(context_cap, context_cap); // (a stream reaches context_cap positions at most)
         var rd: Round = undefined;
         rd.r = 0;
+        rd.rank_phase_buf = 0;
+        rd.rank_phase_layer = null;
+        rd.rank_phase_path = .eager;
         // the profile's clocks off until Model.useClock (rd starts undefined: a field default does not apply)
         rd.launches = @splat(0);
         rd.launch_mark = 0;
@@ -851,7 +858,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
 
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
 /// (rowmm_gate), the routing with the shared expert in every row's last slot, the routed experts' decode path.
-fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
+fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, marks: ?rank_phase.Markers) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const R = rd.r;
@@ -872,7 +879,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
+        try exl3_experts.decodeMarked(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, marks);
     } else if (lay.shared_fused) {
         // an edited block's shared expert in the table: every slot through it, the shared slot's weight 0 (the routed
         // slots' sum, the same fma chain), then its output rows (the scratch's y, the last slot of each row) edited
@@ -880,7 +887,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         if (two2d(e) != null or rd.mw_z == 0) return error.NotPortedYet;
         const ed = lay.shared.?.edit orelse return error.SharedDownNotEdited;
         try e.ops.copyRows(e.s, rd.mw, sl * 4, rd.mw_z, sl * 4, (sl - 1) * 4, R);
-        try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw_z, rd.moeOut(e), R, c.swiglu_limit);
+        try exl3_experts.decodeMarked(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw_z, rd.moeOut(e), R, c.swiglu_limit, marks);
         try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.xsd.y + (sl - 1) * c.hidden * 4, sl * c.hidden, rd.moeOut(e), c.hidden, c.hidden, R, true);
     } else if (lay.shared) |sh| {
         // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
@@ -888,7 +895,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
+        try exl3_experts.decodeMarked(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, marks);
         if (!skip) try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
     } else if (two2d(e)) |tw| {
         // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
@@ -897,7 +904,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
+    } else try exl3_experts.decodeMarked(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, marks);
     if (r9) |r| try r.awaitAdd(e.s, rd.moeOut(e), R);
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
@@ -1016,7 +1023,7 @@ pub const Graphs = struct {
     tick: u64 = 0,
 
     /// grace: captured while the offload's grace deadline ran (r9700.Grace: the awaits in it hold that deadline).
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: u8 = 0, head: HeadMode = .full, grace: bool = false };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, skip_shared: u8 = 0, head: HeadMode = .full, grace: bool = false, rank_phase: bool = false };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry, used: u64 = 0 };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -1039,6 +1046,7 @@ pub const Graphs = struct {
         if (g.map.getPtr(key)) |en| {
             if (!std.meta.eql(en.start, cy.*)) return error.GraphStateMismatch;
             try en.exec.launchOn(e.s);
+            if (key.rank_phase) rd.rank_phase_path = .replay;
             g.replayed += 1;
             g.tick += 1;
             en.used = g.tick;
@@ -1067,6 +1075,7 @@ pub const Graphs = struct {
         g.captured += 1;
         if (g.captured % 32 == 0) std.log.info("dsv41: graphs: {d} captured, {d} kept, {d} dropped (TF_DS_GRAPHS_MAX {d})", .{ g.captured, g.map.count(), g.dropped, g.cap });
         try exec.launchOn(e.s);
+        if (key.rank_phase) rd.rank_phase_path = .capture;
     }
 
     /// The offload's grace period ended: the stretches captured under it go (their awaits hold the grace deadline; the
@@ -1183,7 +1192,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
             const head = if (end == w.layers.len) rd.head else .full;
             // (a stretch whose awaits carry the grace deadline is a capture of its own)
             const graced = if (r9700.active()) (if (e.r9) |r| r.grace.on else false) else false;
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .skip_shared = rd.skip_shared, .head = head, .grace = graced }, e, rd, ch, cs, rings, &cy, li, end);
+            const marked = if (rd.rank_phase_layer) |layer| li <= layer and layer < end else false;
+            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .skip_shared = rd.skip_shared, .head = head, .grace = graced, .rank_phase = marked }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;
@@ -1262,13 +1272,16 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
-        try moe(e, rd, ch, l);
+        const marks: ?rank_phase.Markers = if (rd.rank_phase_layer == l) .{ .ops = e.ops, .buf = rd.rank_phase_buf } else null;
+        try moe(e, rd, ch, l, marks);
         try rd.mark(e, .moe);
         try Probe.check(probe, .moe_out, l, rd.moeOut(e));
         try Probe.check(probe, .route_in, l, rd.gl);
         try Probe.check(probe, .route_pick, l, rd.pick);
         try Probe.check(probe, .route_wts, l, rd.mw);
+        try rank_phase.Markers.mark(marks, e.s, .gather_begin);
         if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try e.gatherF32(rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+        try rank_phase.Markers.mark(marks, e.s, .gather_end);
         try rd.mark(e, .gather_m);
         if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
         try Probe.check(probe, .moe_gather, l, rd.gm);
