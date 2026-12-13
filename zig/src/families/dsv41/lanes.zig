@@ -16,6 +16,8 @@
 const std = @import("std");
 const lanes = @import("lanes");
 const model = @import("model.zig");
+const tail = @import("tail_state.zig");
+const ipc = @import("tail_ipc.zig");
 const coll_mod = @import("coll.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
@@ -157,7 +159,40 @@ fn topTwo(row: []const f32) [2]struct { u32, f32 } {
 pub var logits_dump: ?[]const u8 = null;
 
 /// Rank 0's primitives to rank 1 (kind u8, step u64, fields little-endian); 10-15 are sf-disk's, sent with " disk=1".
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19, plain = 20, offload_off = 21, offload_on = 22 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19, plain = 20, offload_off = 21, offload_on = 22, tail_prefix = 23, tail_install = 24, tail_rewind = 25 };
+
+// The follower acknowledges the exact P14 control step before rank 0 publishes rows.
+const TailAck = struct {
+    fn send(peer: link.Link, step: u64, timeout_ms: u32) !void {
+        var bytes: [9]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], step, .little);
+        bytes[8] = 1;
+        try peer.sendWithin(&bytes, timeout_ms);
+    }
+
+    fn recv(peer: link.Link, step: u64, timeout_ms: u32) !void {
+        var buf: [9]u8 = undefined;
+        const bytes = try peer.recvWithin(&buf, timeout_ms);
+        if (bytes.len != buf.len or bytes[8] != 1 or std.mem.readInt(u64, bytes[0..8], .little) != step)
+            return error.OutOfStep;
+    }
+};
+
+test "P14 acknowledgments reject a stale step and time out on a partial frame" {
+    const c = std.c;
+    var fds: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
+    defer for (fds) |fd| { _ = c.close(fd); };
+    const leader: link.Link = .{ .fd = fds[0] };
+    const follower: link.Link = .{ .fd = fds[1] };
+    try TailAck.send(follower, 41, 1000);
+    try TailAck.recv(leader, 41, 1000);
+    try TailAck.send(follower, 41, 1000);
+    try std.testing.expectError(error.OutOfStep, TailAck.recv(leader, 42, 1000));
+    const partial = [_]u8{ 9, 0, 0, 0, 42 };
+    try std.testing.expectEqual(@as(isize, partial.len), c.send(fds[1], &partial, partial.len, 0));
+    try std.testing.expectError(error.Timeout, TailAck.recv(leader, 42, 20));
+}
 
 /// A frame being written.
 pub const Wire = struct {
@@ -725,12 +760,68 @@ const Fill = struct {
     start: usize,
     keyed: bool, // its states are kept: a text prompt, or one with images and the host's key for them
     head: bool = false,
+    // A paused cold pass owns the card history, unlike a prefix cache hit.
+    tail_generation: ?u64 = null,
     paused: bool = false,
     cut: bool = false, // it cut in on a paused pass: it reads whole and leaves sf-disk's pass to that one
     away: bool = false, // a cut-in ran since its last chunk: rank 1 hears fill_resume before its next
     gone: bool = false, // released while a cut-in read: it ends when that pass does
     spans: []Span = &.{}, // its image spans past the resume (gpa's; closeFill frees them), set again after a cut-in
+
+    fn canPipeline(f: *const Fill, at: usize, first: usize, expired: bool) bool {
+        if (!expired or at == first) return true;
+        const hook = f.s.cancel_check orelse return false;
+        const idle = hook.idle orelse return false;
+        return idle(hook.ptr);
+    }
+
+    fn onCard(f: *const Fill) bool {
+        return (f.start == 0 or f.tail_generation != null) and f.replay >= 2 * tail.batch and
+            tail.eligible(f.start, f.replay, tail.batch, f.cut, f.s.images.len != 0);
+    }
 };
+
+test "tail live cold pass stays on card across one-batch slices, never admits a cache resume" {
+    var s: lanes.Stream = undefined;
+    s.images = &.{};
+    const Load = struct {
+        fn idle(ptr: *anyopaque) bool {
+            return @as(*bool, @ptrCast(ptr)).*;
+        }
+        fn cancelled(_: *anyopaque) bool {
+            return false;
+        }
+        pub fn snapCopy(_: *@This(), _: usize, _: u64, _: bool) !void {}
+        fill_slot: usize = 2,
+    };
+    var free = false;
+    s.cancel_check = .{ .ptr = &free, .check = Load.cancelled, .idle = Load.idle };
+    var host: Load = .{};
+    var counts: [4]usize = @splat(0);
+    for ([_]usize{ 20000, 20696, 75087, 159997 }, 0..) |len, i| {
+        var f: Fill = .{ .s = &s, .slot = 2, .base = 8192, .len = len, .replay = len - 128, .last_end = 0, .start = 0, .keyed = false };
+        var t: tail.State = .{ .enabled = true };
+        while (f.onCard()) {
+            const first = f.start;
+            if (first == 0) f.tail_generation = 77;
+            try t.beginSlice(&host, 77 + counts[i], first);
+            try std.testing.expect(f.canPipeline(t.cursor.produced, first, true));
+            try t.cursor.produce(first);
+            free = true;
+            try std.testing.expect(f.canPipeline(t.cursor.produced, first, true));
+            free = false;
+            try std.testing.expect(!f.canPipeline(t.cursor.produced, first, true));
+            try t.cursor.retire(first);
+            f.start = t.cursor.committed;
+            f.paused = true;
+            counts[i] += 1;
+        }
+        f.tail_generation = null;
+        f.start = tail.batch;
+        try std.testing.expect(!f.onCard());
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 4, 5, 18, 39 }, &counts);
+}
 
 /// The picture tokens of a pass's spans at or after `at`, and whether `at` lies inside a span (the cut-in's line).
 fn imageAhead(spans: []const Span, at: usize) struct { tokens: usize, mid: bool } {
@@ -1167,6 +1258,19 @@ pub const Lanes = struct {
         const seq = &self.seqs[f.slot];
         const len = f.len;
         const t0 = m.now();
+        // Resume only this cold pass's acknowledged prefix, not a warm hit at the same position.
+        if (m.tail.enabled and self.peer != null and f.onCard() and m.ptimer == null) {
+            if (f.away) try self.fillResume();
+            const before = f.start;
+            try self.tailPrefix(f, t0, budget_ns);
+            if (f.start > before and m.now() - t0 >= budget_ns) {
+                m.joinAhead();
+                try m.stream.synchronize();
+                try self.send(.fill_pause);
+                f.paused = true;
+                return false;
+            }
+        }
         while (f.start < len) {
             if (f.start > 0 and s.isCancelled()) return error.Cancelled;
             const cf = try self.chunkBegin();
@@ -1212,6 +1316,81 @@ pub const Lanes = struct {
         l.first = self.take(token);
         self.closeFill();
         return true;
+    }
+
+    fn tailPrefix(self: *Lanes, f: *Fill, t0: u64, budget: u64) !void {
+        const m = self.m;
+        const t = &m.tail;
+        if (t.client.fd < 0) return error.PeerDown;
+        const first = f.start;
+        if (first == 0) f.tail_generation = self.step;
+        // After a cut-in, both ranks seed a fresh rollback image from the same committed slot.
+        try t.beginSlice(m, self.step, first);
+        defer t.cursor = .{};
+        var exchange: ipc.Exchange = .{};
+        defer exchange.deinit();
+        var ticket = ipc.Ticket{ .generation = f.tail_generation.?, .request_id = 0, .slot = f.slot, .base = f.base, .start = first };
+        const seq = self.seqs[f.slot].items;
+        while (true) {
+            const at = t.cursor.produced;
+            const cancelled = f.s.isCancelled();
+            const more = !cancelled and tail.eligible(at, f.replay, model.chunkLen(at, f.len, f.replay), f.cut, f.s.images.len > 0) and
+                f.canPipeline(at, first, m.now() - t0 >= budget);
+            const pending = at > t.cursor.committed;
+            if (more) {
+                const cf = ChunkFrame{ .start = at, .n = tail.batch, .replay = f.replay, .pre_read = m.preRead(at, tail.batch) };
+                if (!try self.begin(.tail_prefix)) return error.PeerDown;
+                try cf.write(&self.wire, self.gpa);
+                try self.flush();
+                f.paused = false;
+                // Both ranks produce the next L0–17 before waiting for the card.
+                t.running = true;
+                defer t.running = false;
+                _ = m.fillChunk(seq[0 .. at + tail.batch], at, tail.batch, f.replay, cf.pre_read) catch |err| {
+                    if (err == error.BadSelection) return self.rewindTail(f);
+                    return error.OutOfStep;
+                };
+            }
+            if (pending) {
+                exchange.finish() catch |err| {
+                    std.log.warn("tail receive at {d}: {s}; rewind TP2", .{ ticket.start, @errorName(err) });
+                    return self.rewindTail(f);
+                };
+                const start = t.cursor.committed;
+                if (!try self.begin(.tail_install)) return error.PeerDown;
+                try self.wire.int(self.gpa, u64, t.request);
+                try self.wire.int(self.gpa, u64, start);
+                try self.flush();
+                const peer = self.peer.?;
+                try peer.sendWithin(t.result, tail.timeout_ms);
+                t.install(m, start) catch return error.OutOfStep;
+                TailAck.recv(peer, self.step - 1, tail.timeout_ms) catch return error.OutOfStep;
+                t.commit(m, start) catch return error.OutOfStep;
+                f.start = t.cursor.committed;
+                try self.keepBoundary(f, start + tail.half);
+                try self.keepBoundary(f, f.start);
+            }
+            if (cancelled) return error.Cancelled;
+            if (!more) break;
+            ticket.start = at;
+            ticket.request_id = at / tail.batch;
+            exchange.begin(&t.client, ticket, t.input[(at / tail.batch) % 2], t.result) catch |err| {
+                std.log.warn("tail submit at {d}: {s}; rewind TP2", .{ at, @errorName(err) });
+                return self.rewindTail(f);
+            };
+        }
+        if (!f.onCard()) std.log.info("tail committed slot={d} rows={d}", .{ f.slot, f.start });
+    }
+
+    fn rewindTail(self: *Lanes, f: *Fill) !void {
+        const m = self.m;
+        if (!try self.begin(.tail_rewind)) return error.PeerDown;
+        try self.wire.int(self.gpa, u64, m.tail.request);
+        try self.wire.int(self.gpa, u64, f.start);
+        try self.flush();
+        f.tail_generation = null;
+        m.tail.rewind(m, f.start) catch return error.OutOfStep;
+        TailAck.recv(self.peer.?, self.step - 1, tail.timeout_ms) catch return error.OutOfStep;
     }
 
     fn keepBoundary(self: *Lanes, f: *const Fill, at: usize) !void {
@@ -2063,7 +2242,7 @@ fn oftenEnough(n: u64) bool {
 /// rank 0 kept its own: the ranks then issued a split chunk's Engram gathers in different orders, 22 Oct 2026).
 fn inPass(kind: Kind) bool {
     return switch (kind) {
-        .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume => true,
+        .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume, .tail_prefix, .tail_install, .tail_rewind => true,
         .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows => true, // (sf-disk's, sent within a pass)
         .fill_begin, .verify, .redo, .plain, .offload_off, .offload_on, .pass, .done, .disk_sync, .fill_end => false,
     };
@@ -2539,6 +2718,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             20 => .plain,
             21 => .offload_off,
             22 => .offload_on,
+            23 => .tail_prefix,
+            24 => .tail_install,
+            25 => .tail_rewind,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
@@ -2555,10 +2737,44 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
             },
+            .tail_prefix => {
+                const f = try ChunkFrame.read(&r);
+                try r.end();
+                const t = &m.tail;
+                if (!t.enabled or f.replay > seqs[slot].items.len or f.start > f.replay or
+                    !tail.eligible(f.start, f.replay, f.n, false, m.ch.spans.len > 0)) return error.OutOfStep;
+                if (passes.paused or f.start == 0) {
+                    if (passes.paused != (f.start != 0)) return error.OutOfStep;
+                    try t.beginSlice(m, step - 1, f.start);
+                    passes.paused = false;
+                }
+                if (!t.cursor.active or t.cursor.produced != f.start or t.slot != slot) return error.OutOfStep;
+                t.running = true;
+                defer t.running = false;
+                _ = try m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read);
+            },
+            .tail_install, .tail_rewind => {
+                const t = &m.tail;
+                const id = try r.int(u64);
+                const at = try r.int(u64);
+                try r.end();
+                if (!t.enabled or !t.cursor.active or id != t.request or slot != t.slot or at != t.cursor.committed) return error.OutOfStep;
+                if (kind == .tail_rewind) {
+                    try t.rewind(m, at);
+                } else {
+                    const data = try peer.recvWithin(t.result, tail.timeout_ms);
+                    if (data.len != tail.output_bytes) return error.OutOfStep;
+                    try t.install(m, at);
+                    try t.commit(m, at);
+                }
+                try TailAck.send(peer, step - 1, tail.timeout_ms);
+            },
             .fill_chunk => {
                 const f = try ChunkFrame.read(&r);
                 try r.end();
                 passes.paused = false;
+                if (m.tail.cursor.active and m.tail.cursor.committed != m.tail.cursor.produced) return error.OutOfStep;
+                m.tail.cursor = .{};
                 if (f.start + f.n > seqs[slot].items.len) return error.BadChunk;
                 if (f.pre_read != m.preRead(f.start, f.n)) {
                     plan_diffs += 1;
@@ -2746,6 +2962,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .fill_pause => {
                 try r.end();
                 m.joinAhead(); // (rank 0 joins its own here: the next chunk reads its Engram rows itself)
+                if (m.tail.cursor.active and m.tail.cursor.committed != m.tail.cursor.produced) return error.OutOfStep;
+                m.tail.cursor = .{};
                 passes.paused = true;
             },
             .fill_resume => {

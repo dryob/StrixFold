@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -666,11 +667,18 @@ struct Stats {
 };
 static Stats stats;
 
-void server(Mapping& m,Engine& e,int rate_khz){
+#include <memory>
+#include "p14_backend.hpp"
+#include "p14_server.hpp"
+
+void server(Mapping& m,Engine& e,int rate_khz,const char* kit){
     stats.rate_khz=rate_khz;
     struct AtExit {~AtExit(){stats.print("exit");}} at_exit;   // SIGTERM / SIGINT end the loop below; errors too
     // an armed head must not outlive the loop (an error included): its drx_wait would spin until the next request
-    struct Cancel {Engine& e;~Cancel(){if(e.arm){__atomic_store_n(&e.arm->cancel,1u,__ATOMIC_RELEASE);hipStreamSynchronize(e.dstream);}}} cancel_on_exit{e};
+    struct Cancel {Engine& e;~Cancel(){if(e.arm){__atomic_store_n(&e.arm->cancel,1u,__ATOMIC_RELEASE);hipStreamSynchronize(e.dstream);}}};
+    std::unique_ptr<p14::Backend> tail;
+    std::unique_ptr<p14::Server<p14::Backend>> listener;
+    Cancel cancel_on_exit{e}; // disarm before a tail destructor can call hipFree
     const char* every_env=getenv("TF_P5_STATS_EVERY");
     const U64 every=every_env?strtoull(every_env,nullptr,10):0;
     // Materialize every graph before announcing a usable epoch. Pre-run against no slab
@@ -688,6 +696,21 @@ void server(Mapping& m,Engine& e,int rate_khz){
     for(int l:{0,10,11,29})for(int r=1;r<=R;++r)e.compute(l,r);
     for(int l=L;l<layers;++l)for(int r=1;r<=R;++r)e.run(l,r);
     HIP(hipStreamSynchronize(e.stream));
+    // Start only after graph capture has ended. The socket is a second in-process
+    // opcode lane, not a second GPU owner. Reverse destruction joins the lane
+    // before freeing its resources or returning to the decode engine destructor.
+    if(const char* file=getenv("TF_P5_PREFILL_PACK"); file && *file) {
+        const char* socket=getenv("TF_P5_PREFILL_SOCKET");
+        require(socket && *socket,"missing TF_P5_PREFILL_SOCKET");
+        const U64 t0=ns();
+        tail=std::make_unique<p14::Backend>(file,std::string(kit)+"/p14");
+        listener=std::make_unique<p14::Server<p14::Backend>>(*tail,socket,tail->pack.limit);
+        struct rusage usage{};
+        const long peak=getrusage(RUSAGE_SELF,&usage)==0 ? usage.ru_maxrss : -1;
+        printf("P14 same-owner pid=%d capacity=%llu loaded+warm_ms=%.2f\n",getpid(),
+               (unsigned long long)tail->pack.limit,double(ns()-t0)/1e6);
+        fprintf(stderr,"P14 ready streams=%d peak_rss_kib=%ld\n",tail->mem.copy ? 2 : 1,peak);
+    }
     U64 old_magic=acquire(&m.cpu->magic);
     require(old_magic==0 || (old_magic==magic && acquire(&m.cpu->abi)==abi),"slab is not ABI v1");
     uint32_t prev=acquire(&m.cpu->epoch);
@@ -744,7 +767,8 @@ void server(Mapping& m,Engine& e,int rate_khz){
         if(acquire(&e.arm->result)==1)head_took=true;else ++stats.miss_cancel;
         if(!head_took)armed_l=-1;
     };
-    while(!stopping){
+    // Retire the tail listener before destroying the shared engine.
+    while(!stopping && !(listener && listener->ended())){
         const U64 until=ns()+1000000;
         U64 seq;
         do {
@@ -758,7 +782,7 @@ void server(Mapping& m,Engine& e,int rate_khz){
             }
             else for(int i=0;i<16;++i)_mm_pause();
         } while(ns()<until);
-        if(stopping){if(!head_took)disarm();break;}
+        if(stopping || (listener && listener->ended())){if(!head_took)disarm();break;}
         if(seq<=last){release(&m.cpu->heartbeat_ns,ns());continue;}
         const U64 seen=ns();
         uint32_t l=m.cpu->layer,r=m.cpu->rows;
@@ -847,6 +871,19 @@ void server(Mapping& m,Engine& e,int rate_khz){
                 } else if(rc!=hipErrorNotReady)HIP(rc);
             }
         }
+    }
+    if(listener){
+        // No new slab graphs from this point. Disarm the pre-launched wait
+        // before joining the P14 owner. Never reset a live primary context.
+        if(e.arm) release(&e.arm->cancel,1u);
+        listener->stop_and_join();
+        HIP(hipStreamSynchronize(e.dstream));
+        HIP(hipStreamSynchronize(e.stream));
+        HIP(hipDeviceSynchronize());
+        require(!listener->failed(),"P14 backend or drain failed");
+        struct rusage usage{};
+        const long peak=getrusage(RUSAGE_SELF,&usage)==0 ? usage.ru_maxrss : -1;
+        fprintf(stderr,"P14 drained pid=%d mono_ns=%llu peak_rss_kib=%ld\n",getpid(),(unsigned long long)ns(),peak);
     }
 }
 
@@ -985,6 +1022,18 @@ void run_client(Mapping& m,Engine& e,int rate,const std::string& mode){
     if(e.drafter)verify_drafter(c,m,e,x,rng);
 }
 
+// Check the selected device before a P14 load; the operator chooses the PCI address.
+static void check_prefill_device(const hipDeviceProp_t& prop){
+    char bdf[32];
+    snprintf(bdf,sizeof(bdf),"%04x:%02x:%02x.0",unsigned(prop.pciDomainID),unsigned(prop.pciBusID),unsigned(prop.pciDeviceID));
+    const char* expected=getenv("TF_P5_PREFILL_PCI");
+    require(expected && !strcmp(bdf,expected) && !strncmp(prop.gcnArchName,"gfx1201",7),"P14 device must match TF_P5_PREFILL_PCI and gfx1201");
+    std::string level;
+    std::ifstream(std::string("/sys/bus/pci/devices/")+bdf+"/power_dpm_force_performance_level") >> level;
+    fprintf(stderr,"P14 boot pid=%d level=%s mono_ns=%llu\n",getpid(),level.empty()?"unavailable":level.c_str(),(unsigned long long)ns());
+    require(level=="profile_peak","P14 needs host R9700 profile_peak");
+}
+
 int main(int argc,char** argv){try {
     require(argc==4,"usage: helper serve|verify|sigstop|kill WEIGHTS KIT_DIR");
     std::string mode=argv[1];bool serve=mode=="serve";
@@ -992,6 +1041,7 @@ int main(int argc,char** argv){try {
     // TF_P5_ARCH: the helper on another architecture (a loopback protocol test on the main GPU: gfx1151)
     const char* arch_env=getenv("TF_P5_ARCH");
     const char* arch=arch_env&&*arch_env?arch_env:(serve?"gfx1201":"gfx1151");
+    const bool prefill=serve && getenv("TF_P5_PREFILL_PACK") && *getenv("TF_P5_PREFILL_PACK");
     int num=0,rate=0;hipDeviceProp_t prop{};
     HIP(hipGetDeviceCount(&num));require(num==1,"expected one isolated HIP device");
     HIP(hipSetDevice(0));HIP(hipGetDeviceProperties(&prop,0));
@@ -999,6 +1049,7 @@ int main(int argc,char** argv){try {
     HIP(hipDeviceGetAttribute(&rate,hipDeviceAttributeWallClockRate,0));require(rate>0,"unavailable wall clock");
     auto path=getenv("TF_DS_R9700_SLAB");
     const char* slab_path=path&&*path?path:"/dev/shm/tf-r9700-slab";
+    if(prefill)check_prefill_device(prop);
     Mapping m(slab_path,serve);
     const bool compute_weights=serve||mode=="verify";
     if(compute_weights){
@@ -1006,7 +1057,7 @@ int main(int argc,char** argv){try {
         // drafter stages' whole MoE, with KIT_DIR/drx-ARCH.hsaco. Unset or empty: exactly the 40 layers as before.
         const char* pack=getenv("TF_P5_DRAFTER_PACK");
         Engine e(arch,argv[2],argv[3],m.gpu,pack);
-        if(serve){signal(SIGTERM,stop);signal(SIGINT,stop);server(m,e,rate);}else run_client(m,e,rate,mode);
+        if(serve){signal(SIGTERM,stop);signal(SIGINT,stop);server(m,e,rate,argv[3]);}else run_client(m,e,rate,mode);
     }else{
         auto epoch=acquire(&m.cpu->epoch);require(epoch&&acquire(&m.cpu->magic)==magic,"no previously ready helper");
         hipStream_t s;HIP(hipStreamCreateWithFlags(&s,hipStreamNonBlocking));
