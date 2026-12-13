@@ -1,0 +1,250 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <thread>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace p14 {
+// Wire layout shared with zig/src/families/dsv41/tail_ipc.zig.
+inline constexpr uint64_t half_rows = 2048, batch_rows = 2 * half_rows;
+inline constexpr size_t half_input_bytes = 88'408'064, output_bytes = 2'048'000;
+
+namespace detail {
+class Fd {
+    int fd_ = -1;
+public:
+    Fd() = default;
+    explicit Fd(int fd) : fd_(fd) {}
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    ~Fd() { if (fd_ >= 0) ::close(fd_); }
+    int get() const { return fd_; }
+    void set(int fd) { fd_ = fd; } // Initialize an empty owner.
+};
+
+[[noreturn]] inline void sys_error(const char* operation) {
+    throw std::system_error(errno, std::generic_category(), operation);
+}
+
+class Listener {
+    Fd parent_, socket_;
+    std::string name_;
+    std::optional<struct stat> owned_;
+public:
+    // Separate initialization allows RAII cleanup even if listen/chmod/thread creation fails.
+    void open(const char* path) {
+        sockaddr_un addr{};
+        if (!path || !*path || std::strlen(path) >= sizeof(addr.sun_path))
+            throw std::invalid_argument("P14: invalid Unix socket path");
+        const std::string full(path);
+        const auto slash = full.rfind('/');
+        const auto parent = slash == std::string::npos ? "." : full.substr(0, slash ? slash : 1);
+        name_ = slash == std::string::npos ? full : full.substr(slash + 1);
+        if (name_.empty()) throw std::invalid_argument("P14: missing socket filename");
+
+        parent_.set(::open(parent.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (parent_.get() < 0) sys_error("P14 open socket directory");
+        struct stat st{};
+        if (::fstat(parent_.get(), &st) < 0) sys_error("P14 stat socket directory");
+        if (st.st_uid != ::geteuid() || (st.st_mode & 07777) != 0700)
+            throw std::invalid_argument("P14: Unix socket requires an owner-only 0700 directory");
+
+        socket_.set(::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+        if (socket_.get() < 0) sys_error("P14 socket");
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, path, full.size() + 1);
+        if (::bind(socket_.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
+            sys_error("P14 bind"); // Never remove a pre-existing endpoint, even if stale.
+        if (::fstatat(parent_.get(), name_.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0)
+            sys_error("P14 stat socket");
+        if (!S_ISSOCK(st.st_mode) || st.st_uid != ::geteuid())
+            throw std::runtime_error("P14: socket path changed during bind");
+        owned_ = st;
+        if (::fchmodat(parent_.get(), name_.c_str(), 0600, 0) < 0) sys_error("P14 chmod socket");
+        if (::listen(socket_.get(), 1) < 0) sys_error("P14 listen");
+    }
+    ~Listener() {
+        struct stat st{};
+        // Check the pathname inode while this listener still holds its bound socket.
+        if (owned_ && ::fstatat(parent_.get(), name_.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+            st.st_dev == owned_->st_dev && st.st_ino == owned_->st_ino)
+            ::unlinkat(parent_.get(), name_.c_str(), 0);
+    }
+    int fd() const { return socket_.get(); }
+};
+
+using Header = std::array<uint8_t, 56>;
+inline uint64_t field(const Header& header, size_t offset) {
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i) value |= uint64_t(header[offset + i]) << (8 * i);
+    return value;
+}
+
+inline bool valid_indices(const uint8_t* input, uint64_t start) {
+    static_assert(std::endian::native == std::endian::little, "P14 tensor byte order");
+    constexpr size_t picks = 512;
+    input += half_rows * (40'960 + 16); // HC and preweight planes precede L14 cidx.
+    for (uint64_t row = 0; row < half_rows; ++row) {
+        const uint64_t visible = (start + row + 1) / 2;
+        for (size_t i = 0; i < picks; ++i, input += sizeof(uint32_t)) {
+            uint32_t index;
+            std::memcpy(&index, input, sizeof(index));
+            if (index >= visible && index != UINT32_MAX) return false; // Only -1 is a mask.
+        }
+    }
+    return true;
+}
+} // namespace detail
+
+// Backend outlives Server; all calls below happen on the one worker thread.
+// Backend owns the prewarmed buffers and stream. run() completes both output halves;
+// drain() must settle outstanding backend work after failures, before any buffer reuse.
+// Shutdown interrupts socket I/O, not an executing backend call.
+template<class Backend>
+class Server {
+    Backend& backend_;
+    const uint64_t max_tokens_;
+    detail::Listener listener_;
+    detail::Fd wake_;
+    std::atomic<bool> stop_{false};
+    std::thread worker_;
+    std::optional<uint64_t> last_generation_;
+
+    bool ready(int fd, short events) const {
+        pollfd p[2]{{wake_.get(), POLLIN, 0}, {fd, events, 0}};
+        while (!stop_.load()) {
+            const int n = ::poll(p, 2, -1);
+            if (n > 0) return p[0].revents == 0;
+            if (n < 0 && errno != EINTR) return false;
+        }
+        return false;
+    }
+
+    template<bool Write>
+    bool transfer(int fd, uint8_t* bytes, size_t size) const {
+        while (size && !stop_.load()) {
+            const ssize_t n = Write ? ::send(fd, bytes, size, MSG_NOSIGNAL) : ::recv(fd, bytes, size, 0);
+            if (n > 0) {
+                bytes += n;
+                size -= n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK) ||
+                       !ready(fd, Write ? POLLOUT : POLLIN)) {
+                return false;
+            }
+        }
+        return size == 0;
+    }
+
+    void serve(int fd, bool& needs_drain) {
+        bool first = true;
+        uint64_t generation = 0, slot = 0, base = 0, last_id = 0;
+        uint64_t start = 0;
+        detail::Header header;
+        while (transfer<false>(fd, header.data(), header.size())) {
+            const auto gen = detail::field(header, 8), id = detail::field(header, 16);
+            const auto req_slot = detail::field(header, 24), req_base = detail::field(header, 32);
+            if (std::memcmp(header.data(), "TFP14IN1", 8) ||
+                detail::field(header, 48) != batch_rows || detail::field(header, 40) != start ||
+                start > max_tokens_ - batch_rows)
+                return;
+            if (first) {
+                if (last_generation_ && gen <= *last_generation_) return;
+                last_generation_ = generation = gen; // Retire at header admission, even on body failure.
+                slot = req_slot;
+                base = req_base;
+            } else if (gen != generation || req_slot != slot || req_base != base ||
+                       last_id == UINT64_MAX || id != last_id + 1) {
+                return;
+            }
+
+            for (unsigned i = 0; i < 2; ++i) {
+                auto* in = backend_.input(i);
+                if (!transfer<false>(fd, in, half_input_bytes) ||
+                    !detail::valid_indices(in, start + i * half_rows) || stop_.load())
+                    return;
+                needs_drain = true; // A throwing reset/upload may already have queued work.
+                if (first && i == 0) backend_.reset();
+                backend_.upload(i);
+            }
+            if (stop_.load()) return;
+            backend_.run(start);
+            auto* output = backend_.output();
+            // Echo every identity byte unchanged and publish nothing before both halves complete.
+            std::memcpy(header.data(), "TFP14OK1", 8);
+            if (!transfer<true>(fd, header.data(), header.size()) ||
+                !transfer<true>(fd, output, output_bytes))
+                return;
+            needs_drain = false;
+            first = false;
+            start += batch_rows;
+            last_id = id;
+        }
+    }
+
+    void loop() {
+        while (ready(listener_.fd(), POLLIN) && !stop_.load()) {
+            detail::Fd peer(::accept4(listener_.fd(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+            if (peer.get() < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) continue;
+                std::perror("P14 accept");
+                break;
+            }
+            bool needs_drain = false;
+            try {
+                serve(peer.get(), needs_drain);
+            } catch (...) {
+                std::fputs("P14: backend failed; closing connection\n", stderr);
+            }
+            if (needs_drain) {
+                // Roll back the stream immediately; no error frame or same-connection retry.
+                ::shutdown(peer.get(), SHUT_RDWR);
+                try { backend_.drain(); }
+                catch (...) {
+                    std::fputs("P14: backend drain failed; disabling listener\n", stderr);
+                    break; // Never reuse buffers if quiescence cannot be established.
+                }
+            }
+        }
+        ::shutdown(listener_.fd(), SHUT_RDWR);
+    }
+
+public:
+    Server(Backend& backend, const char* unix_path, uint64_t max_tokens)
+        : backend_(backend), max_tokens_(max_tokens) {
+        if (max_tokens < batch_rows || max_tokens > (uint64_t{1} << 32))
+            throw std::invalid_argument("P14: max_tokens must hold a batch and fit L14 cidx");
+        wake_.set(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+        if (wake_.get() < 0) detail::sys_error("P14 eventfd");
+        listener_.open(unix_path);
+        worker_ = std::thread([this] { loop(); });
+    }
+    Server(const Server&) = delete;
+    Server& operator=(const Server&) = delete;
+    ~Server() {
+        stop_.store(true);
+        const uint64_t one = 1;
+        while (::write(wake_.get(), &one, sizeof(one)) < 0 && errno == EINTR) {}
+        worker_.join();
+    }
+};
+} // namespace p14

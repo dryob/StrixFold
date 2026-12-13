@@ -27,15 +27,26 @@ def buf(*shape, dtype=torch.float32):
     return torch.empty(shape, dtype=dtype, device='cuda')
 
 
+def module_for(name):
+    # Diagnostic replay only. Never probe an unrelated module: HIP NotFound
+    # otherwise escapes this call into the next runtime operation.
+    for prefix, family in (("tf_ds_exl3_pf_experts_", "exl3_pf"), ("tf_ds_exl3_", "exl3"),
+                           ("tf_ds_aux_hc_", "aux_hc"), ("tf_ds_aux_gate_", "aux_gate"),
+                           ("tf_ds_aux_sparse_attn_", "aux_attn")):
+        if name.startswith(prefix):
+            return family
+    raise LookupError(name)
+
+
 class Modules:
     def __init__(self, path):
         self.rt = C.CDLL('libamdhip64.so')
         self.functions = {}
-        self.modules = []
+        self.modules = {}
         for file in sorted(pathlib.Path(path).glob('*.hsaco')):
             mod = P()
             self.check(self.rt.hipModuleLoad(C.byref(mod), bytes(file)), str(file))
-            self.modules.append(mod)
+            self.modules[file.stem] = mod
 
     @staticmethod
     def check(rc, name):
@@ -45,12 +56,9 @@ class Modules:
     def launch(self, name, grid, block, *args):
         if name not in self.functions:
             f = P()
-            for mod in self.modules:
-                if self.rt.hipModuleGetFunction(C.byref(f), mod, name.encode()) == 0:
-                    self.functions[name] = f
-                    break
-            else:
-                raise LookupError(name)
+            family = module_for(name)
+            self.check(self.rt.hipModuleGetFunction(C.byref(f), self.modules[family], name.encode()), name)
+            self.functions[name] = f
         pp = (P * len(args))(*(C.addressof(v) for v in args))
         stream = P(torch.cuda.current_stream().cuda_stream)
         self.check(self.rt.hipModuleLaunchKernel(self.functions[name], *grid, block, 1, 1, 0, stream, pp, None), name)

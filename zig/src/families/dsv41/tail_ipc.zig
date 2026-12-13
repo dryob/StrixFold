@@ -80,6 +80,35 @@ pub const Client = struct {
     }
 };
 
+/// One outstanding transfer on a CPU thread, never a HIP thread. The producer
+/// writes a different host buffer until finish joins this exchange. Drop paths
+/// join before the device arena, connection or IO slices can be recycled.
+pub const Exchange = struct {
+    thread: ?std.Thread = null,
+    status: anyerror!void = {},
+
+    pub fn begin(self: *Exchange, client: *Client, ticket: Ticket, src: []const u8, dst: []u8) !void {
+        if (self.thread != null) return error.RequestInFlight;
+        self.thread = try std.Thread.spawn(.{}, exchange, .{ self, client, ticket, src, dst });
+    }
+    fn exchange(self: *Exchange, client: *Client, ticket: Ticket, src: []const u8, dst: []u8) void {
+        client.submit(ticket, src) catch |err| {
+            self.status = err;
+            return;
+        };
+        self.status = client.receive(ticket, dst);
+    }
+    pub fn finish(self: *Exchange) !void {
+        const thread = self.thread orelse return error.NoRequestInFlight;
+        thread.join();
+        self.thread = null;
+        return self.status;
+    }
+    pub fn deinit(self: *Exchange) void {
+        if (self.thread != null) self.finish() catch {};
+    }
+};
+
 fn unixAddress(path: []const u8) !c.sockaddr.un {
     var addr: c.sockaddr.un = .{ .path = @splat(0) };
     if (path.len == 0 or path.len >= addr.path.len or std.mem.indexOfScalar(u8, path, 0) != null)
@@ -251,9 +280,11 @@ test "pathname Unix stream exchanges exact raw full batches, one request in flig
     {
         defer thread.join();
         defer client.close();
-        try client.submit(test_ticket, body);
-        try std.testing.expectError(error.RequestInFlight, client.submit(test_ticket, body));
-        try client.receive(test_ticket, out);
+        var flight: Exchange = .{};
+        defer flight.deinit();
+        try flight.begin(&client, test_ticket, body, out);
+        try std.testing.expectError(error.RequestInFlight, flight.begin(&client, test_ticket, body, out));
+        try flight.finish();
         try std.testing.expectError(error.NoRequestInFlight, client.receive(test_ticket, out));
     }
     try fixture.result;

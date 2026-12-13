@@ -1335,6 +1335,8 @@ pub const Lanes = struct {
         };
         var client: ipc.Client = .{};
         defer client.close();
+        var exchange: ipc.Exchange = .{};
+        defer exchange.deinit();
         client.connect(std.mem.span(path)) catch |err| {
             std.log.warn("tail connect: {s}; using TP2", .{@errorName(err)});
             return;
@@ -1365,7 +1367,7 @@ pub const Lanes = struct {
                 };
             }
             if (pending) {
-                client.receive(ticket, t.result) catch |err| {
+                exchange.finish() catch |err| {
                     std.log.warn("tail receive at {d}: {s}; rewind TP2", .{ ticket.start, @errorName(err) });
                     return self.rewindTail(f);
                 };
@@ -1387,7 +1389,7 @@ pub const Lanes = struct {
             if (!more) break;
             ticket.start = at;
             ticket.request_id = t.request + at / tail.batch;
-            client.submit(ticket, t.input) catch |err| {
+            exchange.begin(&client, ticket, t.input[(at / tail.batch) % 2], t.result) catch |err| {
                 std.log.warn("tail submit at {d}: {s}; rewind TP2", .{ at, @errorName(err) });
                 return self.rewindTail(f);
             };

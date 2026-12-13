@@ -36,7 +36,7 @@ pub const State = struct {
     request: u64 = 0,
     snapshots: u64 = 0,
     stride: usize = 0,
-    input: []u8 = &.{},
+    input: [2][]u8 = .{ &.{}, &.{} },
     wide: []i64 = &.{},
     result: []u8 = &.{},
 
@@ -46,7 +46,7 @@ pub const State = struct {
         t.snapshots = try m.arena.take(5 * t.stride);
         t.result = try a.alloc(u8, output_bytes);
         if (m.rank == 0) {
-            t.input = try a.alloc(u8, input_bytes);
+            for (&t.input) |*slot| slot.* = try a.alloc(u8, input_bytes);
             t.wide = try a.alloc(i64, half * 512);
         }
     }
@@ -84,7 +84,7 @@ pub const State = struct {
         try m.coll.check();
         for (halves, 0..) |ch, i| {
             if (ch.start != start + i * half or ch.n != half) return error.BadChunk;
-            var dst: []u8 = t.input[i * (input_bytes / 2) ..][0 .. input_bytes / 2];
+            var dst: []u8 = t.input[(start / batch) % 2][i * (input_bytes / 2) ..][0 .. input_bytes / 2];
             try gpu.copyD2H(m.ctx.d, dst[0 .. half * 40960], ch.h);
             dst = dst[half * 40960 ..];
             try gpu.copyD2H(m.ctx.d, dst[0 .. half * 16], ch.pre);
