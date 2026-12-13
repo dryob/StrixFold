@@ -70,7 +70,11 @@ pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u6
     if (t.aux) |x| if (x.index) |f| if (base == null and !rowwise and k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim) {
         // aux.index_rows: the same scores (or keys and tile maxima) a row, whatever the row count
         const flags = @as(i32, @intFromBool(keys)) | @as(i32, @intFromBool(keys and tmax != null)) << 1;
-        return t.runHip("aux.index_rows", f, tri_aux.indexGrid(rows, nt), tri_aux.IndexArgs{
+        var grid = tri_aux.indexGrid(rows, nt);
+        // The HIP kernel assigns disjoint key-tile ranges to y. Round up to
+        // cover the target workgroups even at 128 groups (a 1024-row half).
+        if (x.prompt_grid_ceil) grid[1] = @min(nt, tri.cdiv(tri_aux.index_target_wgs, grid[0]));
+        return t.runHip("aux.index_rows", f, grid, tri_aux.IndexArgs{
             .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .out = out, .tmax = tmax orelse out,
             .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .flags = flags,
         });
@@ -276,6 +280,21 @@ test "score_keys launches _score_keys as recorded" {
             try scoreKeys(t, c.ptr("S"), tmax, c.ptr("OUT"), c.dim("S", 0), c.dim("S", 1));
         }
     }.call);
+}
+
+test "aux.index_rows prompt grid spreads a full split half across key tiles" {
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    var aux: tri_aux.Aux = .{ .index = @as(gpu.Function, undefined) };
+    const t: Tri = .{ .log = &log, .aux = &aux };
+    const k: IndexK = .{ .fp4 = .{ .codes = 0x200, .scales = 0x300 } };
+    var grids: [4][3]u32 = undefined;
+    for ([_]usize{ 1024, 1024, 447, 1 }, [_]usize{ 8192, 8192, 37543, 64 }, 0..) |rows, n, i| {
+        aux.prompt_grid_ceil = i != 0;
+        try indexScore(t, 0x100, k, 0x400, 0x500, n, 0x600, null, true, 0x700, false, rows, 32, 128);
+        grids[i] = log.items.items[i].grid;
+    }
+    try std.testing.expectEqualSlices([3]u32, &.{ .{ 128, 1, 1 }, .{ 128, 2, 1 }, .{ 56, 5, 1 }, .{ 1, 1, 1 } }, &grids);
 }
 
 test "aux.index_rows takes the scores without a base at any row count, and leaves the rest to Triton" {

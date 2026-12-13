@@ -147,6 +147,7 @@ pub const Which = struct {
 pub const Aux = struct {
     attn: ?gpu.Function = null,
     index: ?gpu.Function = null,
+    prompt_grid_ceil: bool = false,
     hc_mix: ?gpu.Function = null,
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)

@@ -31,6 +31,7 @@ const engram_io = @import("engram_io.zig");
 const engram_aio = @import("engram_aio.zig");
 const exact = @import("exact.zig");
 const tri_index = @import("tri_index.zig");
+const tri_aux = @import("tri_aux.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const prompt2d = @import("prompt2d.zig");
@@ -134,6 +135,8 @@ pub const Engine = struct {
     world: usize,
     plain: Rope,
     compressed: Rope,
+    reuse_indices: bool = false,
+    lean_index: bool = false,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     two: ?*const Two = null, // a node of the four-node 2D split (prompt2d.zig, CUDA only); `world` stays TP2's
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
@@ -255,6 +258,7 @@ pub const Chunk = struct {
     ga: u64, // fp32 [world, cap, D]: its gather
     neg: u64, // int64 [cap], -1: no ring slot (model.py _neg)
     ring_idx: u64, // int64 [ring]
+    scatter_idx: u64 = 0, // distinct from the gather indices when reused across layers
     rslot: u64 = 0, // int64 [RING_EXTRA]: ring mode's slots, pos % R
     pm_: u64 = 0, // fp32 [16, heads, 8]: the split attention's partials (ring mode's rows)
     pl_: u64 = 0,
@@ -420,6 +424,7 @@ pub const Chunk = struct {
         ch.ga = try a.take(e.world * cap * d * 4);
         ch.neg = try a.take(cap * 8);
         ch.ring_idx = try a.take((c.window + ring_extra) * 8);
+        ch.scatter_idx = if (e.reuse_indices) try a.take((c.window + ring_extra) * 8) else ch.ring_idx;
         ch.rslot = try a.take(ring_extra * 8);
         ch.pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
         ch.pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
@@ -847,7 +852,55 @@ pub const Caches = struct {
 
 /// What one forward carries from layer to layer (model.py _forward_k's `shared`): the latest kv-source layer, and the
 /// latest indexer's selection (in the chunk's cidx, kk a row).
-pub const Shared = struct { kv_layer: ?usize = null, kk: ?usize = null, pool: bool = false };
+pub const Shared = struct {
+    kv_layer: ?usize = null,
+    kk: ?usize = null,
+    pool: bool = false,
+    indices: IndexUploads = .{},
+};
+
+// One Shared per half per forward. Replay can change the floor even when it keeps every row.
+const IndexUploads = struct {
+    const Window = struct { start: usize, n: usize, lo: usize, ring: bool };
+    window: ?Window = null,
+    ratio: usize = 0,
+
+    fn refresh(self: *IndexUploads, enabled: bool, w: Window) bool {
+        if (enabled and self.window != null and std.meta.eql(self.window.?, w)) return false;
+        self.window = w;
+        self.ratio = 0;
+        return true;
+    }
+
+    fn visibility(self: *IndexUploads, enabled: bool, ratio: usize, index: bool) bool {
+        if (enabled and (!index or self.ratio == ratio)) return false;
+        self.ratio = ratio;
+        return true;
+    }
+};
+
+test "prompt uploads follow each half, index source and replay floor" {
+    var halves: [2]Shared = .{ .{}, .{} };
+    var w: IndexUploads.Window = .{ .start = 2048, .n = 1024, .lo = 1921, .ring = false };
+    var counts: [2]usize = .{ 0, 0 };
+    for (0..20) |li| for (&halves, 0..) |*sh, i| {
+        var half = w;
+        half.start += i * 1024;
+        half.lo += i * 1024;
+        counts[0] += @intFromBool(sh.indices.refresh(true, half));
+        if (li >= 2) counts[1] += @intFromBool(sh.indices.visibility(true, 2, li == 2 or li == 8 or li == 14));
+    };
+    const idx = &halves[0].indices;
+    w.lo = w.start;
+    const floor = idx.refresh(true, w);
+    const same_ratio = idx.visibility(true, 2, true);
+    const changed_ratio = idx.visibility(true, 1, true);
+    w.start += 896;
+    w.n = 128;
+    const cut = idx.refresh(true, w);
+    const legacy = idx.refresh(false, w) and idx.visibility(false, 1, false);
+    try std.testing.expectEqual(.{ @as(usize, 2), @as(usize, 2), true, true, true, true, true }, .{ counts[0], counts[1], floor, same_ratio, changed_ratio, cut, legacy });
+}
 
 /// The chunk's rows: token ids at positions start .., their streams h [n, hc, D] (every stream the token's embedding
 /// row) and pre [n, hc] = (1, 0, 0, 0): embed_init, the bytes of forward()'s embedding rows expanded over the streams.
@@ -954,23 +1007,28 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
     const lo = @max(floor, start -| (c.window - 1));
     const wsrc_rows = if (ring_mode) ring_rows else start - lo + n;
+    const refresh = sh.indices.refresh(e.reuse_indices, .{ .start = start, .n = n, .lo = lo, .ring = ring_mode });
     if (ring_mode) {
         // kv_norm_rope into ring rows pos % R (and its rows out), the attention's window keys the ring, WLO zero
-        var slots: [ring_extra]i64 = undefined;
-        for (0..n) |j| slots[j] = @intCast((start + j) % ring_rows);
-        try upload(e, ch.rslot, &slots, n * 8);
+        if (refresh) {
+            var slots: [ring_extra]i64 = undefined;
+            for (0..n) |j| slots[j] = @intCast((start + j) % ring_rows);
+            try upload(e, ch.rslot, &slots, n * 8);
+        }
         try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.rslot, c.eps, true, rd, ch.wsrc, n, hd);
     } else if (start > lo) {
         // wsrc[:start - lo] = ring[arange(lo, start) % R]
-        var ridx: [256]i64 = undefined;
-        if (start - lo > ridx.len) return error.WindowTooLong;
-        for (0..start - lo) |j| ridx[j] = @intCast((lo + j) % ring_rows);
-        try upload(e, ch.ring_idx, &ridx, (start - lo) * 8);
+        if (refresh) {
+            var ridx: [256]i64 = undefined;
+            if (start - lo > ridx.len) return error.WindowTooLong;
+            for (0..start - lo) |j| ridx[j] = @intCast((lo + j) % ring_rows);
+            try upload(e, ch.ring_idx, &ridx, (start - lo) * 8);
+        }
         try fill(e, ch.invalid, 0, 4);
         try e.ops.gatherRows(e.s, ring, ring_rows, ch.ring_idx, ch.wsrc, hd * 2, start - lo, ch.invalid);
     }
     var lo64: i64 = if (ring_mode) 0 else @intCast(lo);
-    try upload(e, ch.wlo, &lo64, 8);
+    if (refresh) try upload(e, ch.wlo, &lo64, 8);
     const kv = ch.wsrc + (start - lo) * hd * 2;
     // slots -1: the keys go to wsrc only (ring_mode is off); the ring is written after the attention
     if (!ring_mode) try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.neg, c.eps, true, rd, kv, n, hd);
@@ -983,10 +1041,12 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         const src = sh.kv_layer orelse return error.NoKvSource;
         const n_comp_end = (start + n) / r;
         // vis = (pos + 1) // ratio: the compressed entries row i may see (host-made: the same integers)
-        var vis_host: [4096]i64 = undefined;
-        if (n > vis_host.len) return error.ChunkTooLong;
-        for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
-        try upload(e, ch.vis, &vis_host, n * 8);
+        if (sh.indices.visibility(e.reuse_indices, r, lay.idx_wq_b != null)) {
+            var vis_host: [4096]i64 = undefined;
+            if (n > vis_host.len) return error.ChunkTooLong;
+            for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
+            try upload(e, ch.vis, &vis_host, n * 8);
+        }
         if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope);
         const kk = sh.kk orelse return error.NoIndexerSelection;
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
@@ -1023,10 +1083,12 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
     const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
     if (keep > 0) {
-        var idx: [256]i64 = undefined;
-        for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % ring_rows);
-        try upload(e, ch.ring_idx, &idx, keep * 8);
-        try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep);
+        if (refresh) {
+            var idx: [256]i64 = undefined;
+            for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % ring_rows);
+            try upload(e, ch.scatter_idx, &idx, keep * 8);
+        }
+        try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.scatter_idx, ring, hd * 2, hd * 2, keep);
     }
     // wo_a: each group's column block of o read in place, written into its column block of u; then wo_b to fp32
     const groups = lay.groups;
@@ -1127,6 +1189,24 @@ fn visBlock(e: *const Engine, ch: *const Chunk, r0: usize, m: usize) !u64 {
     return ch.vis_blk;
 }
 
+// Only HIP aux.index_rows has a dynamic flag for skipping tile maxima. The Triton
+// fallback must retain its compiled HAS_TMAX specialization.
+fn selection(lean: bool, n: usize, k: usize, aux_index: bool) enum { all, keys, maxima } {
+    if (lean and n <= k) return .all;
+    if (lean and aux_index and !tri_index.prunes(n, k)) return .keys;
+    return .maxima;
+}
+
+test "prompt selection skips scoring full sets and keeps maxima for tile pruning" {
+    const S = @TypeOf(selection(false, 1, 1, false));
+    const cases = [_]usize{ 1, 511, 512, 513, 8192, 32768, 32769, 37543 };
+    var got: [cases.len + 2]S = undefined;
+    for (cases, 0..) |n, i| got[i] = selection(true, n, 512, true);
+    got[cases.len] = selection(false, 512, 512, true);
+    got[cases.len + 1] = selection(true, 8192, 512, false);
+    try std.testing.expectEqualSlices(S, &.{ .all, .all, .all, .keys, .keys, .keys, .maxima, .maxima, .maxima, .maxima }, &got);
+}
+
 /// The indexer of a layer with index queries (switch "prompt_keys", layers before the candidate source): the
 /// queries (idx_wq_b of q's latent, RoPE, fp4_qd's bytes), the heads' weights (x.float() @ idx_proj.t() through cuBLAS,
 /// or aux.gate_logits from the fp16 weight; to bf16, times idx_dim ** -0.5 * idx_heads ** -0.5), each row's int64 keys
@@ -1143,6 +1223,15 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         return;
     }
     if (n_comp_end > ch.max_comp) return error.ChunkTooLong;
+    const mode = selection(e.lean_index, n_comp_end, c.index_topk, e.t.aux != null and e.t.aux.?.index != null and
+        ih == tri_aux.index_heads and id == tri_aux.index_dim);
+    // Selecting every column gives ascending positions, masked at vis, for any scores.
+    // kvSourceUpdate has already populated the caches used by subsequent chunks.
+    if (mode == .all) {
+        try e.ops.iotaVis(e.s, ch.vis, ch.cidx, n_comp_end, n);
+        sh.kk = n_comp_end;
+        return;
+    }
     try mm(e, ch, wqb, ch.qr, lay.wq_a.n, ch.iq, .bf16, ih * id);
     try tri_norm.ropeHeads(e.t, ch.iq, rope.cos, rope.sin, ch.pos, c.rope_dim, false, n, ih, id);
     // switch "idx": fp4_qd's bytes in one launch
@@ -1184,7 +1273,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         const vr = try visBlock(e, ch, r0, m);
         const out = ch.cidx + r0 * kk * 8;
         if (keyed) {
-            try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, ch.tmax, false, m, ih, id);
+            try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, if (mode == .keys) null else ch.tmax, false, m, ih, id);
             try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
         } else {
             try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.score, null, false, null, false, m, ih, id);

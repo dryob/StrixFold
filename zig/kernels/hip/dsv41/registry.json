@@ -171,8 +171,10 @@
     "kernels": [
     {"id": "exl3.pf_experts.count", "symbol": "tf_ds_exl3_pf_experts_count", "block": [1024, 1, 1], "numerics": "exact"},
     {"id": "exl3.pf_experts.place", "symbol": "tf_ds_exl3_pf_experts_place", "block": [256, 1, 1], "numerics": "exact"},
+    {"id": "exl3.pf_experts.place4", "symbol": "tf_ds_exl3_pf_experts_place4", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "exl3.pf_experts.rot", "symbol": "tf_ds_exl3_pf_experts_rot", "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.combine", "symbol": "tf_ds_exl3_pf_experts_combine", "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.combine_wide", "symbol": "tf_ds_exl3_pf_experts_combine_wide", "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu64_k4", "spec": {"k2": 4, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down64_k4", "spec": {"k2": 4, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu128_k4", "spec": {"k2": 4, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},

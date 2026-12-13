@@ -395,11 +395,13 @@ pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {
 /// null when the kit has none of them (exl3_experts.prompt then takes the grouped kernels).
 fn pfExperts(kit: *const gpu.Kit) !?exl3_experts.Pf {
     const p = params;
+    const wide = if (std.c.getenv("TF_DS_PREFILL_WIDE_COMBINE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    const place4 = if (std.c.getenv("TF_DS_PREFILL_PLACE4")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
     var k: exl3_experts.Pf = .{
         .count = try optional(kit, "exl3.pf_experts.count", p.PfExperts) orelse return null,
-        .place = try bind(kit, "exl3.pf_experts.place", p.PfExperts),
+        .place = if (place4) try bind(kit, "exl3.pf_experts.place4", p.PfExperts) else try bind(kit, "exl3.pf_experts.place", p.PfExperts),
         .rot = try bind(kit, "exl3.pf_experts.rot", p.PfExperts),
-        .combine = try bind(kit, "exl3.pf_experts.combine", p.PfExperts),
+        .combine = if (wide) try bind(kit, "exl3.pf_experts.combine_wide", p.PfExperts) else try bind(kit, "exl3.pf_experts.combine", p.PfExperts),
     };
     for (kit.entries, 0..) |*e, i| {
         const gu = std.mem.eql(u8, e.k.id, "exl3.pf_experts.gu");
