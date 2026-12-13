@@ -309,6 +309,8 @@ pub const Model = struct {
     window_l: ?gpu.DeviceBuffer = null,
     window_g: ?gpu.DeviceBuffer = null,
     window_k: usize = 0,
+    decode_sweep: ?@import("decode_sweep.zig").Plugin = null,
+    dense_verify: ?@import("dense_verify.zig").Plugin = null,
     caches: prompt.Caches,
     blas: blas.Blas,
     rings: []u64, // each layer's window rings, max_streams slots
@@ -881,6 +883,16 @@ pub const Model = struct {
             };
             try prompt.engramPeerLoad(&m.eng, &m.arena);
         }
+        m.decode_sweep = null;
+        m.dense_verify = null;
+        errdefer if (m.decode_sweep) |*p| p.module.unload();
+        errdefer if (m.dense_verify) |*p| p.module.unload();
+        if (gpu.backend == .hip and o.rank == 1 and o.world == 2) {
+            m.decode_sweep = try @import("decode_sweep.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch, o.rank, o.world);
+            m.dense_verify = try @import("dense_verify.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch, o.rank, o.world);
+            m.eng.decode_sweep = if (m.decode_sweep) |*p| p else null;
+            m.eng.dense_verify = if (m.dense_verify) |*p| p else null;
+        }
         m.host_pos = try a.alloc(i64, exec_rows);
         m.ids64 = try a.alloc(i64, exec_rows);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
@@ -890,7 +902,7 @@ pub const Model = struct {
 
     pub fn close(m: *Model) void {
         m.joinAhead();
-        m.stream.synchronize() catch {};
+        const drained = if (m.stream.synchronize()) |_| true else |_| false;
         m.tail.client.close();
         m.zip_trace.flush();
         m.zip_trace.deinit();
@@ -908,6 +920,12 @@ pub const Model = struct {
         if (m.ptimer) |t| {
             t.deinit();
             m.gpa.destroy(t);
+        }
+        if (drained) {
+            if (m.decode_sweep) |*p| p.module.unload();
+            if (m.dense_verify) |*p| p.module.unload();
+        } else if (m.decode_sweep != null or m.dense_verify != null) {
+            std.log.warn("dsv41: retaining external decode modules after failed stream drain", .{});
         }
         if (m.r9) |*x| x.close();
         m.reportPasses();
