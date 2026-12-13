@@ -37,6 +37,115 @@ pub const Params = struct {
     silence_rounds: i64 = 16,
     window: usize = 4,
     confident_match: i64 = 24,
+    /// Earlier requests' outputs to copy from when the context's own best match is shorter than `corpus_below` (the
+    /// engine's enter_match: a shorter copy is not taken anyway); null: the context alone.
+    corpus: ?*const Corpus = null,
+    corpus_below: i64 = 8,
+};
+
+/// Recent requests' generated tokens, a second place a copy may come from (LaneHost.corpus; the native host sizes it
+/// from TENSORFOLD_COPY_CORPUS). Outputs only: agent clients resend each turn's history, which a request's own index
+/// already holds, and an offline replay of 33 agentic coding sessions (DeepSeek-V4.1's tokenizer, the served copy
+/// rule, ROUND_MS costs) found the outputs alone give the whole gain of indexing everything: +7.5% / +5.2% / +2.5%
+/// tok/s with drafter rounds of 2.0 / 3.0 / 4.5 tokens. Only proposes drafts: the target still decides every token.
+/// The engine thread alone touches it (adds at a request's end, lookups in its rounds).
+pub const Corpus = struct {
+    gpa: Allocator,
+    cap: usize, // tokens kept; past it the older half goes and the index is rebuilt
+    ngram: usize = 3,
+    scan: usize = 4000, // the most recent occurrences of an n-gram a lookup compares
+    toks: std.ArrayList(u32) = .empty,
+    index: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
+
+    /// Between two outputs (no token id: the vocabularies are far below it), so no n-gram or copy spans two.
+    pub const separator: u32 = 0xFFFF_FFFF;
+
+    pub fn init(gpa: Allocator, cap: usize) Corpus {
+        return .{ .gpa = gpa, .cap = @max(cap, 1024) };
+    }
+
+    pub fn deinit(c: *Corpus) void {
+        c.clearIndex();
+        c.index.deinit(c.gpa);
+        c.toks.deinit(c.gpa);
+    }
+
+    fn clearIndex(c: *Corpus) void {
+        var it = c.index.valueIterator();
+        while (it.next()) |list| list.deinit(c.gpa);
+        c.index.clearRetainingCapacity();
+    }
+
+    fn keyEnding(c: *const Corpus, toks: []const u32, end: usize) ?Key {
+        var key: Key = @splat(0xFFFF_FFFF);
+        const n = c.ngram;
+        for (toks[end - n .. end]) |t| if (t == separator) return null;
+        @memcpy(key[0..n], toks[end - n .. end]);
+        return key;
+    }
+
+    fn indexFrom(c: *Corpus, from: usize) !void {
+        var end = @max(from, c.ngram);
+        while (end <= c.toks.items.len) : (end += 1) {
+            const key = c.keyEnding(c.toks.items, end) orelse continue;
+            const got = try c.index.getOrPut(c.gpa, key);
+            if (!got.found_existing) got.value_ptr.* = .empty;
+            try got.value_ptr.append(c.gpa, @intCast(end));
+        }
+    }
+
+    /// One request's generated tokens, after a separator.
+    pub fn add(c: *Corpus, tokens: []const u32) !void {
+        if (tokens.len < c.ngram + 1) return;
+        const take = tokens[tokens.len - @min(tokens.len, c.cap / 2) ..];
+        if (c.toks.items.len + take.len + 1 > c.cap) {
+            // keep the newer half: drop the rest, renumber by rebuilding the index
+            const keep = @min(c.toks.items.len, c.cap / 2 -| (take.len + 1));
+            const drop = c.toks.items.len - keep;
+            std.mem.copyForwards(u32, c.toks.items, c.toks.items[drop..]);
+            c.toks.shrinkRetainingCapacity(keep);
+            c.clearIndex();
+            try c.indexFrom(0);
+        }
+        const from = c.toks.items.len;
+        try c.toks.append(c.gpa, separator);
+        try c.toks.appendSlice(c.gpa, take);
+        try c.indexFrom(from + 1);
+    }
+
+    /// The longest backward match of `context`'s tail (at most `max_extension`) among the `scan` most recent occurrences
+    /// of its last n-gram, and its continuation (to `max_draft` tokens, never past a separator) into `out`.
+    pub fn lookup(c: *const Corpus, context: []const u32, max_draft: usize, max_extension: i64, out: *std.ArrayList(u32), gpa: Allocator) !i64 {
+        const n = c.ngram;
+        if (context.len < n or max_draft == 0) return 0;
+        var key: Key = @splat(0xFFFF_FFFF);
+        @memcpy(key[0..n], context[context.len - n ..]);
+        const positions = (c.index.get(key) orelse return 0).items;
+        const t = c.toks.items;
+        var best_end: usize = 0;
+        var best_len: i64 = 0;
+        var i = positions.len;
+        var seen: usize = 0;
+        while (i > 0 and seen < c.scan) : (seen += 1) {
+            i -= 1;
+            const end: usize = positions[i];
+            var k: i64 = 0;
+            const lim = @min(max_extension, @as(i64, @intCast(@min(end, context.len))));
+            while (k < lim) : (k += 1) {
+                const a = t[end - 1 - @as(usize, @intCast(k))];
+                if (a == separator or a != context[context.len - 1 - @as(usize, @intCast(k))]) break;
+            }
+            if (k > best_len) {
+                best_len = k;
+                best_end = end;
+                if (k >= max_extension) break;
+            }
+        }
+        if (best_len == 0) return 0;
+        var j = best_end;
+        while (j < t.len and j - best_end < max_draft and t[j] != separator) : (j += 1) try out.append(gpa, t[j]);
+        return best_len;
+    }
 };
 
 /// Continuations backed by enough matching context; silent for a while after a run of rejected proposals.
@@ -50,6 +159,7 @@ pub const SuffixLookup = struct {
     silent_for: i64 = 0,
     out: std.ArrayList(u32) = .empty,
     proposals: i64 = 0,
+    corpus_proposals: i64 = 0, // of them, continuations from Params.corpus
     proposed_tokens: i64 = 0,
     judged_tokens: i64 = 0,
     accepted_tokens: i64 = 0,
@@ -147,8 +257,10 @@ pub const SuffixLookup = struct {
         }
         try s.extend(context);
         s.last_key = s.keyAt(context, s.indexed);
-        const positions = (s.index.get(s.keyAt(context, context.len)) orelse return s.out.items).items;
-        if (positions.len == 0) return s.out.items;
+        const own = s.index.get(s.keyAt(context, context.len));
+        // without a corpus, as before it: no occurrence leaves last_match and last_confident as they were
+        if (s.params.corpus == null and (own == null or own.?.items.len == 0)) return s.out.items;
+        const positions: []const u32 = if (own) |l| l.items else &.{};
         var best_end: i64 = -1;
         var best_len: i64 = 0;
         var i = positions.len;
@@ -165,6 +277,19 @@ pub const SuffixLookup = struct {
         }
         s.last_confident = false;
         s.last_match = best_len;
+        // too short a match here: an earlier request's output may continue this tail further (Corpus)
+        if (s.params.corpus) |cp| if (best_len < s.params.corpus_below) {
+            const got = try cp.lookup(context, @intCast(max_draft), s.params.max_extension, &s.out, s.gpa);
+            if (got > best_len and got >= s.params.min_match and s.out.items.len > 0) {
+                s.last_match = got;
+                s.last_confident = got >= s.params.confident_match;
+                s.proposals += 1;
+                s.corpus_proposals += 1;
+                s.proposed_tokens += @intCast(s.out.items.len);
+                return s.out.items;
+            }
+            s.out.clearRetainingCapacity();
+        };
         if (best_end < 0 or best_len < s.params.min_match) return s.out.items;
         s.last_confident = best_len >= s.params.confident_match;
         const from: usize = @intCast(best_end);
@@ -202,4 +327,59 @@ test "suffix lookup copies the continuation after a repeated n-gram" {
     const got = try s.propose(&ctx, 3);
     try std.testing.expectEqualSlices(u32, &.{ 4, 5, 9 }, got);
     try std.testing.expectEqual(@as(i64, 3), s.last_match);
+}
+
+test "a context without a long enough match copies an earlier request's output from the corpus" {
+    const gpa = std.testing.allocator;
+    var c = Corpus.init(gpa, 1 << 16);
+    defer c.deinit();
+    const earlier = [_]u32{ 50, 51, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 };
+    try c.add(&earlier);
+    var s = try SuffixLookup.init(gpa, .{ .min_match = 4, .corpus = &c });
+    defer s.deinit();
+    // the tail 10..17 (8 tokens) is nowhere earlier in this context, but is in the corpus
+    const ctx = [_]u32{ 90, 91, 92, 10, 11, 12, 13, 14, 15, 16, 17 };
+    const got = try s.propose(&ctx, 4);
+    try std.testing.expectEqualSlices(u32, &.{ 18, 19, 20, 21 }, got);
+    try std.testing.expectEqual(@as(i64, 8), s.last_match);
+    try std.testing.expectEqual(@as(i64, 1), s.corpus_proposals);
+}
+
+test "the context's own match of corpus_below or more is taken without the corpus" {
+    const gpa = std.testing.allocator;
+    var c = Corpus.init(gpa, 1 << 16);
+    defer c.deinit();
+    try c.add(&[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 77, 78 });
+    var s = try SuffixLookup.init(gpa, .{ .min_match = 4, .corpus = &c, .corpus_below = 8 });
+    defer s.deinit();
+    const ctx = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 40, 41, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const got = try s.propose(&ctx, 2);
+    try std.testing.expectEqualSlices(u32, &.{ 40, 41 }, got);
+    try std.testing.expectEqual(@as(i64, 0), s.corpus_proposals);
+}
+
+test "corpus copies stop at an output's end, and a full corpus keeps its newer half" {
+    const gpa = std.testing.allocator;
+    var c = Corpus.init(gpa, 1024);
+    defer c.deinit();
+    try c.add(&[_]u32{ 1, 2, 3, 4, 5 });
+    try c.add(&[_]u32{ 6, 7, 8, 9 });
+    var out: std.ArrayList(u32) = .empty;
+    defer out.deinit(gpa);
+    // 3, 4, 5 ends the first output: nothing past it (the separator), and no n-gram spans the two
+    try std.testing.expectEqual(@as(i64, 3), try c.lookup(&[_]u32{ 3, 4, 5 }, 4, 64, &out, gpa));
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try std.testing.expectEqual(@as(i64, 0), try c.lookup(&[_]u32{ 4, 5, 6 }, 4, 64, &out, gpa));
+    // past the cap: the oldest tokens go, the newest output stays findable
+    var big: [600]u32 = undefined;
+    for (&big, 0..) |*t, k| t.* = @intCast(1000 + k);
+    try c.add(&big); // (its newest cap / 2 tokens)
+    try c.add(&big); // past the cap: everything older goes
+    try c.add(&[_]u32{ 30, 31, 32, 33, 34, 35 });
+    try std.testing.expect(c.toks.items.len <= c.cap);
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(i64, 3), try c.lookup(&[_]u32{ 30, 31, 32 }, 2, 64, &out, gpa));
+    try std.testing.expectEqualSlices(u32, &.{ 33, 34 }, out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(i64, 0), try c.lookup(&[_]u32{ 1, 2, 3 }, 2, 64, &out, gpa));
 }
