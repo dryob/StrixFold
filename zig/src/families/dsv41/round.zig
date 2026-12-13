@@ -768,6 +768,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     // rot_attn: the merge applies the inverse RoPE and writes wo_a's rotated input rows; wo_ab with its fold
     const gk = lay.wo_a[0].k;
     try tri_attn.sparseAttn(t, .{
+        .target_decode = true,
         .q = rd.q,
         .out = rd.o,
         .rows = R,
