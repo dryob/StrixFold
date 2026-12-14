@@ -202,6 +202,18 @@ const Host = struct {
         if (getenv("TF_FILL_SLICE_MS")) |v| served.fill_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         // TF_FILL_CUT_IN=T: between such a pass's slices a waiting prompt of at most T tokens reads whole (0: none)
         if (getenv("TF_FILL_CUT_IN")) |v| served.fill_cut_in = try std.fmt.parseInt(u32, v, 10);
+        // The HTTP host is rank 0; the follower does not read these scheduling settings.
+        if (getenv("TF_CUTIN_GROUP_MAX")) |v| if (v.len != 0) {
+            served.cutin_group_max = @max(1, try std.fmt.parseInt(u32, v, 10));
+        };
+        if (std.mem.eql(u8, getenv("TF_FILL_ROUNDS_AUTO") orelse "", "1")) {
+            served.fill_rounds_stream = 3;
+            if (getenv("TF_FILL_ROUNDS_STREAM")) |v| if (v.len != 0) {
+                const n = try std.fmt.parseInt(u32, v, 10);
+                if (n < 1 or n > 8) return error.InvalidFillRoundsStream;
+                served.fill_rounds_stream = n;
+            };
+        }
         // TF_DS_TOWER_SLICE_MS=N: while streams decode, the tower runs N ms between their rounds (empty, 0: free)
         if (getenv("TF_DS_TOWER_SLICE_MS")) |v| if (v.len > 0) {
             served.tower_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;

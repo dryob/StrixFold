@@ -135,6 +135,10 @@ pub const Info = struct {
     fill_slice_ns: u64 = 0,
     /// A prompt with at most this many tokens to read, no images, reads whole between a paused pass's slices (0: none).
     fill_cut_in: u32 = 0,
+    /// Maximum whole, serial cut-ins per pause (1: the original single cut-in).
+    cutin_group_max: u32 = 1,
+    /// Decode rounds per active stream between prompt slices, capped at eight (0: the original single round).
+    fill_rounds_stream: u32 = 0,
     /// While streams decode, an off-thread tower (Encode.hold/slice/release) runs this long between rounds (0: free).
     tower_slice_ns: u64 = 0,
     /// A line the server prints once at startup (the engine's memory plan); empty: none.

@@ -13,6 +13,7 @@ const decoder = [_]u32{ 2, 7, 1, 8 }; // request 1: it decodes throughout
 const long = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8 }; // request 2: its pass pauses between slices
 const short = [_]u32{ 9, 7, 9, 3, 2 }; // request 3: sent during the long pass's second chunk
 const later = [_]u32{ 6, 2, 8, 3, 1, 8 }; // request 4: sent while request 3's cut-in is being refused for room
+const third = [_]u32{ 1, 2, 3, 4, 5, 6, 7 }; // request 5: a queued cut-in past the group cap
 
 /// What happens once the short request has two tokens out (from the host's thread, so the long pass is still paused).
 const Then = enum { nothing, cancel_short, cancel_long, fail_round };
@@ -35,9 +36,13 @@ const Seen = struct {
     long_at_short: ?usize = null, // the long pass's chunks read when the short's pass began
     long_at_short_done: ?usize = null, // and when the short request ended
     short_rounds: [2]u64 = .{ 0, 0 }, // the rounds run by the short pass's first and last chunk
-    tokens: [5]std.ArrayList(u32) = @splat(.empty),
-    cached: [5]?u32 = @splat(null),
-    done: [5]?Reason = @splat(null),
+    queue_group: bool = false,
+    long_steps: [4]u64 = @splat(0), // decode rounds at the first four long chunks
+    cuts_at: [3]usize = @splat(0), // long chunks read when each cut-in began
+    cut_steps: [3][2]u64 = @splat(@splat(0)), // a whole cut-in issues no shared round
+    tokens: [6]std.ArrayList(u32) = @splat(.empty),
+    cached: [6]?u32 = @splat(null),
+    done: [6]?Reason = @splat(null),
 
     fn hook(ctx: *anyopaque, s: *lanes.stream.Stream, chunk: usize) void {
         const q: *Seen = @ptrCast(@alignCast(ctx));
@@ -47,6 +52,7 @@ const Seen = struct {
         if (s.prompt_len == long.len) {
             q.long_chunks += 1;
             submit = chunk == 1;
+            if (chunk < q.long_steps.len) q.long_steps[chunk] = q.target.rounds;
         } else if (s.prompt_len == short.len) {
             if (q.short_chunks == 0) {
                 q.long_at_short = q.long_chunks;
@@ -56,6 +62,14 @@ const Seen = struct {
             q.short_chunks += 1;
             cancel = q.cancel_short_at == chunk;
         }
+        if (q.queue_group) for ([_]usize{ short.len, later.len, third.len }, 0..) |len, i| {
+            if (s.prompt_len != len) continue;
+            if (chunk == 0) {
+                q.cuts_at[i] = q.long_chunks;
+                q.cut_steps[i][0] = q.target.rounds;
+            }
+            q.cut_steps[i][1] = q.target.rounds;
+        };
         if (chunk == 0 and (s.prompt_len == short.len or s.prompt_len == later.len) and q.began < 2) {
             q.order[q.began] = s.prompt_len;
             q.began += 1;
@@ -64,6 +78,10 @@ const Seen = struct {
         if (submit) {
             q.target.refuse_full = q.refuse;
             q.e.submit(3, &q.short_request, .{ .ctx = q, .event = event }) catch unreachable;
+            if (q.queue_group) {
+                q.e.submit(4, &q.later_request, .{ .ctx = q, .event = event }) catch unreachable;
+                q.e.submit(5, &.{ .prompt = &third, .max_tokens = 24 }, .{ .ctx = q, .event = event }) catch unreachable;
+            }
         }
         if (cancel) q.e.cancel(3);
     }
@@ -138,6 +156,10 @@ const Rig = struct {
     stopped: bool = false,
 
     fn start(r: *Rig, cut_in: u32, n: usize) !void {
+        return r.startWith(n, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = cut_in });
+    }
+
+    fn startWith(r: *Rig, n: usize, info: api.Info) !void {
         const gpa = std.testing.allocator;
         r.cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
         r.target = .{ .gpa = gpa, .prefill_chunks = n, .slice_chunks = 1 };
@@ -146,7 +168,7 @@ const Rig = struct {
         r.seen = .{ .target = &r.target };
         r.target.prefill_hook = Seen.hook;
         r.target.prefill_hook_ctx = &r.seen;
-        r.host = LaneHost.init(gpa, std.testing.io, &r.core, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = cut_in });
+        r.host = LaneHost.init(gpa, std.testing.io, &r.core, info);
         r.stopped = false;
         try r.host.start();
         r.seen.e = r.host.engine();
@@ -185,6 +207,40 @@ const Rig = struct {
 };
 
 const chunks = 40;
+
+test "host scheduler: serial cut-in group per pause, adaptive times three capped at eight, and defaults" {
+    const cases = [_]struct { group: u32, stream: u32, starts: [3]usize, gaps: [3]u64 }{
+        .{ .group = 1, .stream = 0, .starts = .{ 2, 3, 4 }, .gaps = .{ 1, 1, 1 } },
+        .{ .group = 2, .stream = 0, .starts = .{ 2, 2, 3 }, .gaps = .{ 1, 1, 1 } },
+        .{ .group = 1, .stream = 3, .starts = .{ 2, 3, 4 }, .gaps = .{ 3, 6, 8 } },
+        .{ .group = 2, .stream = 3, .starts = .{ 2, 2, 3 }, .gaps = .{ 3, 8, 8 } },
+    };
+    for (cases) |c| {
+        var r: Rig = undefined;
+        try r.startWith(chunks, .{
+            .lanes = 5,
+            .fill_slice_ns = std.time.ns_per_s,
+            .fill_cut_in = 8,
+            .cutin_group_max = c.group,
+            .fill_rounds_stream = c.stream,
+        });
+        defer r.deinit();
+        r.seen.queue_group = true;
+        r.seen.short_request.max_tokens = 24;
+        r.seen.later_request.max_tokens = 24;
+        try r.begin(6);
+        for ([_][]const u32{ &short, &later, &third }, 3..) |prompt, id| {
+            try std.testing.expectEqual(@as(?Reason, .length), r.seen.waitDone(id));
+            try std.testing.expectEqualSlices(u32, &fakeReply(prompt, 24), r.seen.tokens[id].items);
+        }
+        try std.testing.expectEqual(@as(?Reason, .length), r.seen.waitDone(2));
+        try std.testing.expectEqualSlices(u32, &fakeReply(&long, 6), r.seen.tokens[2].items);
+        try r.end();
+        try std.testing.expectEqual(c.starts, r.seen.cuts_at);
+        for (c.gaps, 0..) |gap, i| try std.testing.expectEqual(gap, r.seen.long_steps[i + 1] - r.seen.long_steps[i]);
+        for (r.seen.cut_steps, r.seen.cuts_at) |step, at| try std.testing.expectEqual([2]u64{ r.seen.long_steps[at - 1], r.seen.long_steps[at - 1] }, step);
+    }
+}
 
 test "a short request cuts in between a paused pass's slices and reads whole; the pass then reads on" {
     var r: Rig = undefined;

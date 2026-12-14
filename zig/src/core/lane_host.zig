@@ -467,12 +467,15 @@ pub const LaneHost = struct {
         return false;
     }
 
-    /// Between two slices of the paused pass, the first queued prompt with at most fill_cut_in tokens to read, whole.
+    /// Between two slices of the paused pass, admit eligible queued prompts one whole pass at a time.
     fn cutIn(h: *LaneHost) void {
         const most = h.info_.fill_cut_in;
         if (most == 0) return;
+        const limit = @max(1, h.info_.cutin_group_max);
+        var admitted: u32 = 0;
         while (true) {
             h.lock();
+            if (admitted != 0 and (h.closing or h.cancels.items.len != 0)) return h.unlock();
             const at = for (h.queued.items, 0..) |job, i| {
                 if (job.waits_pass == h.passes) continue;
                 if (job.request.images.len == 0 and h.cutInSize(job.request) <= most) break i;
@@ -499,8 +502,9 @@ pub const LaneHost = struct {
                 return h.finish(job, .failed, "out of memory");
             };
             h.unlock();
-            _ = h.admit(job, std.math.maxInt(u64));
-            return;
+            if (!h.admit(job, std.math.maxInt(u64))) return;
+            admitted += 1;
+            if (admitted >= limit) return;
         }
     }
 
@@ -780,12 +784,14 @@ pub const LaneHost = struct {
     }
 
     fn run(h: *LaneHost) void {
+        var rounds: u32 = 0;
         while (true) {
             if (h.core.activeCount() == 0) h.releaseTower(); // before admission and any idle wait (after failAll too)
             h.takeCancels();
             if (h.filling == null) {
+                rounds = 0;
                 while (h.admitOne()) {}
-            } else h.cutIn(); // one a pause: the paused pass reads its next slice after this round
+            } else if (rounds == 0) h.cutIn(); // at most one group per pause, even with extra decode rounds
             h.noteLive();
             if (h.core.activeCount() == 0) h.releaseTower(); // cancels may have ended the last stream: idle free
             h.lock();
@@ -803,7 +809,8 @@ pub const LaneHost = struct {
                 continue;
             }
             h.unlock();
-            if (h.core.activeCount() > 0) {
+            const stepped = h.core.activeCount() > 0;
+            if (stepped) {
                 h.holdTower();
                 h.core.step() catch |e| {
                     h.failAll(@errorName(e));
@@ -820,7 +827,16 @@ pub const LaneHost = struct {
                 }
                 h.sliceTower();
             }
-            if (h.filling) |job| h.fillMore(job); // a round, then the paused pass's next slice
+            if (h.filling) |job| {
+                if (stepped and h.info_.fill_rounds_stream != 0) {
+                    rounds += 1;
+                    const active: u32 = @intCast(@min(8, h.core.activeCount()));
+                    const target = @min(8, @min(8, h.info_.fill_rounds_stream) * active);
+                    if (rounds < target) continue;
+                }
+                rounds = 0;
+                h.fillMore(job);
+            }
         }
     }
 

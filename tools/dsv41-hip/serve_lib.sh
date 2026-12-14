@@ -249,6 +249,11 @@ serve_env() {
   [ -n "${QUEUE_MIB:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MIB="$QUEUE_MIB")
   [ -n "${QUEUE_RETRY_S:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_RETRY_S="$QUEUE_RETRY_S")
   [ "$RANK" = 0 ] && [ "$FILL_CUT_IN" != 0 ] && SERVE_ENV+=(TF_FILL_CUT_IN="$FILL_CUT_IN")
+  [ "$RANK" = 0 ] && [ -n "${CUTIN_GROUP_MAX:-}" ] && SERVE_ENV+=(TF_CUTIN_GROUP_MAX="$CUTIN_GROUP_MAX")
+  if [ "$RANK" = 0 ] && [ "${FILL_ROUNDS_AUTO:-}" = 1 ]; then
+    SERVE_ENV+=(TF_FILL_ROUNDS_AUTO=1)
+    [ -n "${FILL_ROUNDS_STREAM:-}" ] && SERVE_ENV+=(TF_FILL_ROUNDS_STREAM="$FILL_ROUNDS_STREAM")
+  fi
   # the image keys, rank 0 only and only when on (rank 1's behaviour does not depend on them; --vision-image-memo: serve_cmd)
   [ "$RANK" = 0 ] && [ "$FILL_IMAGES" != 0 ] && SERVE_ENV+=(TF_DS_FILL_IMAGES="$FILL_IMAGES")
   [ "$RANK" = 0 ] && [ "$IMAGE_ROWS_CACHE_MIB" != 0 ] && SERVE_ENV+=(TF_DS_IMAGE_ROWS_CACHE_MIB="$IMAGE_ROWS_CACHE_MIB")
