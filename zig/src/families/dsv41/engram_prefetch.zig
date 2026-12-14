@@ -107,7 +107,8 @@ pub const Ring = struct {
     }
 
     pub fn ensureStarted(r: *Ring, ctx: *anyopaque, cfg: *const Config, read_fn: ReadFn, full_seq: []const i32, start: usize, n: usize, replay: usize) !void {
-        if (r.n_layers == 0 or n == 0 or n > r.cap or start + n > full_seq.len) return error.BadPrefetch;
+        if (r.n_layers == 0 or n == 0 or n > r.cap or start > full_seq.len or n > full_seq.len - start) return error.BadPrefetch;
+        if (n != r.next_len(start, full_seq.len, replay)) return error.BadPrefetch;
         if (full_seq.ptr == r.seq.ptr and full_seq.len == r.seq.len and replay == r.replay and r.covers(start, n)) return;
         r.stop();
         r.ctx = ctx;
@@ -122,12 +123,13 @@ pub const Ring = struct {
         r.thread = try std.Thread.spawn(.{}, workerLoop, .{r});
     }
 
-    /// Wait until Engram layer `layer_idx` of a sub-chunk [sub_start, sub_start + sub_n) is ready; returns its slice.
+    /// Wait for a layer of an assigned sub-chunk; the in-order consumer must free a slot before future work can be assigned.
     pub fn waitLayer(r: *Ring, sub_start: usize, sub_n: usize, layer_idx: usize) ![]const u16 {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         while (true) {
             if (r.err) |e| return e;
+            if (r.stop_req) return error.Aborted;
             for (&r.slots) |*sl| {
                 if (sl.active and sl.start <= sub_start and sub_start + sub_n <= sl.start + sl.n) {
                     if (sl.ready[layer_idx]) {
@@ -135,8 +137,7 @@ pub const Ring = struct {
                     }
                     break;
                 }
-            }
-            if (r.stop_req) return error.Aborted;
+            } else return error.BadPrefetch;
             r.cond.waitUncancelable(r.io, &r.mutex);
         }
     }
@@ -266,6 +267,9 @@ test "engram prefetch ring advances continuously across 5 chunks and stops clean
     var seq: [18]i32 = undefined;
     for (&seq, 0..) |*v, i| v.* = @intCast(i + 1);
     try ring.ensureStarted(&ctx, &cfg, Ctx.read, &seq, 0, 4, seq.len);
+    try std.testing.expectError(error.BadPrefetch, ring.waitLayer(3, 2, 0)); // crosses two assigned slots
+    try std.testing.expectError(error.BadPrefetch, ring.waitLayer(12, 1, 0)); // not assigned until a slot is consumed
+    try std.testing.expectError(error.BadPrefetch, ring.ensureStarted(&ctx, &cfg, Ctx.read, &seq, 0, 3, seq.len));
     var pos: usize = 0;
     while (pos < seq.len) {
         const n = @min(4, seq.len - pos);
