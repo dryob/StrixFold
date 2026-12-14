@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -46,7 +47,7 @@ struct Modules {
             check(functions.emplace(symbol,fn).second,"duplicate symbol "+symbol);
         }
     }
-    void init(const string& kit) {
+    void init(const string& kit,bool rank_k=false) {
         std::vector<string> mm={"tf_ds_exl3_rot_in_jm"};
         for(int k:{8,10,12,16}) mm.push_back("tf_ds_exl3_gemm_jm_k"+to_string(k)+"_m256");
         load(kit,"exl3",mm);
@@ -59,8 +60,10 @@ struct Modules {
         load(kit,"aux_hc",{"tf_ds_aux_hc_hot_d5120","tf_ds_aux_hc_finish_d5120"});
         load(kit,"aux_attn",{"tf_ds_aux_sparse_attn_h32_d512"});
         load(kit,"aux_gate",{"tf_ds_aux_gate_logits_d5120"});
-        load(kit,"p14_math",{"p14_rms","p14_rope","p14_window","p14_ring","p14_edit","p14_route",
-              "p14_swiglu","p14_add","p14_quant","p14_widen","p14_slice","p14_join"});
+        std::vector<string> math{"p14_rms","p14_rope","p14_window","p14_ring","p14_edit","p14_route",
+              "p14_swiglu","p14_add","p14_quant","p14_widen","p14_slice","p14_join"};
+        if(rank_k) math.push_back("p14_edit_k");
+        load(kit,"p14_math",math);
     }
 };
 
@@ -94,12 +97,26 @@ struct Resources {
     }
 };
 
+struct Edit { Address r=0,g=0,alpha=0; uint32_t rank=0; };
+
 struct Pack {
     struct Record { char name[96]; uint64_t offset,size,k2,reserved; };
     static_assert(sizeof(Record)==128);
     struct Item { Address addr; uint64_t size,k2; };
     std::map<string,Item> items;
     uint64_t limit=0;
+    std::optional<uint64_t> edit_id;
+    Edit edit(const string& stem) const {
+        const auto r=items.find(stem+".r"), g=items.find(stem+".g"), a=items.find(stem+".alpha");
+        if(r==items.end() && g==items.end() && a==items.end()) return {};
+        check(r!=items.end() && g!=items.end() && a!=items.end(),"incomplete edit "+stem);
+        constexpr size_t row=hidden*sizeof(float);
+        const auto rank=r->second.size/row;
+        check(rank>=1 && rank<=uint64_t(edit_id ? hidden : 1) && r->second.size%row==0 &&
+              g->second.size==row && a->second.size==sizeof(float) &&
+              r->second.k2==0 && g->second.k2==0 && a->second.k2==0,"edit shape "+stem);
+        return {r->second.addr,g->second.addr,a->second.addr,uint32_t(rank)};
+    }
     Address get(const string& name, size_t bytes) const {
         const auto& item=items.at(name);
         check(item.size==bytes,"weight shape "+name);
@@ -121,9 +138,11 @@ struct Pack {
         };
         char magic[8]; uint64_t count;
         read(magic,8); read(&limit,8); read(&count,8);
-        check(!memcmp(magic,"TFP14W01",8) && limit>=4096 && limit<=1048576 && count<=65536 && count>0,"pack header");
+        const bool bound_edit=!memcmp(magic,"TFP14W02",8);
+        check((bound_edit || !memcmp(magic,"TFP14W01",8)) && limit>=4096 && limit<=1048576 && count<=65536 && count>0,"pack header");
+        if(bound_edit) read(&edit_id.emplace(),sizeof(uint64_t));
         std::vector<Record> directory(count); read(directory.data(),count*sizeof(Record));
-        const uint64_t data=(24+count*sizeof(Record)+255)&~uint64_t(255);
+        const uint64_t data=(24+(bound_edit?sizeof(uint64_t):0)+count*sizeof(Record)+255)&~uint64_t(255);
         check(data<uint64_t(length),"missing weights");
         const Address weights=mem.alloc(uint64_t(length)-data);
         for(const auto& r:directory) {
@@ -187,6 +206,7 @@ struct Backend {
     Resources mem;
     Pack pack;
     ExpertSet routed[2][2];
+    Edit oe[2][2],se[2][2];
     Address input_dev[2]{}, result{}, pos{}, history{}, scales{}, rings{};
     uint8_t *inputs[2]{}, *reply{};
     Address states[2]{}, carry[2]{}, part{}, post{}, comb{}, x{}, gathered{}, rot{}, idx{};
@@ -220,9 +240,12 @@ struct Backend {
         order=a(nrow*picks*4); jobs_buf=a(jobs*3*4);meta=a(2050*4);
     }
 
-    template<class... A> void launch(const string& name,int gx,int gy,int threads,A... args) {
+    template<class... A> void launchLds(const string& name,int gx,int gy,int threads,unsigned lds,A... args) {
         void* argv[]={static_cast<void*>(&args)...};
-        HIP(hipModuleLaunchKernel(modules.functions.at(name),gx,gy,1,threads,1,1,0,mem.compute,argv,nullptr));
+        HIP(hipModuleLaunchKernel(modules.functions.at(name),gx,gy,1,threads,1,1,lds,mem.compute,argv,nullptr));
+    }
+    template<class... A> void launch(const string& name,int gx,int gy,int threads,A... args) {
+        launchLds(name,gx,gy,threads,0,args...);
     }
     template<class... A> void math(const string& name,int count,A... args) {launch("p14_"+name,count,1,256,args...);}
     void dense(const string& name,Address in,Address out,int k,int n,bool fp32=false) {
@@ -234,8 +257,9 @@ struct Backend {
         launch("tf_ds_exl3_gemm_jm_k"+to_string(k2)+"_m256",n/128*(nrow/256),1,256,
                rot,tr.addr,stride,(k/16)*stride,pack.get(name+".svh",n*2),out,int64_t(n),nrow,k,n,int(fp32));
     }
-    void edit(const string& name,Address dst) {
-        math("edit",nrow,dst,pack.get(name+".r",hidden*4),pack.get(name+".g",hidden*4),pack.get(name+".alpha",4));
+    void edit(const Edit& e,Address dst) {
+        if(e.rank==1) math("edit",nrow,dst,e.r,e.g,e.alpha);
+        if(e.rank>1) launchLds("p14_edit_k",nrow,1,256,e.rank*sizeof(float),dst,e.r,e.g,e.alpha,e.rank);
     }
     void hc(const string& name,Address& h,Address& pre,int step) {
         const bool posted=step!=0;
@@ -269,7 +293,7 @@ struct Backend {
             dense(name+".shared.w3",x,up,hidden,width,true);
             math("swiglu",nrow*width/256,gate,up,act);
             dense(name+".shared.w2",act,shared,width,hidden,true);
-            edit(name+".se",shared);
+            edit(se[li][r],shared);
             math("add",nrow*hidden/256,a.out,shared);
         }
     }
@@ -306,7 +330,7 @@ struct Backend {
                     math("join",nrow,group,joined,g);
                 }
                 const Address partial=gathered+r*nrow*hidden*4;
-                dense(name+".ob",joined,partial,4096,hidden,true); edit(name+".oe",partial);
+                dense(name+".ob",joined,partial,4096,hidden,true); edit(oe[li][r],partial);
             }
             hc(layer+".fm",h,pre,li*2+1);
             moe(layer,li);
@@ -374,7 +398,17 @@ struct Backend {
     Backend(const Backend&)=delete;
     Backend& operator=(const Backend&)=delete;
     Backend(const string& path,const string& kit) {
-        mem.init(); modules.init(kit); pack.load(mem,path); prepare();
+        mem.init(); pack.load(mem,path); modules.init(kit,bindEdits()); prepare();
+    }
+    bool bindEdits() {
+        bool rank_k=false;
+        for(int li=0;li<2;li++) for(int r=0;r<2;r++) {
+            const string stem=to_string(li+18)+".ranks."+to_string(r);
+            oe[li][r]=pack.edit(stem+".oe");
+            se[li][r]=pack.edit(stem+".se");
+            rank_k=rank_k || oe[li][r].rank>1 || se[li][r].rank>1;
+        }
+        return rank_k;
     }
     void prepare() {
         allocate();

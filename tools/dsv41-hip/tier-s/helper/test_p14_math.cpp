@@ -15,6 +15,7 @@
 #define __global__
 #define __device__
 #define __shared__ static
+#define HIP_DYNAMIC_SHARED(type, name) extern type name[]
 #define __launch_bounds__(n)
 static struct { int x; } blockIdx, threadIdx, gridDim;
 static float __uint_as_float(uint32_t x) { return std::bit_cast<float>(x); }
@@ -93,6 +94,8 @@ static float __shfl_xor(float x, int offset, int width) {
     host::yield(host::shuffle);
     return w.peer;
 }
+// Device builds supply this via the launch's dynamic LDS argument.
+float edit_scale[5120];
 #include "p14_math.hip"
 
 static uint16_t bf(float x) {
@@ -174,6 +177,42 @@ static void test_route_edit_activation() {
     for (size_t i = 0; i < ga.size(); ++i) {
         const double a = std::min(ga[i], 10.f), b = std::clamp(up[i], -10.f, 10.f);
         assert(act[i] == bf(float(a*b/(1+std::exp(-a)))));
+    }
+}
+
+static void test_rank_k_edit() {
+    constexpr int d = 5120, rows = 2;
+    std::vector<float> r(3*d), g(d), y(rows*d), got;
+    const float alpha = 0.25f;
+    for (int j = 0; j < d; ++j) {
+        y[j] = (j % 13 - 6) * 0.125f;
+        y[d+j] = (j % 7 - 2) * 0.25f;
+        g[j] = (j % 5 + 1) * 0.5f;
+    }
+    // Overlapping, non-orthogonal directions, spread across lanes, waves and strides.
+    r[1] = r[287] = r[d-1] = 0.5f;
+    r[d+1] = r[d+287] = 0.75f;
+    r[d+64] = -0.5f;
+    r[2*d+287] = -1.f;
+    r[3*d-1] = 0.5f;
+    for (int rank : {1, 2, 3}) {
+        got = y;
+        host::run(rows, [&]{ p14_edit_k(got.data(), r.data(), g.data(), &alpha, rank); });
+        if (rank == 1) {
+            auto legacy = y;
+            host::run(rows, [&]{ p14_edit(legacy.data(), r.data(), g.data(), &alpha); });
+            assert(legacy == got);
+        }
+        for (int row = 0; row < rows; ++row) {
+            double dot[3] = {};
+            for (int k = 0; k < rank; ++k)
+                for (int j = 0; j < d; ++j) dot[k] += double(r[k*d+j]) * y[row*d+j];
+            for (int j = 0; j < d; ++j) {
+                double correction = 0;
+                for (int k = 0; k < rank; ++k) correction += r[k*d+j] * dot[k];
+                assert(got[row*d+j] == float(g[j] * (y[row*d+j] - alpha * correction)));
+            }
+        }
     }
 }
 
@@ -315,8 +354,9 @@ int main() {
     const int differences=check_rms_rounding();
     test_norm_rope();
     test_route_edit_activation();
+    test_rank_k_edit();
     test_quant_window();
     test_layouts();
-    std::printf("P14 CPU oracle: 12 entry points, RMS differences=%d\n",differences);
+    std::printf("P14 CPU oracle: 13 entry points (rank-k checked at k=1,2,3), RMS differences=%d\n",differences);
     return differences != 0;
 }

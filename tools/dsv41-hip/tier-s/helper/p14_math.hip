@@ -204,6 +204,35 @@ extern "C" __global__ __launch_bounds__(256) void p14_edit(float* y, const float
     for (int j = t; j < hidden; j += threads) y[j] = g[j] * fmaf(-s, r[j], y[j]);
 }
 
+// Same FP32 reduction and fused update order as tf_ds_dense_edit_k. The row
+// stays unmodified until all basis dots have been computed from its input.
+extern "C" __global__ __launch_bounds__(256) void p14_edit_k(float* y, const float* r, const float* g,
+                                                           const float* alpha, uint32_t rank) {
+    const int t = threadIdx.x;
+    y += int64_t(blockIdx.x) * hidden;
+    __shared__ float part[threads / wave];
+    HIP_DYNAMIC_SHARED(float, edit_scale);
+    for (uint32_t k = 0; k < rank; ++k) {
+        const float* rk = r + int64_t(k) * hidden;
+        float acc = 0.f;
+        for (int j = t; j < hidden; j += threads) acc = fmaf(rk[j], y[j], acc);
+        acc = wave_sum(acc);
+        if (t % wave == 0) part[t / wave] = acc;
+        __syncthreads();
+        if (t == 0) {
+            float dot = part[0];
+            for (int w = 1; w < threads / wave; ++w) dot += part[w];
+            edit_scale[k] = *alpha * dot;
+        }
+        __syncthreads(); // Publish this dot and protect part before the next basis row.
+    }
+    for (int j = t; j < hidden; j += threads) {
+        float v = y[j];
+        for (uint32_t k = 0; k < rank; ++k) v = fmaf(-edit_scale[k], r[int64_t(k) * hidden + j], v);
+        y[j] = g[j] * v;
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256) void p14_route(const float* logits, const float* bias,
                                                           int32_t* ids, float* w) {
     __shared__ float score[experts], choice[experts];
