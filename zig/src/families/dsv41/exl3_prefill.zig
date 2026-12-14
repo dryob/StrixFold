@@ -146,7 +146,7 @@ fn dtypeBytes(t: DType) usize {
 
 /// prefill.Workspace: one rotated input xh (fp16, at least M * K) and one W_q (fp16, at least K * N), each the
 /// largest call's, reused by every call on the stream, and the bf16 Hadamard (hadamard()).
-pub const Workspace = struct { xh: u64, w: u64, h: u64 };
+pub const Workspace = struct { xh: u64, w: u64, h: u64, xh_elements: usize = 0 };
 
 /// Row-tiled batched rot_in for 1..4 layers (16 rows per WG; reads shared x once when all inputs share x, ldx, k).
 pub fn rotInBatch(k: *const Kernels, stream: gpu.Stream, xs: []const u64, x_dtype: DType, ldxs: []const usize, suhs: []const u64, xhs: []const u64, ks: []const usize, m: usize) !void {

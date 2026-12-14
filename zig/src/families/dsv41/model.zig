@@ -18,6 +18,7 @@ const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 const engram_aio = @import("engram_aio.zig");
 const exl3_prefill = @import("exl3_prefill.zig");
+const shared_gu = @import("shared_gu.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const r9700 = @import("r9700.zig");
@@ -301,8 +302,10 @@ pub const Model = struct {
     ring: ?*prompt.Ring = null,
     set: gpu.aot.Set,
     pf: exl3_prefill.Kernels,
+    shared_gu_plugin: ?shared_gu.Plugin,
     lg: exl3_linear.Kernels,
     exk: exl3_experts.Kernels,
+    moe_tail: ?@import("moe_tail.zig").Plugin,
     ops: ops_mod.Ops,
     ex: exact.Exact,
     rope_buf: gpu.DeviceBuffer,
@@ -406,6 +409,8 @@ pub const Model = struct {
         m.aux_which = tri_aux.Which.triton;
         m.aux = .{};
         m.dk = null;
+        m.moe_tail = null;
+        m.shared_gu_plugin = null;
         m.r9 = null;
         m.r9_want = false;
         round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch return error.BadSetting else 0;
@@ -536,6 +541,12 @@ pub const Model = struct {
             m.aux_which = try tri_aux.Which.fromEnv();
         }
         errdefer if (gpu.backend == .hip) m.kit.deinit();
+        if (gpu.backend == .hip and o.world == 2)
+            m.moe_tail = try @import("moe_tail.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch);
+        errdefer if (m.moe_tail) |*p| p.module.unload();
+        if (gpu.backend == .hip) m.shared_gu_plugin = try shared_gu.Plugin.fromEnv(gpa, io, d, m.kit.m.arch);
+        // No prompt runs before open returns, so an initialization failure can unload directly.
+        errdefer if (m.shared_gu_plugin) |*p| p.unload();
 
         // the weights (and the DSpark blocks) from the lane's rank cache
         m.cache_dir = try std.Io.Dir.cwd().openDir(io, o.cache_dir, .{ .iterate = true });
@@ -579,8 +590,15 @@ pub const Model = struct {
             const ready_flag = " engram_startup=1";
             const keep_flag = " inline_keep=1"; // snap_save also carries the absolute cut; disk layout unchanged
             const wide_flag = " prefill_wide=1";
-            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + wide_flag.len]u8 = undefined;
-            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (exec_rows > chunk_rows) wide_flag else "" });
+            const placement = " moe_tail=1";
+            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + wide_flag.len + placement.len]u8 = undefined;
+            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}", .{
+                id.plan,
+                if (engram_startup) ready_flag else "",
+                if (inline_keep) keep_flag else "",
+                if (exec_rows > chunk_rows) wide_flag else "",
+                if (m.moe_tail != null) placement else "",
+            });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
@@ -633,6 +651,10 @@ pub const Model = struct {
             m.pf = try hip_load.exl3Prefill(m.kit);
             m.lg = try hip_load.exl3Linear(m.kit);
             m.exk = try hip_load.exl3Experts(m.kit);
+            if (m.moe_tail) |plugin| {
+                const pf = if (m.exk.pf) |*p| p else return error.MissingKernel;
+                pf.external_place = plugin.place;
+            }
             m.aux = try hip_load.aux(m.kit, m.aux_which);
             m.prompt_aux = m.aux;
             if (o.world == 2) try hip_load.jmPrefill(m.kit, &m.pf, &m.exk, &m.prompt_aux);
@@ -727,6 +749,7 @@ pub const Model = struct {
         }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null };
         m.eng.round_rows = o.round_rows;
+        m.eng.shared_gu_plugin = if (m.shared_gu_plugin) |*p| p else null;
         m.eng.wide_zip = exec_rows > chunk_rows;
         // Split prefill is TP2 only and does not support Engram layers past the replay cut.
         if (m.split_min > 0) {
@@ -899,6 +922,10 @@ pub const Model = struct {
         m.reportPasses();
         m.rd.dropSide(&m.eng);
         m.rd.dropPrefetch();
+        // If HIP cannot establish quiescence, leave the raw module loaded for process teardown.
+        if (m.shared_gu_plugin) |*p| {
+            if (m.ctx.synchronize()) |_| p.unload() else |_| {}
+        }
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
         if (m.epool) |p| p.deinit(m.gpa);
@@ -908,6 +935,9 @@ pub const Model = struct {
         m.arena.deinit();
         m.rope_buf.free();
         m.unloadKernels();
+        if (m.moe_tail) |*p| {
+            if (m.ctx.synchronize()) |_| p.module.unload() else |err| std.log.warn("MoE module retained after sync failure: {t}", .{err});
+        }
         if (gpu.features.verbs_rdma) if (m.ring) |r| {
             r.stop();
             r.destroy(m.gpa);
