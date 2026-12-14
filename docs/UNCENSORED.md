@@ -104,7 +104,9 @@ before applying `g ⊙ (y − α Rᵀ(Ry))`. Legacy `[D]` files still use the or
 
 For Tier S decode offload, stage its shared-expert `weights.bin` from the same base and edit using
 [`stage_shared.py`](../tools/dsv41-hip/tier-s/helper/stage_shared.py). A rank-k run falls back to the ranks if the
-helper cannot attest to the matching edit. The separate fixed P14 tail replay path does not support rank-k edits.
+helper cannot attest to the matching edit. For live P14 prefill (`TF_DS_TAIL_LIVE=1`), also stage the separate
+[P14 pack](../tools/dsv41-hip/tier-s/tail/README.md#prepare-s1-only-cpu-outside-scoring) with the same edit and use a
+matching helper build. Rank 0 checks the P14 pack's edit ID before enabling tail replay.
 
 ## How the engine does it
 

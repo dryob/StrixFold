@@ -10,7 +10,7 @@ The existing `helper serve WEIGHTS KIT_DIR` is the only R9700 process. No second
 
 ## Boot lifecycle v2 — do not run the old B→B shortcut
 
-For W61’s supervised private pair only. One boot owns one new helper, one new decode slab and one rank0 connection. The helper and its six P14 objects must come from this same build (the normalization and rotation arguments changed). The TFP14W01 weight pack is unchanged. The `r9_tail_v2=1` handshake/disk namespace excludes the previous experiment.
+For W61’s supervised private pair only. One boot owns one new helper, one new decode slab and one rank0 connection. The helper and its six P14 objects must come from this same build (the normalization and rotation arguments changed). The legacy TFP14W01 weight pack is unchanged. The `r9_tail_v2=1` handshake/disk namespace excludes the previous experiment.
 
 * Before **every** B, even consecutive B slots, use the existing owner maintenance transition with both old ranks drained and the previous helper stopped. Rotate the old slab before launching the new helper. Start the new pair only after the new helper is ready. Do not connect to test the endpoint: the first connection consumes this boot. Rank0 claims the connection with `TFP14UP2` before registering the decode slab. No reconnection, socket probe, extra GPU process or separate restart of a rank inside a B boot.
 * **Planned stop:** after the last request, use the existing W61 supervised helper-change procedure for the entire B teardown, starting before terminating rank0. Its EOF makes the helper retire, not return to accept. Drain both ranks, stop/reap that helper and confirm *no* former holders, then rotate the slab and start the selected replacement. Resume normal monitoring on the fresh owner before traffic. The original `all_idle()` expects a running helper and is not a valid check in the retired-owner interval. Do not treat an unexpected loss as planned maintenance: leave kernel alerts, UPS and degraded handling intact. On a fault, no automated retry. A lone helper restart does not restore a valid B boot.
@@ -29,6 +29,12 @@ python3 -B "$PKG/stage_p14.py" --max-tokens 163840 --out "$PACK" \
   --rank "$C/rank0/rank-cache/rank0of2-07aebb3f372c40cfc047.bin" \
          "$C/rank1/rank-cache/rank1of2-4f1433d690cae303f7ce.bin"
 ```
+
+For rank-k edits such as 1214, substitute the exact `TF_DS_EDIT` file used by both ranks. `stage_p14.py` writes
+`TFP14W02` for any rank-k edit in that file, even when both replayed layers (18–19) are unedited. Only those layers'
+`wo_b` and shared `w2` are packed; omitted projections run unchanged. Rank 0 requires the pack's SHA-256 prefix
+in the `TFP14UP3` boot greeting. `TFP14IN2` / `TFP14OK2` batch frames are unchanged. Legacy rank-1 packs keep
+`TFP14W01` / `TFP14UP2`; omit `--edit` to stage a plain pack.
 
 ## Run and compare
 

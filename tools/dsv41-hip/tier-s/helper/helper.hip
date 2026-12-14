@@ -718,7 +718,7 @@ void server(Mapping& m,Engine& e,int rate_khz,const char* kit){
         require(socket && *socket,"missing TF_P5_PREFILL_SOCKET");
         const U64 t0=ns();
         tail=std::make_unique<p14::Backend>(file,std::string(kit)+"/p14");
-        listener=std::make_unique<p14::Server<p14::Backend>>(*tail,socket,tail->pack.limit);
+        listener=std::make_unique<p14::Server<p14::Backend>>(*tail,socket,tail->pack.limit,tail->pack.edit_id);
         struct rusage usage{};
         const long peak=getrusage(RUSAGE_SELF,&usage)==0 ? usage.ru_maxrss : -1;
         printf("P14 same-owner pid=%d capacity=%llu loaded+warm_ms=%.2f\n",getpid(),

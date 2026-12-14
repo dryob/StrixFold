@@ -558,10 +558,10 @@ pub const Model = struct {
         m.tail.enabled = if (std.c.getenv("TF_DS_TAIL_LIVE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         if (m.tail.enabled and (gpu.backend != .hip or o.world != 2 or exec_rows != 4096 or keep_grain != 256 or o.open_coll == null or
             std.c.getenv("TF_DS_TAIL_CAPTURE") != null or std.c.getenv("TF_DS_ZIP_TAIL_TRACE") != null)) return error.BadSetting;
-        if (m.tail.enabled and o.rank == 0) {
-            const socket = std.c.getenv("TF_DS_TAIL_SOCKET") orelse return error.BadSetting;
-            try m.tail.client.claim(std.mem.span(socket));
-        }
+        const tail_socket = if (m.tail.enabled and o.rank == 0)
+            std.c.getenv("TF_DS_TAIL_SOCKET") orelse return error.BadSetting
+        else
+            null;
         errdefer m.tail.client.close();
         m.tail_dump = if (gpu.backend == .hip and o.rank == 0 and exec_rows == 4096)
             (if (std.c.getenv("TF_DS_TAIL_CAPTURE")) |v| std.mem.span(v) else null) else null;
@@ -615,8 +615,9 @@ pub const Model = struct {
                 if (maybe) |ed| r9_edit.require_bound = r9_edit.require_bound or ed.rank > 1;
             };
         }
-        // The separate fixed P14 replay pack and kernels still implement only rank-one edits.
-        if (m.tail.enabled and r9_edit.require_bound) return error.NotPortedYet;
+        if (tail_socket) |socket| {
+            try m.tail.client.claim(std.mem.span(socket), if (r9_edit.require_bound) r9_edit.id else null);
+        }
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
         if (weights.draft_experts_r9700) {
             const ds = m.w.dspark.?;

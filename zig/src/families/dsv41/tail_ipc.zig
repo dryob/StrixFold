@@ -41,12 +41,24 @@ pub const Client = struct {
 
     /// Called once during Model.open, before registering the shared decode slab.
     /// A second connect queued on the old socket cannot receive this admission.
-    pub fn claim(self: *Client, path: []const u8) !void {
+    pub fn claim(self: *Client, path: []const u8, edit_id: ?u64) !void {
         try self.connect(path);
+        try self.admit(edit_id);
+    }
+
+    fn admit(self: *Client, edit_id: ?u64) !void {
         errdefer self.close();
+        const deadline = try self.operationDeadline();
         var hello: [8]u8 = undefined;
-        try transfer(.read, self.fd, &hello, try self.operationDeadline());
-        if (!std.mem.eql(u8, &hello, "TFP14UP2")) return error.InvalidResponse;
+        try transfer(.read, self.fd, &hello, deadline);
+        if (edit_id) |expected| {
+            if (!std.mem.eql(u8, &hello, "TFP14UP3")) return error.TailEditMismatch;
+            var raw: [8]u8 = undefined;
+            try transfer(.read, self.fd, &raw, deadline);
+            if (std.mem.readInt(u64, &raw, .little) != expected) return error.TailEditMismatch;
+        } else if (!std.mem.eql(u8, &hello, "TFP14UP2")) {
+            return if (std.mem.eql(u8, &hello, "TFP14UP3")) error.TailEditMismatch else error.InvalidResponse;
+        }
     }
 
     pub fn submit(self: *Client, ticket: Ticket, input: []const u8) !void {
@@ -244,6 +256,32 @@ const Fixture = struct {
         try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), c.recv(self.fd, bytes.ptr, bytes.len, c.MSG.WAITALL));
     }
 };
+
+test "P14 boot admission binds rank-k to the staged edit without changing legacy hello" {
+    const id: u64 = 0x0807060504030201;
+    for ([_]struct { hello: []const u8, expected: ?u64, failure: ?anyerror = null }{
+        .{ .hello = "TFP14UP2", .expected = null },
+        .{ .hello = "TFP14UP3\x01\x02\x03\x04\x05\x06\x07\x08", .expected = id },
+        .{ .hello = "TFP14UP3\x01\x02\x03\x04\x05\x06\x07\x08", .expected = id + 1, .failure = error.TailEditMismatch },
+        .{ .hello = "TFP14UP2", .expected = id, .failure = error.TailEditMismatch },
+        .{ .hello = "TFP14UP3", .expected = null, .failure = error.TailEditMismatch },
+        .{ .hello = "TFP14UP3\x01\x02", .expected = id, .failure = error.Disconnected },
+    }) |case| {
+        const fds = try socketPair();
+        defer _ = c.close(fds[1]);
+        var client: Client = .{ .fd = fds[0], .timeout_ms = 1000 };
+        defer client.close();
+        try fixtureSend(fds[1], case.hello);
+        try std.testing.expectEqual(@as(c_int, 0), c.shutdown(fds[1], std.os.linux.SHUT.WR));
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, client.admit(case.expected));
+            try std.testing.expectEqual(@as(c.fd_t, -1), client.fd);
+        } else {
+            try client.admit(case.expected);
+            try std.testing.expectEqual(fds[0], client.fd);
+        }
+    }
+}
 
 test "pathname Unix stream exchanges exact raw full batches, one request in flight" {
     const tmp = if (c.getenv("TMPDIR")) |path| std.mem.span(path) else ".";

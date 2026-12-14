@@ -34,7 +34,7 @@ struct SocketPath {
 
 struct Client {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    explicit Client(const std::string& path) {
+    explicit Client(const std::string& path, bool bound=false) {
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
         check(path.size() < sizeof(address.sun_path), "fixture path length");
@@ -45,7 +45,11 @@ struct Client {
               ::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "connect");
         uint8_t hello[8];
         read(hello, sizeof(hello));
-        check(!std::memcmp(hello, "TFP14UP2", 8), "boot acknowledgement");
+        check(!std::memcmp(hello, bound ? "TFP14UP3" : "TFP14UP2", 8), "boot acknowledgement");
+        if(bound) {
+            read(hello, sizeof(hello));
+            check(!std::memcmp(hello, "\x01\x02\x03\x04\x05\x06\x07\x08", 8), "pack edit identity");
+        }
     }
     ~Client() { ::close(fd); }
     void send(const void* p, size_t size) const {
@@ -172,6 +176,16 @@ struct Backend {
         }
     }
 };
+
+void bound_boot() {
+    SocketPath path;
+    Backend b;
+    p14::Server server(b, path.path.c_str(), 4096, 0x0807060504030201);
+    Client rank(path.path, true);
+    const auto h = request(0, 0);
+    header(rank,h); half(rank,0,UINT32_MAX); half(rank,1,1023); reply(rank,h,0);
+    b.await({"reset", "A", "compute0", "B", "compute2048", "0"});
+}
 
 // A reconnect must never start a second request on the same helper mappings.
 void boot_restart() {
@@ -377,13 +391,14 @@ void backend_failure() {
 int main() {
     try {
         clean_eof();
+        bound_boot();
         boot_restart();
         ordering();
         reject_bad_identities();
         recover_failed_batches();
         shutdown_and_ownership();
         backend_failure();
-        std::puts("P14 AF_UNIX integration tests passed (7 scenarios)");
+        std::puts("P14 AF_UNIX integration tests passed (8 scenarios)");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "P14 test: %s\n", e.what());
         return 1;

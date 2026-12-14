@@ -122,6 +122,7 @@ template<class Backend>
 class Server {
     Backend& backend_;
     const uint64_t max_tokens_;
+    const std::optional<uint64_t> edit_id_;
     detail::Listener listener_;
     detail::Fd wake_;
     std::atomic<bool> stop_{false};
@@ -216,8 +217,12 @@ class Server {
             // cannot complete the boot handshake or touch this process's slab.
             ::shutdown(listener_.fd(), SHUT_RDWR);
             try {
-                uint8_t hello[] = "TFP14UP2";
-                if (transfer<true>(peer.get(), hello, 8)) serve(peer.get());
+                // The v2 pack greeting adds an edit identity; the request/reply ABI is unchanged.
+                std::array<uint8_t,16> hello{};
+                std::memcpy(hello.data(), edit_id_ ? "TFP14UP3" : "TFP14UP2", 8);
+                if (edit_id_)
+                    for (unsigned i=0; i<8; ++i) hello[8+i]=uint8_t(*edit_id_ >> (8*i));
+                if (transfer<true>(peer.get(), hello.data(), edit_id_ ? hello.size() : 8)) serve(peer.get());
             } catch (...) {
                 failed_.store(true);
                 std::fputs("P14: backend failed; closing connection\n", stderr);
@@ -238,8 +243,9 @@ class Server {
 
 public:
     bool ended() const { return ended_.load(std::memory_order_acquire); }
-    Server(Backend& backend, const char* unix_path, uint64_t max_tokens)
-        : backend_(backend), max_tokens_(max_tokens) {
+    Server(Backend& backend, const char* unix_path, uint64_t max_tokens,
+           std::optional<uint64_t> edit_id = std::nullopt)
+        : backend_(backend), max_tokens_(max_tokens), edit_id_(edit_id) {
         if (max_tokens < batch_rows || max_tokens > (uint64_t{1} << 32))
             throw std::invalid_argument("P14: max_tokens must hold a batch and fit L14 cidx");
         wake_.set(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
