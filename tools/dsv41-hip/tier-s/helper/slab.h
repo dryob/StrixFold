@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace tier_s {
 constexpr int D=5120, W=2304, R=16, L=40;
@@ -28,4 +29,27 @@ static_assert(offsetof(Slab, layer)==320 && offsetof(Slab, rows)==384 && offseto
 static_assert(offsetof(Slab, heartbeat_ns)==512 && offsetof(Slab, x)==4096 && offsetof(Slab, y)==167936);
 static_assert(offsetof(Slab, deadline_seq)==576);
 static_assert(sizeof(Slab)==495616);
+
+template<class T>T acquire(T* p){return __atomic_load_n(p,__ATOMIC_ACQUIRE);}
+template<class T>void release(T* p,T x){__atomic_store_n(p,x,__ATOMIC_RELEASE);}
+
+// After the exclusive helper lock and all warm-up: retire, but never answer, an abandoned request.
+inline uint64_t start_epoch(Slab& slab,uint64_t heartbeat){
+    const auto old_magic=acquire(&slab.magic);
+    if(old_magic!=0 && (old_magic!=magic || acquire(&slab.abi)!=abi)) throw std::runtime_error("slab is not ABI v1");
+    const auto prev=acquire(&slab.epoch);
+    if(prev==UINT32_MAX) throw std::runtime_error("epoch exhausted: replace slab while clients are stopped");
+    const auto last=acquire(&slab.req_seq);
+    const auto done=acquire(&slab.done_seq);
+    if(done>last) throw std::runtime_error("invalid slab sequences");
+    release(&slab.abi,abi);
+    release(&slab.deadline_seq,uint64_t(0));
+    if(done<last) release(&slab.status,uint32_t(hip_failure));
+    release(&slab.epoch,prev+1);
+    // A client acquiring the retired sequence must see the error and replacement epoch.
+    if(done<last) release(&slab.done_seq,last);
+    release(&slab.heartbeat_ns,heartbeat);
+    release(&slab.magic,magic);
+    return last;
+}
 }

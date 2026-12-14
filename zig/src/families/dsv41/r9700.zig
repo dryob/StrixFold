@@ -299,15 +299,15 @@ pub const R9700 = struct {
         const map = try std.posix.mmap(null, slab_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         errdefer std.posix.munmap(map);
         if (mlock(map.ptr, map.len) != 0) std.log.warn("TF_DS_R9700=shared: mlock of the slab's host view failed (RLIMIT_MEMLOCK?); it stays pinned by the GPU registration only", .{});
-        const epoch = word(u32, map, off.epoch);
         const req = word(u64, map, off.req_seq);
         const done = word(u64, map, off.done_seq);
+        const epoch = word(u32, map, off.epoch); // restart publishes its epoch before retiring done_seq
         if (word(u64, map, off.magic_) != magic or word(u32, map, off.abi_) != abi or epoch == 0) {
             std.log.err("TF_DS_R9700=shared: the slab {s} has no ready ABI v1 helper (epoch {d})", .{ std.mem.span(path), epoch });
             return error.R9700HelperNotReady;
         }
         if (req != done) {
-            std.log.err("TF_DS_R9700=shared: the slab has a request outstanding (req {d}, done {d}); if orphaned, use the Tier S recycle, not a helper-only restart", .{ req, done });
+            std.log.err("TF_DS_R9700=shared: the slab has a request outstanding (req {d}, done {d}); wait for the ready helper or use a coordinated recycle", .{ req, done });
             return error.R9700HelperNotReady;
         }
         var slab = try gpu.HostBuffer.register(d, map);
@@ -478,9 +478,9 @@ pub const R9700 = struct {
     /// rearm; null when the offload is armed again, else why the helper does not take requests yet.
     pub fn rearmWhy(r: *R9700, mono_ns: u64, mode: Rearm) ?[]const u8 {
         if (!r.alive(mono_ns)) return "its heartbeat is stale";
-        const epoch = word(u32, r.map, off.epoch);
         const req = word(u64, r.map, off.req_seq);
         const done = word(u64, r.map, off.done_seq);
+        const epoch = word(u32, r.map, off.epoch); // both modes acquire completion before reading its epoch
         if (word(u64, r.map, off.magic_) != magic or word(u32, r.map, off.abi_) != abi or epoch == 0) return "the slab's header is not a ready helper's";
         if (req != done) return "a request is still outstanding in the slab";
         const st = r.state;
@@ -517,6 +517,14 @@ pub const R9700 = struct {
         return reason_names[@min(@atomicLoad(u32, &r.state.reason, .acquire), reason_names.len - 1)];
     }
 
+    fn replyAtFailure(r: *const R9700, seq: u64, done: u64) []const u8 {
+        if (done != seq) return "no reply yet";
+        const status = word(u32, r.map, off.status);
+        if (word(u32, r.map, off.epoch) != r.state.epoch) return "helper epoch changed; no reply from the armed epoch";
+        if (status != 0) return "the helper reported failure";
+        return "its reply is there now";
+    }
+
     /// One line at a failure, for its cause: whether the reply was there when the host looked (a reply that came after
     /// the deadline, or an await that could not run, against a request nobody answered), the helper's heartbeat's age
     /// and the deadline the await carried.
@@ -526,8 +534,8 @@ pub const R9700 = struct {
         const hb = word(u64, r.map, off.heartbeat_ns);
         const mono = monoNow();
         std.log.info("r9700: at the failure: request {d}, the slab's done_seq {d} ({s}); the helper's heartbeat {d:.1} ms old; the deadline {d:.0} us ({s})", .{
-            seq,                                                                    done,                   if (done == seq) "its reply is there now" else "no reply yet",
-            @as(f64, @floatFromInt(mono -| hb)) / 1e6,                              r.us(r.grace.ticks()), if (r.grace.on) "the grace one" else "the normal one",
+            seq,                                       done,                  r.replyAtFailure(seq, done),
+            @as(f64, @floatFromInt(mono -| hb)) / 1e6, r.us(r.grace.ticks()), if (r.grace.on) "the grace one" else "the normal one",
         });
         // The stream is idle; only the GPU's winning failure block wrote these ticks.
         if (@atomicLoad(u32, &r.state.reason, .acquire) == deadline_reason and r.state.trip_deadline != 0) {
@@ -565,6 +573,53 @@ pub const R9700 = struct {
         _ = r.report(false);
     }
 };
+
+test "preserved slab retirement rejects the old drafter and is not a successful reply" {
+    var slab: [std.heap.page_size_min]u8 align(std.heap.page_size_min) = @splat(0);
+    const put = struct {
+        fn at(bytes: []u8, comptime T: type, offset: usize, value: T) void {
+            @atomicStore(T, @as(*T, @ptrCast(@alignCast(bytes.ptr + offset))), value, .release);
+        }
+    }.at;
+    put(&slab, u64, off.magic_, magic);
+    put(&slab, u32, off.abi_, abi);
+    put(&slab, u64, off.heartbeat_ns, 100);
+    put(&slab, u32, off.epoch, 1);
+    put(&slab, u64, off.req_seq, 7);
+    put(&slab, u64, off.done_seq, 6);
+    var st = std.mem.zeroes(State);
+    st.failed = 1;
+    st.reason = deadline_reason;
+    st.epoch = 1;
+    st.seq = 7;
+    var r: R9700 = undefined;
+    r.map = &slab;
+    r.state = &st;
+    r.stale_ns = 20;
+    r.told = true;
+    try std.testing.expect(!r.rearm(101));
+    try std.testing.expectEqualStrings("no reply yet", r.replyAtFailure(7, R9700.word(u64, &slab, off.done_seq)));
+
+    put(&slab, u32, off.status, 2); // hip_failure
+    put(&slab, u32, off.epoch, 2);
+    try std.testing.expect(!r.rearm(101));
+    put(&slab, u64, off.done_seq, 7);
+    put(&slab, u64, off.heartbeat_ns, 101);
+    try std.testing.expectEqualStrings("the timed-out drafter reply has a helper error", r.rearmWhy(102, .fast_draft).?);
+    try std.testing.expectEqual(@as(u32, 1), st.failed);
+    try std.testing.expectEqual(@as(u32, 1), st.epoch);
+    try std.testing.expectEqualStrings("helper epoch changed; no reply from the armed epoch", r.replyAtFailure(7, R9700.word(u64, &slab, off.done_seq)));
+
+    try std.testing.expect(r.rearm(102));
+    try std.testing.expectEqual(@as(u32, 2), st.epoch);
+    try std.testing.expectEqual(@as(u64, 7), st.seq);
+    try std.testing.expectEqual(@as(u32, 0), st.failed);
+    // A new request in the replacement epoch can still be reported as a genuine reply.
+    put(&slab, u64, off.req_seq, 8);
+    put(&slab, u32, off.status, 0);
+    put(&slab, u64, off.done_seq, 8);
+    try std.testing.expectEqualStrings("its reply is there now", r.replyAtFailure(8, R9700.word(u64, &slab, off.done_seq)));
+}
 
 test "harvest: the kernels' counters go to the class whose requests ran since the last one, sums by difference, maxima read and cleared" {
     if (gpu.backend != .hip) return error.SkipZigTest; // (R9700 holds kit kernels: a HIP build's type)
