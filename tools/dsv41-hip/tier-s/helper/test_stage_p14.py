@@ -1,4 +1,5 @@
 """CPU-only P14 pack contract, using sparse synthetic TFDSRK01 shards."""
+import hashlib
 import json
 import struct
 import sys
@@ -26,10 +27,10 @@ def rank_cache(path, tensors):
         f.write(struct.pack('<Q8s', offset, b'TFDSRK01'))
 
 
-def fixture(path, mismatched=False):
+def fixture(path, mismatched=False, edit_ranks=None):
     rank_tensors = [[], []]
     names = {'cos', 'sin'}
-    edit_header = {'__metadata__': {'format': 'strixfold-edit/1'}}
+    edit_header: dict[str, dict] = {'__metadata__': {'format': 'strixfold-edit/1'}}
     edit_data = bytearray()
 
     def tensor(rank, key, dtype, shape, size, first=b''):
@@ -67,6 +68,16 @@ def fixture(path, mismatched=False):
             plain(f'{dst}.{part}', f'{p}hc_{kind}_{part}', 'float32', dims, count, 'torch.float32')
         plain(dst+'.norm', p+kind+'_norm.weight', 'bfloat16', [128], 128)
 
+    def edit_projection(layer, proj, rank):
+        for part, width in (('r', 128), ('g', 128), ('alpha', 1)):
+            key = f'layers.{layer}.{proj}.edit.{part}'
+            shape = [rank, width] if part == 'r' and rank is not None else [width]
+            value = 0.25 if proj.startswith('attn') else -0.5
+            raw = b''.join(struct.pack('<f', value + i) * width for i in range(shape[0] if len(shape) == 2 else 1))
+            edit_header[key] = {'dtype': 'F32', 'shape': shape,
+                                'data_offsets': [len(edit_data), len(edit_data)+len(raw)]}
+            edit_data.extend(raw)
+
     for layer in (18, 19, 20):
         p = f'layers.{layer}.'
         hc(f'{layer}.am', p, 'attn')
@@ -83,12 +94,9 @@ def fixture(path, mismatched=False):
         plain(f'{layer}.kn', p+'attn.kv_norm.weight', 'bfloat16', [128], 128)
         plain(f'{layer}.gate.weight', p+'ffn.gate.weight', 'float16', [384, 128], 384*128, 'torch.float16')
         plain(f'{layer}.gate.bias', p+'ffn.gate.bias', 'float32', [384], 384, 'torch.float32')
-        for proj in ('attn.wo_b', 'ffn.shared_experts.w2'):
-            for part, size in (('r', 128), ('g', 128), ('alpha', 1)):
-                key = f'{p}{proj}.edit.{part}'
-                edit_header[key] = {'dtype': 'F32', 'shape': [size],
-                                    'data_offsets': [len(edit_data), len(edit_data)+4*size]}
-                edit_data.extend(struct.pack('<f', 0.25 if proj.startswith('attn') else -0.5) * size)
+        if edit_ranks is None:
+            for proj in ('attn.wo_b', 'ffn.shared_experts.w2'):
+                edit_projection(layer, proj, None)
         for rank in (0, 1):
             dst = f'{layer}.ranks.{rank}.'
             half = '(0, 256)' if rank == 0 else '(256, 512)'
@@ -109,6 +117,9 @@ def fixture(path, mismatched=False):
                 for e in range(EXPERTS):
                     linear(dst+'experts.'+proj, p+f'ffn.experts.{e}.{proj}', rank, k, n, cols, rows, e)
 
+    if edit_ranks is not None:
+        for (layer, proj), rank in edit_ranks.items():
+            edit_projection(layer, proj, rank)
     paths = [path/'rank0.bin', path/'rank1.bin']
     for filename, tensors in zip(paths, rank_tensors):
         rank_cache(filename, tensors)
@@ -137,6 +148,10 @@ class PackTest(unittest.TestCase):
             args, names = fixture(root)
             run_cli(args)
             with (root/'pack').open('rb') as f:
+                # Whole-pack witness captured with the unmodified legacy stager.
+                self.assertEqual(hashlib.file_digest(f, 'sha256').hexdigest(),
+                                 '3dec887e960c80b802988b71f5765d029dc26cee37afbad361f0f9864474d033')
+                f.seek(0)
                 magic, tokens, count = struct.unpack('<8sQQ', f.read(24))
                 self.assertEqual((magic, tokens, count), (b'TFP14W01', 3, len(names)))
                 entries = {}
@@ -177,6 +192,67 @@ class PackTest(unittest.TestCase):
                 self.assertEqual(read(ep+'.svh'), b''.join(struct.pack('<H', 0x3000 + e) + bytes(510)
                                                          for e in range(384)))
                 self.assertEqual(read('20.inorm'), b'\x80\x3f' + bytes(254))
+
+    def test_rank_k_and_sparse_edits(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as dd:
+            root = Path(dd)
+            args, _ = fixture(root, edit_ranks={(18, 'attn.wo_b'): 2, (19, 'ffn.shared_experts.w2'): 1})
+            run_cli(args)
+            source = (root/'edit').read_bytes()
+            edit_id = int(hashlib.sha256(source).hexdigest()[:16], 16)
+            with (root/'pack').open('rb') as f:
+                magic, tokens, count, digest = struct.unpack('<8sQQQ', f.read(32))
+                self.assertEqual((magic, tokens, digest), (b'TFP14W02', 3, edit_id))
+                entries = {}
+                for _ in range(count):
+                    padded, at, size, k2, reserved = ENTRY.unpack(f.read(128))
+                    entries[padded.rstrip(b'\0').decode()] = at, size, k2, reserved
+                for rank in (0, 1):
+                    for li, proj, rows in ((18, 'oe', (0.25, 1.25)), (19, 'se', (-0.5,))):
+                        stem = f'{li}.ranks.{rank}.{proj}'
+                        for part, raw in (('r', b''.join(struct.pack('<f', v)*128 for v in rows)),
+                                          ('g', struct.pack('<f', rows[0])*128),
+                                          ('alpha', struct.pack('<f', rows[0]))):
+                            at, size, k2, reserved = entries[stem+'.'+part]
+                            self.assertEqual((at % 256, size, k2, reserved), (0, len(raw), 0, 0))
+                            f.seek(at)
+                            self.assertEqual(f.read(size), raw)
+                    for li, proj in ((18, 'se'), (19, 'oe')):
+                        self.assertFalse(any(s.startswith(f'{li}.ranks.{rank}.{proj}.') for s in entries))
+
+    def test_plain_tail_with_rank_k_elsewhere_and_without_edit(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as dd:
+            root = Path(dd)
+            args, names = fixture(root, edit_ranks={(39, 'attn.wo_b'): 2, (0, 'ffn.shared_experts.w2'): 2})
+            expected = {name for name in names if '.oe.' not in name and '.se.' not in name}
+            for bound in (True, False):
+                if not bound:
+                    at = args.index('--edit')
+                    del args[at:at+2]
+                run_cli(args)
+                with (root/'pack').open('rb') as f:
+                    magic, _, count = struct.unpack('<8sQQ', f.read(24))
+                    self.assertEqual(magic, b'TFP14W02' if bound else b'TFP14W01')
+                    if bound:
+                        self.assertEqual(f.read(8), struct.pack('<Q', int(hashlib.sha256((root/'edit').read_bytes()).hexdigest()[:16], 16)))
+                    self.assertEqual({ENTRY.unpack(f.read(128))[0].rstrip(b'\0').decode() for _ in range(count)}, expected)
+
+    def test_rejects_malformed_tail_edit(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as dd:
+            root = Path(dd)
+            args, _ = fixture(root, edit_ranks={(18, 'attn.wo_b'): 2})
+            path = root/'edit'
+            raw = path.read_bytes()
+            size, = struct.unpack('<Q', raw[:8])
+            header = json.loads(raw[8:8+size])
+            del header['layers.18.attn.wo_b.edit.g']
+            changed = json.dumps(header).encode()
+            path.write_bytes(struct.pack('<Q', len(changed)) + changed + raw[8+size:])
+            with self.assertRaises(SystemExit), patch('sys.stderr') as stderr:
+                run_cli(args)
+            self.assertIn('missing or invalid F32 edit layers.18.attn.wo_b.edit.g',
+                          ''.join(c.args[0] for c in stderr.write.call_args_list))
+            self.assertFalse((root/'pack').exists())
 
     def test_rejects_mismatched_expert_widths_without_replacing_output(self):
         with tempfile.TemporaryDirectory(dir=HERE) as dd:

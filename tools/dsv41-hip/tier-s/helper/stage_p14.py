@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Stage replay.py's P14 weights for the native helper, offline and CPU-only.
 
-TFP14W01 (little endian): <8sQQ magic, max_tokens, entry count; then entries
-<96sQQQQ NUL-padded ASCII name, absolute offset, byte size, K2, reserved zero.
+TFP14W01 (little endian): <8sQQ magic, max_tokens, entry count.
+TFP14W02 adds u64 edit ID (first 16 SHA-256 hex digits) after the count.
+Both use <96sQQQQ entries: NUL-padded name, offset, byte size, K2, reserved zero.
+Edits are optional triples .r, .g, .alpha; rank is .r byte size / (4*HIDDEN).
+V1 supports rank 1 only; v2 permits rank 1..HIDDEN.
 Each payload starts at a 256-byte boundary. K2 is zero for non-trellises.
 Ordinary EXL3 linears use strips; routed trellises are raw, one entry per
 expert, with FP16 signs stacked expert-major. The loader builds device pointers.
 """
 import argparse
+import hashlib
 import json
 import math
 import mmap
@@ -21,6 +25,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 HEADER = struct.Struct('<8sQQ')
+EDIT_ID = struct.Struct('<Q')
 ENTRY = struct.Struct('<96sQQQQ')
 RANK_FOOTER = struct.Struct('<Q8s')
 ALIGN = 256
@@ -200,19 +205,40 @@ class Edits:
         if not isinstance(self.header, dict):
             raise TypeError(f'{file.name}: expected a safetensors edit header')
 
+    def identity(self) -> int:
+        self.file.seek(0)
+        h = hashlib.sha256()
+        while raw := self.file.read(CHUNK):
+            h.update(raw)
+        return int(h.hexdigest()[:16], 16)
+
+    def needs_binding(self) -> bool:
+        # The ranks require a bound pack for rank-k anywhere, even if L18/19 are plain.
+        return any(key.endswith('.edit.r') and isinstance(item, dict) and
+                   isinstance(shape := item.get('shape'), list) and len(shape) == 2 and
+                   type(shape[0]) is int and shape[0] > 1 for key, item in self.header.items())
+
     def projection(self, src: str) -> dict[str, Span]:
+        stem = src + '.edit.'
+        if not any(stem + part in self.header for part in ('r', 'g', 'alpha')):
+            return {}
         out = {}
         for part, width in (('r', HIDDEN), ('g', HIDDEN), ('alpha', 1)):
-            key = f'{src}.edit.{part}'
+            key = stem + part
             item = self.header.get(key)
-            if (not isinstance(item, dict) or item.get('dtype') != 'F32' or
-                    not shape_is(item.get('shape'), (width,))):
-                raise ValueError(f'{self.file.name}: missing or invalid F32 edit {key}, expected [{width}]')
+            shape = item.get('shape') if isinstance(item, dict) else None
+            if part == 'r' and isinstance(shape, list) and len(shape) == 2 and type(shape[0]) is int and 1 <= shape[0] <= HIDDEN:
+                expected = (shape[0], HIDDEN)
+            else:
+                expected = (width,)
+            if not isinstance(item, dict) or item.get('dtype') != 'F32' or not shape_is(shape, expected):
+                raise ValueError(f'{self.file.name}: missing or invalid F32 edit {key}, expected {expected}')
+            size = 4 * math.prod(expected)
             offsets = item.get('data_offsets')
             if (not isinstance(offsets, list) or len(offsets) != 2 or
-                    any(type(o) is not int for o in offsets) or offsets[0] < 0 or offsets[1]-offsets[0] != 4*width):
+                    any(type(o) is not int for o in offsets) or offsets[0] < 0 or offsets[1]-offsets[0] != size):
                 raise ValueError(f'{self.file.name}: invalid edit offsets for {key}')
-            out[part] = make_span(self.file, key, self.base + offsets[0], 4*width, self.end)
+            out[part] = make_span(self.file, key, self.base + offsets[0], size, self.end)
         return out
 
 
@@ -220,7 +246,7 @@ def span_of(rank: int, width: int) -> tuple[int, int]:
     return rank * width, (rank + 1) * width
 
 
-def weight_payloads(ranks: list[Rank], edits: Edits) -> Iterator[Payload]:
+def weight_payloads(ranks: list[Rank], edits: Edits | None) -> Iterator[Payload]:
     def plain(dst, src, dtype, shape, *, explicit=False):
         return Payload(dst, (ranks[0].plain(src, dtype, shape, explicit=explicit),))
 
@@ -246,8 +272,8 @@ def weight_payloads(ranks: list[Rank], edits: Edits) -> Iterator[Payload]:
         yield plain(f'{layer}.kn', p+'attn.kv_norm.weight', 'bfloat16', (HEAD_DIM,))
         yield plain(f'{layer}.gate.weight', p+'ffn.gate.weight', 'float16', (EXPERTS, HIDDEN), explicit=True)
         yield plain(f'{layer}.gate.bias', p+'ffn.gate.bias', 'float32', (EXPERTS,), explicit=True)
-        oe = edits.projection(p+'attn.wo_b')
-        se = edits.projection(p+'ffn.shared_experts.w2')
+        oe = edits.projection(p+'attn.wo_b') if edits else {}
+        se = edits.projection(p+'ffn.shared_experts.w2') if edits else {}
         qb_n = HEADS_PER_RANK * HEAD_DIM
         oa_k = qb_n // GROUPS_PER_RANK
         ob_k = GROUPS_PER_RANK * O_LORA
@@ -269,8 +295,8 @@ def weight_payloads(ranks: list[Rank], edits: Edits) -> Iterator[Payload]:
                 yield from linear(f'{dst}.shared.{proj}', rank, p+'ffn.shared_experts.'+proj, k, n, cols, rows)
 
 
-def write_pack(out: Path, max_tokens: int, payloads: list[Payload]) -> int:
-    offset = HEADER.size + len(payloads) * ENTRY.size
+def write_pack(out: Path, max_tokens: int, payloads: list[Payload], edit_id: int | None) -> int:
+    offset = HEADER.size + (EDIT_ID.size if edit_id is not None else 0) + len(payloads) * ENTRY.size
     entries = []
     for payload in payloads:
         offset += -offset % ALIGN
@@ -284,7 +310,9 @@ def write_pack(out: Path, max_tokens: int, payloads: list[Payload]) -> int:
         fd, name = tempfile.mkstemp(dir=out.parent, prefix='.p14-')
         tmp = Path(name)
         with os.fdopen(fd, 'wb') as file:
-            file.write(HEADER.pack(b'TFP14W01', max_tokens, len(entries)))
+            file.write(HEADER.pack(b'TFP14W01' if edit_id is None else b'TFP14W02', max_tokens, len(entries)))
+            if edit_id is not None:
+                file.write(EDIT_ID.pack(edit_id))
             for entry in entries:
                 file.write(ENTRY.pack(*entry))
             for payload, (_, at, _, _, _) in zip(payloads, entries, strict=True):
@@ -298,7 +326,7 @@ def write_pack(out: Path, max_tokens: int, payloads: list[Payload]) -> int:
     return offset
 
 
-def stage(rank_paths: list[Path], rope: Path, edit: Path, max_tokens: int, out: Path) -> None:
+def stage(rank_paths: list[Path], rope: Path, edit: Path | None, max_tokens: int, out: Path) -> None:
     if not 0 < max_tokens <= 1 << 32:  # Signed L14 key-address space.
         raise ValueError('max-tokens must be in 1..2^32')
     rope_paths = [rope/f'rope-compressed-{name}.f32' for name in ('cos', 'sin')]
@@ -314,8 +342,10 @@ def stage(rank_paths: list[Path], rope: Path, edit: Path, max_tokens: int, out: 
             span = make_span(file, name, 0, max_tokens * 32 * 4, os.fstat(file.fileno()).st_size)
             payloads.append(Payload(name, (span,)))
         ranks = [Rank(open_input(path)) for path in rank_paths]
-        payloads.extend(weight_payloads(ranks, Edits(open_input(edit))))
-        size = write_pack(out, max_tokens, payloads)
+        edits = Edits(open_input(edit)) if edit is not None else None
+        payloads.extend(weight_payloads(ranks, edits))
+        edit_id = edits.identity() if edits is not None and edits.needs_binding() else None
+        size = write_pack(out, max_tokens, payloads, edit_id)
     print(f'{out}: {len(payloads)} entries, {size} bytes, max_tokens={max_tokens}')
 
 
@@ -323,7 +353,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--rank', type=Path, nargs=2, required=True, metavar=('RANK0', 'RANK1'))
     parser.add_argument('--rope', type=Path, required=True, metavar='DIR')
-    parser.add_argument('--edit', type=Path, required=True, metavar='PATH')
+    parser.add_argument('--edit', type=Path, metavar='PATH', help='same TF_DS_EDIT file as the ranks (omit for plain)')
     parser.add_argument('--max-tokens', type=int, required=True)
     parser.add_argument('--out', type=Path, required=True, metavar='FILE')
     args = parser.parse_args()
