@@ -1466,6 +1466,11 @@ pub const SharedBufs = struct { g: u64, u: u64, h: u64, y: u64 = 0 }; // y: an e
 /// gate and up through the EXL3 group (1..128 rows) or the prompt GEMM, the activation in fp32 then bf16 (swiglu), a
 /// dense down by the row-invariant GEMV in a window, else hipBLAS; an EXL3 down as gate / up, then its edit (edit.zig).
 pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x: u64, n: usize, b: SharedBufs, out: u64, window: bool) !void {
+    try sharedGateUp(e, ch, sh, x, n, b);
+    try sharedDown(e, ch, sh, n, b, out, window);
+}
+
+pub fn sharedGateUp(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x: u64, n: usize, b: SharedBufs) !void {
     const d = e.c.hidden;
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
@@ -1476,6 +1481,12 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
         try mm(e, ch, sh.w3, x, d, b.u, .fp32, iw);
     }
     try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
+}
+
+pub fn sharedDown(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, n: usize, b: SharedBufs, out: u64, window: bool) !void {
+    const d = e.c.hidden;
+    const iw: usize = sh.w1.n;
+    const dk = e.dk orelse return error.NoDenseKernels;
     if (sh.w2.dense == 0) {
         const ed = sh.edit orelse return error.SharedDownNotEdited;
         if (b.y == 0) return error.NoEditBuffer;

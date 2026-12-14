@@ -817,6 +817,8 @@ pub const Model = struct {
         if (inline_keep) m.bindCuts(try m.arena.take(2 * m.snapBytes()));
         if (m.tail.enabled) try m.tail.reserve(m, a);
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
+        m.rd.enableSharedOverlap(&m.eng);
+        errdefer m.rd.dropSharedSide();
         m.amax = try m.arena.take(round.max_rows * 4);
         // Reserve the pair gather and, for check, the reference output. OFF keeps the stock arena layout.
         if (m.head_argmax != .off) {
@@ -971,6 +973,11 @@ pub const Model = struct {
 
     pub fn close(m: *Model) void {
         m.joinAhead();
+        m.rd.drainSharedSide() catch |err| {
+            // A failed eager join may have left the side stream using the arena independently of the main stream.
+            std.log.err("dsv41: retaining model after failed shared side drain ({t})", .{err});
+            return;
+        };
         const drained = if (m.stream.synchronize()) |_| true else |_| false;
         m.tail.client.close();
         m.zip_trace.flush();
@@ -982,6 +989,7 @@ pub const Model = struct {
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();
         if (m.pgraphs) |*g| g.deinit();
+        m.rd.dropSharedSide();
         if (drained) {
             if (m.r3_aux) |*p| p.module.unload();
             if (m.gu_b2) |*p| p.module.unload();

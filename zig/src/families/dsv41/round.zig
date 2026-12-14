@@ -35,6 +35,33 @@ const two2d = prompt.two2d;
 const Chunk = prompt.Chunk;
 const Caches = prompt.Caches;
 
+const SharedSide = struct {
+    stream: gpu.Stream,
+    fork: gpu.Event,
+    join: gpu.Event,
+    unjoined: bool = false, // eager submissions only; captured work cannot execute until instantiation and replay
+
+    fn init(e: *const Engine) !SharedSide {
+        var stream = try gpu.Stream.init(e.d, true);
+        errdefer stream.deinit();
+        var fork = try gpu.Event.init(e.d, false);
+        errdefer fork.deinit();
+        return .{ .stream = stream, .fork = fork, .join = try gpu.Event.init(e.d, false) };
+    }
+
+    fn joinMain(side: *SharedSide, main: gpu.Stream) !void {
+        try side.join.record(side.stream);
+        try main.wait(side.join);
+        side.unjoined = false;
+    }
+
+    fn drainUnjoined(side: *SharedSide) !void {
+        if (!side.unjoined) return;
+        try side.stream.synchronize();
+        side.unjoined = false;
+    }
+};
+
 /// kernels.ROUND_ROWS (TF_DS_ROUND_ROWS unset: TF_DS_DECODE_ROWS, 16): a round's rows at most.
 pub const max_rows = 48; // the most rows any round-row setting (Engine.round_rows) gives a round
 /// The served round-row bound when TF_DS_ROUND_ROWS is unset (kernels.DECODE_ROWS); the four-node lane serves 48.
@@ -211,6 +238,8 @@ pub const Round = struct {
     sh_u: u64 = 0,
     sh_h: u64 = 0,
     sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [R, D]; zero when no block is edited)
+    shared_overlap: bool = false,
+    shared_side: ?SharedSide = null,
     // this round leaves the shared expert out (skip_file; its sum is then not the model's): bit 0 in the blocks that
     // hold it in the table, bit 1 in the blocks that have it apart (Layer.shared)
     skip_shared: u8 = 0,
@@ -362,6 +391,8 @@ pub const Round = struct {
         rd.sh_u = 0;
         rd.sh_h = 0;
         rd.sh_y = 0;
+        rd.shared_overlap = false;
+        rd.shared_side = null;
         for (w.layers) |lay| {
             const sh = lay.shared orelse continue;
             rd.pick_r = try a.take(R * (e.slots() - 1) * 4);
@@ -459,6 +490,31 @@ pub const Round = struct {
         rd.join = null;
         rd.side = null;
         rd.sink.s = e.s;
+    }
+
+    /// TF_DS_SHARED_OVERLAP=1 (default off): HIP target decode only. Open the side stream lazily, before any capture
+    /// of a round that actually runs a separate shared expert locally.
+    pub fn enableSharedOverlap(rd: *Round, e: *const Engine) void {
+        if (gpu.backend != .hip) return;
+        const v = std.c.getenv("TF_DS_SHARED_OVERLAP") orelse return;
+        if (!std.mem.eql(u8, std.mem.span(v), "1")) return;
+        for (e.w.layers) |lay| if (lay.shared != null and !lay.shared_fused) {
+            rd.shared_overlap = true;
+            return;
+        };
+    }
+
+    pub fn dropSharedSide(rd: *Round) void {
+        if (rd.shared_side) |*side| {
+            side.join.deinit();
+            side.fork.deinit();
+            side.stream.deinit();
+            rd.shared_side = null;
+        }
+    }
+
+    pub fn drainSharedSide(rd: *Round) !void {
+        if (rd.shared_side) |*side| try side.drainUnjoined();
     }
 
     /// The paced L2 prefetch, as the served build's trace shows it: three launches a layer on a stream of its own, each
@@ -848,7 +904,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
 
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
 /// (rowmm_gate), the routing with the shared expert in every row's last slot, the routed experts' decode path.
-fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
+fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, captured: bool) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const R = rd.r;
@@ -882,11 +938,35 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     } else if (lay.shared) |sh| {
         // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
         if (two2d(e) != null) return error.NotPortedYet;
+        const b: prompt.SharedBufs = .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y };
+        const side = if (!skip and r9 == null and rd.shared_side != null) &rd.shared_side.? else null;
+        var forked = false;
+        // On capture failure, close the fork if possible so Graphs.run can end and discard the capture. Never sync a
+        // capturing stream. Eager failures instead drain any unjoined submissions before the scratch can be reused.
+        errdefer if (captured and forked) side.?.joinMain(e.s) catch |err| {
+            std.log.warn("dsv41: shared side capture cleanup failed ({t})", .{err});
+        };
+        if (side) |s| {
+            // The main stream has written x and finished the previous users of gxh/gz and the shared counters.
+            // Routed decode only reads x and writes its own xsd and output. The join also fences gxh/gz reuse.
+            try s.fork.record(e.s);
+            if (!captured) s.unjoined = true;
+            try s.stream.wait(s.fork);
+            forked = true;
+            var se = e.*;
+            se.s = s.stream; // sharedGateUp uses grouped EXL3 and dense swiglu, both taking e.s directly
+            try prompt.sharedGateUp(&se, ch, sh, rd.x, R, b);
+        }
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
         try exl3_experts.decodeWithSweep(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep);
-        if (!skip) try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
+        if (side) |s| {
+            try s.joinMain(e.s);
+            forked = false;
+            // Keep the original accumulating down/edit: a zeroed temporary plus an extra add can change signed zero.
+            try prompt.sharedDown(e, ch, sh, R, b, rd.moeOut(e), true);
+        } else if (!skip) try prompt.sharedExpert(e, ch, sh, rd.x, R, b, rd.moeOut(e), true);
     } else if (two2d(e)) |tw| {
         // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
         try exl3_experts2d.decodeGateUp(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
@@ -1048,7 +1128,7 @@ pub const Graphs = struct {
         if (g.cap != 0) while (g.map.count() >= g.cap) try g.drop(e);
         const start = cy.*;
         try gpu.graph.beginCapture(e.s, .thread_local);
-        stretch(e, rd, ch, cs, rings, cy, li, end, null) catch |err| {
+        stretch(e, rd, ch, cs, rings, cy, li, end, null, true) catch |err| {
             if (gpu.graph.endCapture(e.s)) |got| {
                 var x = got;
                 x.deinit();
@@ -1149,6 +1229,11 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.kk = 0;
     // TF_DS_R9700_PROBE (a measurement): this rank leaves the shared expert out of the round while the file exists
     rd.skip_shared = if (force_skip or r9700.active()) 3 else skipMode(); // (Tier S: no rank runs the shared expert in a round)
+    try rd.drainSharedSide(); // also refuses reuse if an earlier error left the side stream unjoined
+    if (rd.shared_overlap and rd.skip_shared & 2 == 0 and rd.shared_side == null) rd.shared_side = try SharedSide.init(e);
+    errdefer rd.drainSharedSide() catch |err| {
+        std.log.warn("dsv41: shared side drain failed ({t})", .{err});
+    };
     try setGlue(e, rd, rows);
     var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
     // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
@@ -1180,7 +1265,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
             const graced = if (r9700.active()) (if (e.r9) |r| r.grace.on else false) else false;
             try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .skip_shared = rd.skip_shared, .head = head, .grace = graced }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
-            try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
+            try stretch(e, rd, ch, cs, rings, &cy, li, end, probe, false);
             if (graphs) |g| g.eager += 1;
         }
         try rd.clock(e, Round.clock_tail);
@@ -1197,7 +1282,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
 
 /// Layers li .. end of a round (the first stretch starts with the rows' streams, the last ends with the head), from
 /// what the stretch before left (cy), which it updates. No host step: the Engram rows are in rd.e_in already.
-fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize, probe: ?Probe) !void {
+fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize, probe: ?Probe, captured: bool) !void {
     const c = e.c;
     const w = e.w;
     const t = e.t;
@@ -1257,7 +1342,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
-        try moe(e, rd, ch, l);
+        try moe(e, rd, ch, l, captured);
         try rd.mark(e, .moe);
         try Probe.check(probe, .moe_out, l, rd.moeOut(e));
         try Probe.check(probe, .route_in, l, rd.gl);
