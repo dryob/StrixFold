@@ -1,0 +1,57 @@
+name: Linux host checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Read the Zig version pin
+        id: zig-version
+        run: printf 'version=%s\n' "$(< .zig-version)" >> "$GITHUB_OUTPUT"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.zig-version.outputs.version }}
+          use-cache: false
+      - name: Python checks
+        # Vision HTTP cases skip unless the external tokenizer fixture is supplied.
+        run: python3 -m unittest discover -s tools/dsv41-hip -p 'test_*.py' -v
+      - name: Launcher checks
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for test in tools/dsv41-hip/test_*.sh tools/dsv41-hip/tier-s/test_*.sh; do
+            printf '\n==> %s\n' "$test"
+            bash "$test"
+          done
+      - name: Tier S helper slab checks
+        if: ${{ hashFiles('tools/dsv41-hip/tier-s/helper/test_slab.cpp') != '' }}
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror tools/dsv41-hip/tier-s/helper/test_slab.cpp -o "$RUNNER_TEMP/test_slab"
+          "$RUNNER_TEMP/test_slab"
+      - name: Zig host unit tests
+        # The full test target hits the CUDA facade; test-dsv41-hip-host builds HIP objects.
+        run: |
+          zig build test-server --summary all
+          zig test -lc zig/src/core/lanes/lanes.zig
+          zig test -lc --dep core -Mroot=zig/src/families/dsv41/cpu.zig \
+            --dep tokenizer -Mcore=zig/src/core/root.zig \
+            -Mtokenizer=zig/src/core/tokenizer/tokenizer.zig
+          # Tier S host state tests use the repo ABI, not ROCm headers or libraries.
+          zig translate-c zig/kernels/hip/dsv41/abi.h > "$RUNNER_TEMP/dsv41_abi.zig"
+          zig test -lc --dep gpu -Mroot=zig/src/families/dsv41/r9700.zig \
+            --dep dsv41_abi -Mgpu=zig/src/gpu/hip_facade.zig \
+            "-Mdsv41_abi=$RUNNER_TEMP/dsv41_abi.zig"
