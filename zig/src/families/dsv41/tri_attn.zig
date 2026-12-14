@@ -72,6 +72,7 @@ pub const Attn = struct {
     one_split: bool = false,
     /// Only round.attention is a target decode/verify producer; prompt fill can also use eight splits.
     target_decode: bool = false,
+    prompt_fill: bool = false,
 };
 
 /// sparse_attn: q -> out (o [R, H, HD]); window keys from wsrc, compressed keys comp[idx[r, j]].
@@ -112,6 +113,7 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
         // aux.sparse_attn: the same keys (and picks list) in one pass, or the same split partials for the merge below
         const flags = @as(i32, @intFromBool(a.ring)) | @as(i32, @intFromBool(has)) << 1 | @as(i32, @intFromBool(pack)) << 2 |
             @as(i32, @intFromBool(final)) << 3 | @as(i32, @intFromBool(based)) << 4;
+        const grid = [3]u32{ u(a.rows), 1, u(sp) };
         const call: tri_aux.AttnArgs = .{
             .q = a.q, .wsrc = a.wsrc, .wlo = a.wlo, .comp = codes, .csc = csc, .idx = if (has) a.idx else a.pos, .pos = a.pos,
             .pm = pp.pm, .pl = pp.pl, .po = pp.po, .sink = a.sink, .out = a.out, .rbase = rbase, .cbase = cbase,
@@ -120,7 +122,11 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
         };
         const selected = a.target_decode and t.log == null and
             try @import("strix_decode_attn.zig").Plugin.tryRun(t.strix_decode_attn, t.stream, call);
-        if (!selected) try t.runHip("aux.sparse_attn", hip.?, .{ u(a.rows), 1, u(sp) }, call);
+        if (!selected) {
+            if (a.prompt_fill and t.log == null and t.r3_aux != null) {
+                try t.r3_aux.?.submit(t.stream, grid, call);
+            } else try t.runHip("aux.sparse_attn", hip.?, grid, call);
+        }
     } else try t.run("_sparse_attn_part", .{ u(a.rows), u(groups), u(sp) }, &.{
         p("Q", "*bf16", a.q),              p("WSRC", "*bf16", a.wsrc),                  p("WLO", "*i64", a.wlo),    p("COMP", ct, codes),
         p("CSC", ct, csc),                 p("IDX", "*i64", if (has) a.idx else a.pos), p("POS", "*i64", a.pos),    p("PM", pt, pp.pm),

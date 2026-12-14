@@ -1123,6 +1123,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         }
     }
     try tri_attn.sparseAttn(e.t, .{
+        .prompt_fill = true,
         .q = ch.q,
         .out = ch.o,
         .rows = n,

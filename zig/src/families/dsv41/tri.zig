@@ -20,6 +20,7 @@ pub const Tri = struct {
     aux: ?*const tri_aux.Aux = null,
     /// Model-local and immutable across target graph capture/replay.
     strix_decode_attn: ?*@import("strix_decode_attn.zig").Plugin = null,
+    r3_aux: ?*const @import("r3_aux.zig").Plugin = null,
 
     pub fn run(t: Tri, name: []const u8, grid: [3]u32, args: []const aot.Arg, consts: []const aot.Const) !void {
         if (t.log) |l| return l.add(name, grid, args, consts);

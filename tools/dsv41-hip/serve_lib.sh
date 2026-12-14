@@ -278,6 +278,9 @@ serve_env() {
   [ "${COPY_PROPOSER_FIXES:-0}" = 1 ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_COPY_PROPOSER_FIXES=1)
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   case ${HEAD_ARGMAX:-} in 1|check) SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX");; esac
+  if [[ ${TF_DS_R3_AUX:-} == 1 ]]; then
+    SERVE_ENV+=(TF_DS_R3_AUX=1 "TF_DS_R3_AUX_MODULE=${TF_DS_R3_AUX_MODULE:-}")
+  fi
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi

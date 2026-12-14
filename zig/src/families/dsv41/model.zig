@@ -300,6 +300,7 @@ pub const Model = struct {
     aux_which: tri_aux.Which = tri_aux.Which.triton, // HIP: TF_DS_AUX, which Triton launches take w-tri's HIP kernels
     aux: tri_aux.Aux = .{}, // their kernels (Engine.t.aux)
     prompt_aux: tri_aux.Aux = .{},
+    r3_aux: ?@import("r3_aux.zig").Plugin = null,
     dk: ?dense.Kernels = null, // HIP: dense.hip's kernels, when the kit has them (Engine.dk)
     r9: ?r9700.R9700 = null, // HIP rank 0 with TF_DS_R9700=shared (Engine.r9)
     r9_want: bool = false, // rank 0 with TF_DS_R9700=shared: an offloaded round needs r9
@@ -938,6 +939,12 @@ pub const Model = struct {
         m.ids64 = try a.alloc(i64, exec_rows);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+        m.r3_aux = null;
+        if (gpu.backend == .hip and (m.prompt_aux.attn != null)) {
+            m.r3_aux = try @import("r3_aux.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch);
+            m.eng.t.r3_aux = if (m.r3_aux) |*plugin| plugin else null;
+        }
+        errdefer if (m.r3_aux) |*p| p.module.unload();
         m.gu_b2 = null;
         m.decode_sweep = null;
         m.decode_attn = null;
@@ -976,11 +983,12 @@ pub const Model = struct {
         if (m.graphs) |*g| g.deinit();
         if (m.pgraphs) |*g| g.deinit();
         if (drained) {
+            if (m.r3_aux) |*p| p.module.unload();
             if (m.gu_b2) |*p| p.module.unload();
             if (m.decode_sweep) |*p| p.module.unload();
             if (m.decode_attn) |*p| p.module.unload();
             if (m.dense_verify) |*p| p.module.unload();
-        } else if (m.gu_b2 != null or m.decode_sweep != null or m.decode_attn != null or m.dense_verify != null) {
+        } else if (m.r3_aux != null or m.gu_b2 != null or m.decode_sweep != null or m.decode_attn != null or m.dense_verify != null) {
             std.log.warn("dsv41: retaining external modules after failed stream drain", .{});
         }
         if (m.timer) |t| {
