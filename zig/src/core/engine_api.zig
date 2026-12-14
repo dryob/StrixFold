@@ -135,6 +135,8 @@ pub const Info = struct {
     fill_slice_ns: u64 = 0,
     /// A prompt with at most this many tokens to read, no images, reads whole between a paused pass's slices (0: none).
     fill_cut_in: u32 = 0,
+    /// The backend and its peers agreed to merge fresh short text pairs.
+    prompt_batch: bool = false,
     /// Maximum whole, serial cut-ins per pause (1: the original single cut-in).
     cutin_group_max: u32 = 1,
     /// Decode rounds per active stream between prompt slices, capped at eight (0: the original single round).

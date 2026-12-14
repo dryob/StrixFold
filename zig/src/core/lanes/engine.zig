@@ -96,6 +96,19 @@ pub const Engine = struct {
         return true;
     }
 
+    /// A declined pair leaves both untouched. Once prefilled, each stream enters independently (including cancellation).
+    pub fn fillPair(e: *Engine, a: *Stream, b: *Stream) !?[2]?anyerror {
+        if (a.isCancelled() or b.isCancelled()) return null;
+        _ = e.arena.reset(.retain_capacity);
+        for ([_]*Stream{ a, b }) |s| try trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) });
+        if (!try e.backend.vtable.prefill_pair.?(e.backend.ptr, a, b)) return null;
+        var results: [2]?anyerror = @splat(null);
+        for ([_]*Stream{ a, b }, &results) |s, *result| e.enter(s) catch |err| {
+            result.* = err;
+        };
+        return results;
+    }
+
     /// A stream whose prompt is in takes its first token and joins the rounds.
     fn enter(e: *Engine, s: *Stream) !void {
         if (s.isCancelled()) { // cancelled in its last chunk: no first token

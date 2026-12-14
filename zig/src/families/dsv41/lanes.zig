@@ -173,7 +173,7 @@ fn topTwo(row: []const f32) [2]struct { u32, f32 } {
 pub var logits_dump: ?[]const u8 = null;
 
 /// Rank 0's primitives to rank 1 (kind u8, step u64, fields little-endian); 10-15 are sf-disk's, sent with " disk=1".
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19, plain = 20, offload_off = 21, offload_on = 22, tail_prefix = 23, tail_install = 24, tail_rewind = 25 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19, plain = 20, offload_off = 21, offload_on = 22, tail_prefix = 23, tail_install = 24, tail_rewind = 25, fill_merged = 26 };
 
 /// A frame being written.
 pub const Wire = struct {
@@ -960,9 +960,14 @@ pub const Lanes = struct {
     }
 
     pub fn backend(self: *Lanes) be.Backend {
-        return .{ .ptr = self, .vtable = &.{
+        return .{ .ptr = self, .vtable = if (self.m.prompt_batch) backendVTable(true) else backendVTable(false) };
+    }
+
+    fn backendVTable(comptime pair: bool) *const be.Backend.VTable {
+        return &.{
             .prefill = prefillFn,
             .prefill_slice = prefillSliceFn,
+            .prefill_pair = if (pair) prefillPairFn else null,
             .first = firstFn,
             .queue = queueFn,
             .read = readFn,
@@ -972,7 +977,7 @@ pub const Lanes = struct {
             .probabilities = probabilitiesFn,
             .no_drafts = noDraftsFn,
             .release = releaseFn,
-        } };
+        };
     }
 
     fn adaptiveCopyRows(self: *const Lanes) usize {
@@ -1057,6 +1062,87 @@ pub const Lanes = struct {
         };
     }
 
+    fn prefillPairFn(ptr: *anyopaque, a: *lanes.Stream, b: *lanes.Stream) anyerror!bool {
+        return of(ptr).prefillPair(a, b) catch |err| {
+            ended(err);
+            return err;
+        };
+    }
+
+    /// Two fresh text prompts have no disk block or kept chunk boundary. Reserve both lanes before sending anything.
+    fn prefillPair(self: *Lanes, a: *lanes.Stream, b: *lanes.Stream) !bool {
+        const m = self.m;
+        const gpa = self.gpa;
+        const n = a.prompt_len;
+        if (!m.prompt_batch or n == 0 or n > @min(8, m.cfg.window) or b.prompt_len != n or n * 2 > m.ch.cap or self.held != null) return false;
+        if (self.fill) |f| if (!f.paused) return false;
+        const jobs = [_]*lanes.Stream{ a, b };
+        var taken: [max_streams][2]usize = undefined;
+        var nt: usize = 0;
+        var it = self.streams.valueIterator();
+        while (it.next()) |l| : (nt += 1) taken[nt] = .{ l.base, l.end };
+        var used = self.used;
+        var both: [2]Lane = undefined;
+        var kept: std.ArrayList([3]usize) = .empty;
+        defer kept.deinit(gpa);
+        for (self.snaps.items) |sn| if (!sn.stale) try kept.append(gpa, .{ sn.base, sn.at, sn.end });
+        for (jobs, &both) |s, *l| {
+            if (s.images.len != 0 or s.reuse.at != 0 or s.reuse.saved != null or self.streams.contains(s)) return false;
+            for (s.prompt()) |id| if (id >= m.cfg.vocab or id > std.math.maxInt(i32) or m.cfg.image_token == id) return false;
+            if (n + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return false;
+            const size = std.mem.alignForward(usize, n + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
+            const slot = std.mem.indexOfScalar(bool, used[0..m.streams], false) orelse return false;
+            used[slot] = true;
+            // Unlike serial placement, a speculative pair never evicts a snapshot just to find that it won't fit.
+            const base = try placeSoft(gpa, taken[0..nt], kept.items, size, m.pool_cap) orelse return false;
+            taken[nt] = .{ base, base + size };
+            nt += 1;
+            l.* = .{ .slot = slot, .base = base, .end = base + size };
+        }
+        var placed: usize = 0;
+        errdefer for (jobs[0..placed], both[0..placed]) |s, l| {
+            releaseFn(self, s);
+            self.seqs[l.slot].clearRetainingCapacity();
+        };
+        for (jobs, &both) |s, *l| {
+            const seq = &self.seqs[l.slot];
+            try seq.resize(gpa, n);
+            for (seq.items, s.prompt()) |*q, id| q.* = @intCast(id);
+            l.grammar = try self.constraint(s);
+            errdefer if (l.grammar) |c| c.deinit();
+            if (m.graphs) |*g| l.tel.graphs0 = .{ g.captured, g.replayed, g.eager };
+            try self.streams.put(gpa, s, l.*);
+            self.used[l.slot] = true;
+            placed += 1;
+        }
+        if (self.fill != null) try self.setAside(a);
+        defer self.unhold();
+        if (try self.begin(.fill_merged)) {
+            for (both) |l| {
+                try self.wire.int(gpa, u32, @intCast(l.slot));
+                try self.wire.int(gpa, u64, l.base);
+                try self.wire.ids(gpa, self.seqs[l.slot].items);
+            }
+            try self.flush();
+        }
+        if (self.held) |*f| f.away = true;
+        defer {
+            m.joinAhead();
+            m.fill_seq = &.{};
+        }
+        const la, const lb = both;
+        for (both) |l| self.staleOver(l.base, l.end, null);
+        std.log.info("lanes: rank 0 merged prompt pass: {d}+{d} tokens, slots {d}/{d}, extents {d}/{d}", .{ n, n, la.slot, lb.slot, la.base, lb.base });
+        m.fillMerged(self.seqs[la.slot].items, self.seqs[lb.slot].items, la.slot, la.base, lb.slot, lb.base) catch |err| {
+            std.log.err("lanes: merged prompt pass: {s}", .{@errorName(err)});
+            return error.OutOfStep;
+        };
+        // The two reads may share a host buffer: draw A before fetching B.
+        try self.setFirst(a, try m.promptLogitsHostAt(m.ch.head_b));
+        try self.setFirst(b, try m.promptLogitsHost());
+        return true;
+    }
+
     fn prefillSlice(self: *Lanes, s: *lanes.Stream, budget_ns: u64) !bool {
         const t0 = self.m.now();
         if (self.m.coll.timer) |t| t.in_pass = true; // TF_DS_COLL_TIME: this slice's collectives are the pass's
@@ -1115,19 +1201,8 @@ pub const Lanes = struct {
             if (old.value.grammar) |c| c.deinit();
         }
         const slot = std.mem.indexOfScalar(bool, self.used[0..self.m.streams], false) orelse return error.NoFreeSlot;
-        // a reply with a structure draws within its grammar (the server refused any the compiler does not take)
-        var constraint: ?*grammar.Constraint = null;
-        if (s.structure) |spec| {
-            var diag: grammar.Diag = .{};
-            constraint = grammar.Constraint.init(gpa, self.vocab orelse return error.NoStructures, spec, s.eos, &diag) catch |e| switch (e) {
-                error.Unsupported => {
-                    std.log.err("structured output: {s}", .{diag.text()});
-                    return error.BadStructure;
-                },
-                else => return e,
-            };
-        }
-        errdefer if (constraint) |c| c.deinit();
+        const rule = try self.constraint(s);
+        errdefer if (rule) |c| c.deinit();
         var taken: [max_streams][2]usize = undefined;
         var nt: usize = 0;
         var it = self.streams.valueIterator();
@@ -1196,7 +1271,7 @@ pub const Lanes = struct {
         }
         var tel: Telemetry = .{};
         if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager };
-        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = constraint, .tel = tel });
+        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = rule, .tel = tel });
         self.used[slot] = true;
         errdefer {
             _ = self.streams.remove(s);
@@ -1279,6 +1354,19 @@ pub const Lanes = struct {
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
         self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .keep = model.keepEnd(len, replay), .start = start, .keyed = keyed, .cut = cut, .spans = own };
+    }
+
+    /// A reply with a structure draws within its grammar.
+    fn constraint(self: *const Lanes, s: *const lanes.Stream) !?*grammar.Constraint {
+        const spec = s.structure orelse return null;
+        var diag: grammar.Diag = .{};
+        return grammar.Constraint.init(self.gpa, self.vocab orelse return error.NoStructures, spec, s.eos, &diag) catch |e| switch (e) {
+            error.Unsupported => {
+                std.log.err("structured output: {s}", .{diag.text()});
+                return error.BadStructure;
+            },
+            else => return e,
+        };
     }
 
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
@@ -1368,6 +1456,14 @@ pub const Lanes = struct {
             if (logits_sha) std.debug.print("{{\"prompt_logits\": \"{s}\", \"sha256\": \"{s}\", \"rows\": {d}}}\n", .{ s.id, hex, len });
             if (logits_dump) |dir| try dumpLogits(m.io, dir, s.id, len, m.cfg.vocab, logits, &hex);
         }
+        try self.setFirst(s, logits);
+        self.closeFill();
+        return true;
+    }
+
+    fn setFirst(self: *Lanes, s: *lanes.Stream, logits: []const f32) !void {
+        const m = self.m;
+        const len = s.prompt_len;
         const l = self.streams.getPtr(s).?;
         l.seq = self.next_seq;
         self.next_seq += 1;
@@ -1382,8 +1478,6 @@ pub const Lanes = struct {
             break :blk try drawAllowed(c, logits, len, s.sampling);
         } else try draw(logits, len, s.sampling);
         l.first = self.take(token);
-        self.closeFill();
-        return true;
     }
 
     fn tailPrefix(self: *Lanes, f: *Fill, t0: u64, budget: u64) !void {
@@ -2328,7 +2422,7 @@ fn inPass(kind: Kind) bool {
     return switch (kind) {
         .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume, .tail_prefix, .tail_install, .tail_rewind => true,
         .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows => true, // (sf-disk's, sent within a pass)
-        .fill_begin, .verify, .redo, .plain, .offload_off, .offload_on, .pass, .done, .disk_sync, .fill_end => false,
+        .fill_begin, .fill_merged, .verify, .redo, .plain, .offload_off, .offload_on, .pass, .done, .disk_sync, .fill_end => false,
     };
 }
 
@@ -2345,10 +2439,11 @@ const Passes = struct {
 
     /// What `kind` ends before it runs: the pass in progress, and sf-disk's pass (a pass set aside keeps its own).
     fn ends(p: *Passes, kind: Kind) struct { pass: bool, disk: bool } {
-        if (kind == .fill_begin and p.paused) p.aside = true;
+        const starts = kind == .fill_begin or kind == .fill_merged;
+        if (starts and p.paused) p.aside = true;
         if (!endsPass(kind, p.paused)) return .{ .pass = false, .disk = false };
         p.paused = false;
-        const stays = p.aside and (kind == .fill_begin or kind == .verify or kind == .redo or kind == .plain or kind == .offload_off or kind == .offload_on or kind == .pass);
+        const stays = p.aside and (starts or kind == .verify or kind == .redo or kind == .plain or kind == .offload_off or kind == .offload_on or kind == .pass);
         p.aside = stays;
         return .{ .pass = true, .disk = !stays };
     }
@@ -2401,10 +2496,10 @@ fn followView(m: *Model, seqs: *const [max_streams]std.ArrayList(i32), slot: usi
 const AsideSpans = struct {
     spans: std.ArrayList(Span) = .empty,
 
-    /// After followPassEnd: the fill_begin that sets a paused pass aside keeps its spans; a pass that ended drops them.
+    /// After followPassEnd: the cut-in that sets a paused pass aside keeps its spans; a pass that ended drops them.
     fn keep(a: *AsideSpans, gpa: std.mem.Allocator, m: *const Model, kind: Kind, was_aside: bool, passes: *const Passes) !void {
         if (!passes.aside) return a.spans.clearRetainingCapacity();
-        if (kind != .fill_begin or was_aside) return;
+        if ((kind != .fill_begin and kind != .fill_merged) or was_aside) return;
         a.spans.clearRetainingCapacity();
         try a.spans.appendSlice(gpa, m.spans.items);
     }
@@ -2806,8 +2901,10 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             23 => .tail_prefix,
             24 => .tail_install,
             25 => .tail_rewind,
+            26 => .fill_merged,
             else => return error.BadFrame,
         };
+        if (kind == .fill_merged and !m.prompt_batch) return error.OutOfStep;
         if (try r.int(u64) != step) return error.OutOfStep;
         step += 1;
         // a chunk's read-ahead of the next is done before anything that ends the prompt pass (its ids may change)
@@ -2821,6 +2918,30 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 dropImageRows(gpa, &img_rows, img_keep);
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
+            },
+            .fill_merged => {
+                var slots: [2]usize = undefined;
+                var bases: [2]usize = undefined;
+                for (&slots, &bases, 0..) |*s, *b, i| {
+                    s.* = try r.int(u32);
+                    b.* = std.math.cast(usize, try r.int(u64)) orelse return error.BadFrame;
+                    if (s.* >= m.streams or (i == 1 and slots[0] == s.*)) return error.BadSlot;
+                    if (b.* % model.chunk_rows != 0 or b.* >= m.pool_cap or (i == 1 and bases[0] == b.*)) return error.BadFrame;
+                    try r.ids(gpa, &seqs[s.*]);
+                    const ids = seqs[s.*].items;
+                    if (ids.len == 0 or ids.len > 8 or ids.len > m.pool_cap - b.* or
+                        (i == 1 and seqs[slots[0]].items.len != ids.len)) return error.BadFrame;
+                    for (ids) |id| if (id < 0 or @as(u32, @intCast(id)) >= m.cfg.vocab or m.cfg.image_token == @as(u32, @intCast(id))) return error.BadFrame;
+                }
+                try r.end();
+                dropImageRows(gpa, &img_rows, img_keep);
+                slot = slots[0];
+                m.fillMerged(seqs[slots[0]].items, seqs[slots[1]].items, slots[0], bases[0], slots[1], bases[1]) catch |err| {
+                    std.log.err("lanes: follower merged prompt pass: {s}", .{@errorName(err)});
+                    return error.OutOfStep;
+                };
+                m.joinAhead();
+                m.fill_seq = &.{};
             },
             .tail_prefix => {
                 const f = try ChunkFrame.read(&r);
