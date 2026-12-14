@@ -9,9 +9,9 @@ import torch as t
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tri'))
 import refs
-from tail import Tail, Pipeline, BF, quant
+from tail import Tail, Pipeline, BF, quant, edit as apply_edit
 from gfx import PF, Hot, Finish, Attn, Gate
-from replay import Rank
+from replay import Rank, read_edits
 
 
 def main():
@@ -22,17 +22,17 @@ def main():
         return t.randn(*s)*.12
     def hc():
         return rand(24,4*d), rand(3), rand(24), t.ones(d)
-    def edit():
-        return rand(d), 1+rand(d), .5
-    def rank():
+    def edit(k):
+        return None if not k else (rand(d) if k == 1 else rand(k,d), 1+rand(d), .5)
+    def rank(k, sk):
         return dict(qb=rand(2*hd,r),sink=rand(2),oa=[rand(r,hd) for _ in range(2)],
-                    ob=rand(d,2*r),oe=edit(),experts=(rand(8,r,d),rand(8,r,d),rand(8,d,r)),
-                    shared=(rand(r,d),rand(r,d),rand(d,r)),se=edit())
+                    ob=rand(d,2*r),oe=edit(k),experts=(rand(8,r,d),rand(8,r,d),rand(8,d,r)),
+                    shared=(rand(r,d),rand(r,d),rand(d,r)),se=edit(sk))
     ang = rand(n*4,8)
     w: dict = dict(cos=ang.cos(),sin=ang.sin())
     for i in (18,19):
         w[i] = dict(am=hc(),fm=hc(),qa=rand(r,d),qn=t.ones(r),kv=rand(hd,d),kn=t.ones(hd),
-                    gate=(rand(8,d).half(),rand(8)),ranks=[rank(),rank()])
+                    gate=(rand(8,d).half(),rand(8)),ranks=[rank(2, 0 if i == 18 else 1) for _ in range(2)])
     w[20] = dict(am=hc(),comp=rand(hd,d),norm=t.ones(hd),idx=rand(32,hd),inorm=t.ones(32))
     halves = []
     diffs = 0
@@ -75,6 +75,27 @@ def main():
         ww,su,sv,k2=rr.linear('layers.18.x')
         rr.f.close()
         assert t.equal(ww.flatten(),tr.flatten()) and (su.numel(),sv.numel(),k2)==(16,128,8)
+        d = 5120
+        basis = t.zeros(2, d)
+        basis[0, :2] = t.tensor([1., 2.])
+        basis[1, :2] = t.tensor([3., 4.])
+        gain, alpha = t.full((d,), 2.), t.tensor([0.25])
+        stem = 'layers.18.attn.wo_b.edit.'
+        data, entries = bytearray(), {}
+        for key, value in zip(('r', 'g', 'alpha'), (basis, gain, alpha), strict=True):
+            raw = value.numpy().tobytes()
+            entries[stem+key] = dict(dtype='F32', shape=list(value.shape), data_offsets=[len(data), len(data)+len(raw)])
+            data.extend(raw)
+        header = json.dumps(entries).encode()
+        f.write_bytes(struct.pack('<Q', len(header)) + header + data)
+        parts = read_edits(f, 'cpu')
+        y = t.zeros(2, d)
+        y[:, :2] = t.tensor([[1., 2.], [-1., 1.]])
+        want = gain * (y - alpha * ((y @ basis.T) @ basis))
+        assert t.equal(apply_edit(y, tuple(parts[stem+k] for k in ('r', 'g', 'alpha'))), want)
+        assert apply_edit(y, None) is y
+        assert t.equal(apply_edit(y, (basis[:1], gain, alpha)), apply_edit(y, (basis[0], gain, alpha)))
+    print('rank-k replay edit: original-row formula, rank-1 compatibility and absent edit passed')
     sizes=[ctypes.sizeof(c) for c in [PF,Hot,Finish,Attn,Gate]]
     print('ABI:',sizes)
     assert sizes==[232,96,104,152,40]

@@ -86,8 +86,17 @@ def swiglu(a, b):
 
 
 def edit(y, params):
+    if params is None:
+        return y
     r, g, alpha = params
-    return g*(y-alpha*(y*r).sum(1,keepdim=True)*r)
+    if r.ndim == 1 or r.shape[0] == 1:
+        r = r.reshape(-1)
+        return g*(y-alpha*(y*r).sum(1,keepdim=True)*r)
+    dots = (y @ r.T) * alpha
+    v = y
+    for k in range(r.shape[0]):
+        v = t.addcmul(v, -dots[:, k:k+1], r[k])
+    return g*v
 
 
 class Tail:

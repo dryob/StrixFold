@@ -72,6 +72,26 @@ class Rank:
         return args, sorted(set(sizes[0])), sorted(set(sizes[2]))
 
 
+def read_edits(path, device):
+    edits = {}
+    with path.open('rb') as f:
+        size, = struct.unpack('<Q', f.read(8))
+        header = json.loads(f.read(size))
+        for key, entry in header.items():
+            if not key.startswith(('layers.18.', 'layers.19.')):
+                continue
+            shape = entry['shape']
+            lo, hi = entry['data_offsets']
+            if entry['dtype'] != 'F32' or lo < 0 or hi <= lo:
+                raise ValueError(f'{key}: invalid edit tensor')
+            f.seek(8+size+lo)
+            raw = bytearray(hi-lo)
+            if f.readinto(raw) != len(raw):
+                raise EOFError(key)
+            edits[key] = t.frombuffer(raw, dtype=t.float32).reshape(shape).to(device)
+    return edits
+
+
 def weights(args, rows, device):
     ranks = [Rank(f, device) for f in args.rank]
     a = ranks[0]
@@ -79,22 +99,21 @@ def weights(args, rows, device):
     for name in ('cos','sin'):
         table = np.fromfile(args.rope/f'rope-compressed-{name}.f32', dtype='<f4', count=rows*32)
         out[name] = t.from_numpy(table.reshape(rows,32)).to(device)
-    with args.edit.open('rb') as f:
-        size, = struct.unpack('<Q', f.read(8))
-        header = json.loads(f.read(size))
-        edits = {}
-        for key, entry in header.items():
-            if key.startswith(('layers.18.', 'layers.19.')):
-                l, r = entry['data_offsets']
-                f.seek(8+size+l)
-                edits[key] = t.frombuffer(bytearray(f.read(r-l)), dtype=t.float32).to(device)
+    edits = read_edits(args.edit, device) if args.edit else {}
     for li in (18,19,20):
         p = f'layers.{li}.'
         def hc(name):
             return (*[a.plain(p+'hc_'+name+'_'+k,'torch.float32') for k in ('fn','scale','base')],
                     a.plain(p+name+'_norm.weight'))
         def edit(name):
-            return tuple(edits[p+name+'.edit.'+k] for k in ('r','g','alpha'))
+            parts = tuple(edits.get(p+name+'.edit.'+k) for k in ('r','g','alpha'))
+            if all(part is None for part in parts):
+                return None
+            basis, gain, alpha = parts
+            if (basis is None or gain is None or alpha is None or gain.shape != (5120,) or alpha.shape != (1,) or
+                    not (basis.shape == (5120,) or basis.ndim == 2 and 1 <= basis.shape[0] <= 5120 and basis.shape[1] == 5120)):
+                raise ValueError(f'{p}{name}: incomplete or malformed edit')
+            return basis, gain, alpha
         l = out[li] = dict(am=hc('attn'))
         if li == 20:
             l.update(comp=a.linear(p+'attn.compressor.wkv'), norm=a.plain(p+'attn.compressor.norm.weight'),
@@ -145,8 +164,9 @@ def compare(path, result):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    for k in ('modules','capture','rope','edit'):
+    for k in ('modules','capture','rope'):
         ap.add_argument('--'+k,type=pathlib.Path,required=True)
+    ap.add_argument('--edit', type=pathlib.Path)
     ap.add_argument('--rank',type=pathlib.Path,nargs=2,required=True)
     args = ap.parse_args()
     if not t.version.hip or t.cuda.device_count()!=1 or t.cuda.get_device_properties(0).gcnArchName.split(':')[0]!='gfx1201':
