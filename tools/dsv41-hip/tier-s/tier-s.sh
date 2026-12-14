@@ -70,6 +70,31 @@ degrade() { # WHY: the helper goes and stays away until a recycle or the next bo
   systemctl stop "$hu" 2>/dev/null
 }
 
+# Guard and recycle hold the same lock while reading/updating this position.
+# Keep it across guard restarts, but not host boots (/run). Use a time origin only
+# until there is a cursor; cursors distinguish entries within the same second.
+save_position() {
+  printf '%s\n' "$1" > "$RUN/guard-position.new" && mv -f "$RUN/guard-position.new" "$RUN/guard-position"
+}
+journal_position() {
+  local last=${1##*$'\n'}
+  case "$last" in
+    '-- cursor: '*) printf '%s\n' "--after-cursor=${last#-- cursor: }";;
+    *) return 1;;
+  esac
+}
+poll_kernel() {
+  local position batch next hit
+  position=$(cat "$RUN/guard-position") || return 1
+  batch=$(journalctl -k -b --no-pager --show-cursor "$position") || return 1
+  hit=$(grep -E -i "$alert" <<< "$batch" | tail -1)
+  if [ -n "$hit" ] && [ ! -e "$RUN/degraded" ]; then
+    echo "$(date '+%F %T') $hit" >> "$LOG/KERNEL-ALERT"
+    degrade "kernel: ${hit:0:160}"
+  fi
+  if next=$(journal_position "$batch"); then save_position "$next"; fi
+}
+
 STATE=/var/lib/tier-s
 SETTLE=${TIER_S_SETTLE:-780}      # s since the card was last in use before an attach is tried
 mkdir -p "$STATE"
@@ -156,8 +181,11 @@ case "${1:-status}" in
 
   guard)
     say "guard: up (mode $(mode), card $(gpu || true))"
-    since=$(date +%s); n=0; upsn=0
+    origin=$(date +%s.%6N); n=0; upsn=0
+    exec 9>> "$RUN/guard.lock" || exit 1
     while :; do
+      flock -n 9 || { sleep 20; continue; }
+      if [ ! -s "$RUN/guard-position" ]; then save_position "--since=@$origin" || exit 1; fi
       g=$(gpu)
       if [ -n "$g" ]; then
         f=/sys/bus/pci/devices/$g/power_dpm_force_performance_level
@@ -165,8 +193,7 @@ case "${1:-status}" in
         # (power=auto, or a power-save test flag /run/tier-s/powersave-test: the level is left alone)
         [ -n "$l" ] && mark_use
         if [ -n "$l" ] && [ "$l" != profile_peak ] && [ ! -e "$RUN/powersave-test" ] && [ "$(power)" = peak ]; then echo profile_peak > "$f"; say "guard: LEVEL was '$l', written again -> $(cat "$f" 2>/dev/null)"; fi
-        hit=$(journalctl -k -b --no-pager --since="@$since" 2>/dev/null | grep -E -i "$alert" | tail -1)
-        if [ -n "$hit" ]; then echo "$(date '+%F %T') $hit" >> "$LOG/KERNEL-ALERT"; degrade "kernel: ${hit:0:160}"; fi
+        poll_kernel || say "guard: kernel journal poll failed, will retry"
         if [ -e "$RUN/attached" ] && [ ! -e "$RUN/degraded" ] && grep -q '^ready' "$RUN/boot.txt" 2>/dev/null && [ "$(systemctl is-active "$hu")" != active ]; then
           degrade "the helper unit is not active: $(systemctl is-active "$hu")"
         fi
@@ -191,12 +218,24 @@ case "${1:-status}" in
         echo $(( $(cat "$RUN/late-tries" 2>/dev/null || echo 0) + 1 )) > "$RUN/late-tries"
         late_attach
       fi
+      flock -u 9 || exit 1
       n=$((n + 1)); sleep 20
     done;;
 
   recycle)   # leave a degrade without a reboot: the pair restarts (a few minutes without the local model; the router fallback answers)
+    exec 9>> "$RUN/guard.lock" && flock 9 || exit 1
+    # Skip the old journal backlog at recycle admission, not messages from the new start.
+    origin=$(date +%s.%6N)
+    if ! batch=$(journalctl -k -b --no-pager --show-cursor -n 1); then
+      say "recycle: could not read the kernel journal position; leaving the units unchanged"
+      exit 4
+    fi
     say "recycle: stopping rank 0 and the helper"
-    systemctl stop "$ru" "$hu" 2>/dev/null
+    systemctl stop "$ru" "$hu" || { say "recycle: stop failed; leaving the slab and degraded latch untouched"; exit 4; }
+    if ! save_position "$(journal_position "$batch" || printf '%s\n' "--since=@$origin")"; then
+      say "recycle: could not save the kernel journal position; leaving the units stopped"
+      exit 4
+    fi
     rm -f "$RUN/degraded" "$slab"
     if [ -z "$(gpu)" ]; then say "recycle: no card on the bus: only a boot (or the guard's late attach) attaches"; systemctl start "$ru"; exit 3; fi
     if [ "$(basename "$(readlink -f /sys/bus/pci/devices/$(gpu)/driver 2>/dev/null)")" != amdgpu ]; then say "recycle: the card has no amdgpu: not touching it"; systemctl start "$ru"; exit 4; fi
