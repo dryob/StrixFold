@@ -7,7 +7,7 @@ Hardware: two Strix Halo ranks and an external Radeon AI PRO R9700. The numbers 
 | Tier S | `TF_DS_R9700=shared` and `TF_DS_DRAFT_EXPERTS=r9700` are opt-in. A historical same-boot shared-offload comparison at fixed L2 settings measured 69.6→74.5 tok/s code and 38.0→43.3 tok/s prose. |
 | CPU affinity | Use the optional `engine-cpus` override to keep rank work off the selected helper CPU. Leave the actual CPU list host-specific; it is not a source default. The observed trip counts were 11 shared / 14 drafter in 24 hours before the change and 1 / 0 in a subsequent five-hour window. These were not matched loads and do not establish causality. |
 | Engram | `TF_DS_ENGRAM_READERS` defaults to 64; `TF_DS_ENGRAM_EARLY` is off unless enabled. The historical unseen 11K/22K/50K tests did not show a gain for the optional tuning. |
-| Prefix retention | `TF_DS_KEEP_GRAIN` defaults to 2048. Setting it to 256 on both ranks preserved outputs and increased restart prefill at 1,818 tokens from 1097.8 to 1277.6 tok/s (zero cached tokens); repeating the request reused 1536 tokens instead of zero. Cold 20K/75K/160K TTFT: 14.846→14.862 / 53.988→53.489 / 117.418→117.360 s. |
+| Prefix retention | `TF_DS_KEEP_GRAIN` defaults to 2048. With each setting applied to both ranks, median restart prefill for a 1,818-token prompt was 1097.8 tok/s at grain 256 and 1277.6 tok/s at grain 2048 (three runs per grain, zero cached tokens). Warm repeats of that prompt reused 1536 tokens at grain 256 and zero at grain 2048. Outputs matched across settings on the tested cases. Cold 20K/75K/160K TTFT (grain 256 → 2048): 14.846→14.862 / 53.988→53.489 / 117.418→117.360 s. |
 
 ## Upstream issue #97 workload context
 
