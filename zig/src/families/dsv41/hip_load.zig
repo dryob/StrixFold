@@ -706,6 +706,13 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .{ pfk.count, P },          .{ pfk.place, P },          .{ pfk.rot_jobs.?, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
         .{ pfk.down[0][4].?, P },   .{ pfk.down[0][6].?, P },   .{ pfk.combine, P },
     });
+    // Real prompt dispatch: only the two GU launches bypass the stock kit hook.
+    var small: @import("gu_b2.zig").Plugin = .{ .module = undefined, .gu = .{ fake(&n), fake(&n), fake(&n) } };
+    xk.pf.?.b2 = &small;
+    try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 2048, 10.0), .{
+        .{ pfk.count, P }, .{ pfk.place, P }, .{ pfk.rot_jobs.?, P }, .{ pfk.down[0][4].?, P }, .{ pfk.down[0][6].?, P }, .{ pfk.combine, P },
+    });
+    try std.testing.expect(small.submitted);
     xk.pf = null;
     const dsc: exl3_experts.DecodeScratch = .{ .rows = 16, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .y = 0x240000, .cnt_gu = 0x250000, .cnt_d = 0x260000, .epoch = 0x270000, .ready = 0x280000, .ready_cnt = 0x290000, .ids = 0x2a0000, .count = 0x2b0000, .members = 0x2c0000 };
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
