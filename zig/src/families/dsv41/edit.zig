@@ -1,4 +1,4 @@
-//! TF_DS_EDIT's file: blocks' wo_b / shared w2 outputs edited to g * (y - alpha r (r . y)) (docs/UNCENSORED.md).
+//! TF_DS_EDIT's file: wo_b / shared w2 outputs edited to g * (y - alpha R^T (R y)) (docs/UNCENSORED.md).
 const std = @import("std");
 const core = @import("core");
 const st = core.safetensors;
@@ -15,8 +15,8 @@ pub const Which = enum {
     }
 };
 
-/// One projection's edit as the file holds it (r and g: D floats each, the file's little-endian bytes).
-pub const Vectors = struct { r: []const u8, g: []const u8, alpha: f32 };
+/// One projection's edit: r is [k, D] row-major (legacy [D] means k=1); g is [D]. Both slices are little-endian.
+pub const Vectors = struct { r: []const u8, g: []const u8, alpha: f32, rank: u32 };
 
 pub const File = struct {
     f: st.File,
@@ -62,10 +62,13 @@ pub const File = struct {
         const rt = r orelse return error.BadEditTensor;
         const gt = g orelse return error.BadEditTensor;
         const at = a orelse return error.BadEditTensor;
-        if (!rt.is(.f32, &.{d}) or !gt.is(.f32, &.{d}) or !at.is(.f32, &.{1})) return error.BadEditTensor;
+        const k = if (rt.is(.f32, &.{d})) 1 else rt.dim(0);
+        // At most D directions. This also bounds the kernel's LDS (one float per direction).
+        if (k == 0 or k > d or (!rt.is(.f32, &.{d}) and !rt.is(.f32, &.{ k, d })) or
+            !gt.is(.f32, &.{d}) or !at.is(.f32, &.{1})) return error.BadEditTensor;
         const alpha: f32 = @bitCast(std.mem.readInt(u32, at.bytes[0..4], .little));
         if (!std.math.isFinite(alpha) or !finite(rt.bytes) or !finite(gt.bytes)) return error.BadEditTensor;
-        return .{ .r = rt.bytes, .g = gt.bytes, .alpha = alpha };
+        return .{ .r = rt.bytes, .g = gt.bytes, .alpha = alpha, .rank = @intCast(k) };
     }
 };
 
@@ -97,13 +100,16 @@ fn parse(name: []const u8) ?Part {
 }
 
 /// A safetensors file at `path` of the given F32 tensors (name, values), for the tests.
-fn writeFake(a: std.mem.Allocator, io: std.Io, path: []const u8, tensors: []const struct { []const u8, []const f32 }) !void {
+fn writeFake(a: std.mem.Allocator, io: std.Io, path: []const u8, tensors: []const struct { name: []const u8, values: []const f32, shape: ?[]const usize = null }) !void {
     var hdr: std.ArrayList(u8) = .empty;
     try hdr.append(a, '{');
     var off: usize = 0;
     for (tensors, 0..) |t, i| {
-        const n = t[1].len;
-        try hdr.appendSlice(a, try std.fmt.allocPrint(a, "{s}\"{s}\": {{\"dtype\": \"F32\", \"shape\": [{d}], \"data_offsets\": [{d}, {d}]}}", .{ if (i == 0) "" else ", ", t[0], n, off, off + 4 * n }));
+        const n = t.values.len;
+        const shape = t.shape orelse &.{n};
+        try hdr.appendSlice(a, try std.fmt.allocPrint(a, "{s}\"{s}\": {{\"dtype\": \"F32\", \"shape\": [", .{ if (i == 0) "" else ", ", t.name }));
+        for (shape, 0..) |dim, j| try hdr.appendSlice(a, try std.fmt.allocPrint(a, "{s}{d}", .{ if (j == 0) "" else ", ", dim }));
+        try hdr.appendSlice(a, try std.fmt.allocPrint(a, "], \"data_offsets\": [{d}, {d}]}}", .{ off, off + 4 * n }));
         off += 4 * n;
     }
     try hdr.append(a, '}');
@@ -112,7 +118,7 @@ fn writeFake(a: std.mem.Allocator, io: std.Io, path: []const u8, tensors: []cons
     std.mem.writeInt(u64, &len, hdr.items.len, .little);
     try out.appendSlice(a, &len);
     try out.appendSlice(a, hdr.items);
-    for (tensors) |t| try out.appendSlice(a, std.mem.sliceAsBytes(t[1]));
+    for (tensors) |t| try out.appendSlice(a, std.mem.sliceAsBytes(t.values));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
 }
 
@@ -127,16 +133,27 @@ test "an edit file: each projection's r, g and alpha by block; strays and partia
     const r = [_]f32{ 0.6, 0.8, 0, 0 };
     const g = [_]f32{ 1, 0.5, 1, 1 };
     const ok = try std.fs.path.join(a, &.{ dir, "ok.safetensors" });
+    const r2 = [_]f32{ 0.6, 0.8, 0, 0, -0.8, 0.6, 0, 0 };
     try writeFake(a, io, ok, &.{
-        .{ "layers.2.attn.wo_b.edit.r", &r },
-        .{ "layers.2.attn.wo_b.edit.g", &g },
-        .{ "layers.2.attn.wo_b.edit.alpha", &.{6.0} },
+        .{ .name = "layers.2.attn.wo_b.edit.r", .values = &r },
+        .{ .name = "layers.2.attn.wo_b.edit.g", .values = &g },
+        .{ .name = "layers.2.attn.wo_b.edit.alpha", .values = &.{6.0} },
+        .{ .name = "layers.39.ffn.shared_experts.w2.edit.r", .values = &r2, .shape = &.{ 2, 4 } },
+        .{ .name = "layers.39.ffn.shared_experts.w2.edit.g", .values = &g },
+        .{ .name = "layers.39.ffn.shared_experts.w2.edit.alpha", .values = &.{0.25} },
     });
     var e = try File.open(std.testing.allocator, io, ok);
     defer e.close(io);
-    try e.check(4, 4);
+    try e.check(40, 4);
     const v = (try e.get(2, .wo_b, 4)).?;
     try std.testing.expectEqual(@as(f32, 6.0), v.alpha);
+    try std.testing.expectEqual(@as(u32, 1), v.rank);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&r), v.r);
+    const v2 = (try e.get(39, .shared_w2, 4)).?;
+    try std.testing.expectEqual(@as(u32, 2), v2.rank);
+    try std.testing.expectEqual(@as(f32, 0.25), v2.alpha);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&r2), v2.r);
+    try std.testing.expect(try e.get(39, .wo_b, 4) == null);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&g), v.g);
     try std.testing.expect(try e.get(2, .shared_w2, 4) == null);
     try std.testing.expect(try e.get(3, .wo_b, 4) == null);
@@ -145,8 +162,8 @@ test "an edit file: each projection's r, g and alpha by block; strays and partia
 
     const partial = try std.fs.path.join(a, &.{ dir, "partial.safetensors" });
     try writeFake(a, io, partial, &.{
-        .{ "layers.1.ffn.shared_experts.w2.edit.r", &r },
-        .{ "layers.1.ffn.shared_experts.w2.edit.alpha", &.{6.0} },
+        .{ .name = "layers.1.ffn.shared_experts.w2.edit.r", .values = &r },
+        .{ .name = "layers.1.ffn.shared_experts.w2.edit.alpha", .values = &.{6.0} },
     });
     var p = try File.open(std.testing.allocator, io, partial);
     defer p.close(io);
@@ -154,10 +171,10 @@ test "an edit file: each projection's r, g and alpha by block; strays and partia
 
     const stray = try std.fs.path.join(a, &.{ dir, "stray.safetensors" });
     try writeFake(a, io, stray, &.{
-        .{ "layers.1.attn.wo_b.edit.r", &r },
-        .{ "layers.1.attn.wo_b.edit.g", &g },
-        .{ "layers.1.attn.wo_b.edit.alpha", &.{6.0} },
-        .{ "mtp.0.attn.wo_b.edit.r", &r },
+        .{ .name = "layers.1.attn.wo_b.edit.r", .values = &r },
+        .{ .name = "layers.1.attn.wo_b.edit.g", .values = &g },
+        .{ .name = "layers.1.attn.wo_b.edit.alpha", .values = &.{6.0} },
+        .{ .name = "mtp.0.attn.wo_b.edit.r", .values = &r },
     });
     var t = try File.open(std.testing.allocator, io, stray);
     defer t.close(io);
@@ -165,13 +182,49 @@ test "an edit file: each projection's r, g and alpha by block; strays and partia
 
     const nan = try std.fs.path.join(a, &.{ dir, "nan.safetensors" });
     try writeFake(a, io, nan, &.{
-        .{ "layers.1.attn.wo_b.edit.r", &r },
-        .{ "layers.1.attn.wo_b.edit.g", &.{ 1, std.math.nan(f32), 1, 1 } },
-        .{ "layers.1.attn.wo_b.edit.alpha", &.{6.0} },
+        .{ .name = "layers.1.attn.wo_b.edit.r", .values = &r },
+        .{ .name = "layers.1.attn.wo_b.edit.g", .values = &.{ 1, std.math.nan(f32), 1, 1 } },
+        .{ .name = "layers.1.attn.wo_b.edit.alpha", .values = &.{6.0} },
     });
     var n = try File.open(std.testing.allocator, io, nan);
     defer n.close(io);
     try std.testing.expectError(error.BadEditTensor, n.get(1, .wo_b, 4)); // a scale that is not a number
+
+    const wrong = try std.fs.path.join(a, &.{ dir, "wrong.safetensors" });
+    try writeFake(a, io, wrong, &.{
+        .{ .name = "layers.0.attn.wo_b.edit.r", .values = &r2, .shape = &.{ 4, 2 } },
+        .{ .name = "layers.0.attn.wo_b.edit.g", .values = &g },
+        .{ .name = "layers.0.attn.wo_b.edit.alpha", .values = &.{0.25} },
+    });
+    var w = try File.open(std.testing.allocator, io, wrong);
+    defer w.close(io);
+    try std.testing.expectError(error.BadEditTensor, w.check(40, 4)); // transposed [D, k]
+}
+
+fn scaledDot(r: []const f32, y: []const f32, alpha: f32) f32 {
+    var dot: f32 = 0;
+    for (r, y) |a, b| dot = @mulAdd(f32, a, b, dot);
+    return alpha * dot;
+}
+
+test "rank-k edit uses original dots; orthogonal rank-1 edits compose before scaling" {
+    const r = [_][4]f32{ .{ 0.5, 0.5, 0.5, 0.5 }, .{ 0.5, -0.5, 0.5, -0.5 } };
+    const y = [_]f32{ 2, -3, 7, 5 };
+    const g = [_]f32{ 1.1, 0.9, 1.2, 0.8 };
+    const alpha: f32 = 0.75;
+    var scales: [r.len]f32 = undefined;
+    for (r, &scales) |row, *scale| scale.* = scaledDot(&row, &y, alpha);
+
+    var sequential = y;
+    for (r) |row| {
+        const scale = scaledDot(&row, &sequential, alpha);
+        for (&sequential, row) |*v, d| v.* = @mulAdd(f32, -scale, d, v.*);
+    }
+    for (y, 0..) |v, j| {
+        var rank_k = v;
+        for (r, scales) |row, scale| rank_k = @mulAdd(f32, -scale, row[j], rank_k);
+        try std.testing.expectApproxEqAbs(g[j] * sequential[j], g[j] * rank_k, 1e-6);
+    }
 }
 
 test "edit tensor names" {
