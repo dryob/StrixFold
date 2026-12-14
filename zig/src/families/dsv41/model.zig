@@ -110,6 +110,19 @@ test "wide ZIP preserves grid and fine saves with off-grid starts" {
     try std.testing.expectEqualSlices(usize, &.{ 2048, 2048, 4096, 0 }, &.{ caps[0], caps[1], chunkLen(0, 75000, 74872), misses });
 }
 
+test "wide ZIP plans only splits that fit at the replay cut" {
+    const width = exec_rows;
+    defer exec_rows = width;
+    exec_rows = 4096;
+    const caps = chunkCaps(256);
+    for ([_][3]usize{ .{ 0, 0, 2048 }, .{ 256, 259, 2048 }, .{ 256, 265, 2056 } }) |case| {
+        const start, const replay, const want = case;
+        const n = chunkLen(start, 4096, replay);
+        try std.testing.expectEqual(want, n);
+        if (n > caps[0]) try std.testing.expect(Model.splitAt(n, replay -| start, caps[0], caps[1]) != null);
+    }
+}
+
 test "inline keep executes the full uncached span without losing a fine resume" {
     const saved = keep_grain;
     const old = inline_keep;
@@ -137,7 +150,9 @@ pub fn chunkLen(start: usize, len: usize, replay: usize) usize {
     if (exec_rows > chunk_rows and len - start > chunk_rows) {
         // End a full batch on the disk grid, also after an off-grid resume.
         // At most one interior disk mark plus one fine keep can then occur.
-        return @min(exec_rows - start % chunk_rows, len - start);
+        // The first half must end before replay on a four-row split boundary.
+        const first: usize = @min(replay -| start, @as(usize, chunk_rows)) / 4 * 4;
+        return @min(exec_rows - start % chunk_rows, len - start, first + chunk_rows);
     }
     if (keep_grain == chunk_rows or inline_keep) return @min(chunk_rows, len - start);
     var n = @min(chunk_rows - start % chunk_rows, len - start);
@@ -965,7 +980,8 @@ pub const Model = struct {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
                 m.eh.?.aio = m.aio;
-                // a prompt chunk's reads (2 x 12 x 2,048 at most): a ring of 4,096 slots (32 MiB), 1,024 rows a batch
+                // The prompt ring reuses its 4,096 read slots (32 MiB) across batches of 1,024 table rows.
+                // Gather runs one layer at a time: wide TP2 needs at most 48 batches at 4,096 tokens x 12 rows.
                 m.paio = try engram_aio.Aio.init(gpa, io, 4096);
                 m.eh.?.paio = m.paio;
             }
