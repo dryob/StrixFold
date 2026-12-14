@@ -147,7 +147,9 @@ pub const Engine = struct {
     comm: *const coll.Coll, // the TP collectives: NCCL on CUDA, the host-staged transport on HIP (coll.zig)
     pf: *const exl3_prefill.Kernels,
     lin: *const exl3_linear.Kernels,
+    dense_verify: ?*@import("dense_verify.zig").Plugin = null,
     ex: *const exl3_experts.Kernels,
+    decode_sweep: ?*@import("decode_sweep.zig").Plugin = null, // target round only
     ops: *const ops.Ops,
     exact: *const exact.Exact,
     c: *const Config,
@@ -799,9 +801,19 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
 /// the glinear launches alone, each call's counters and folds as given.
 pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
+    try prepareGroupedRotated(ch, m, calls);
+    try exl3_linear.glinear(e.lin, e.s, calls, m, ch.gz, true, true);
+}
+
+/// Same producer and scratch as groupedRotated, selected only by the target round.
+pub fn groupedRotatedVerify(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
+    try prepareGroupedRotated(ch, m, calls);
+    try exl3_linear.glinearVerify(e.lin, e.s, calls, m, ch.gz, e.dense_verify);
+}
+
+fn prepareGroupedRotated(ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
     if (m == 0 or m > 128 or calls.len > exl3_linear.gmax) return error.NotADecodeWindow;
     for (calls) |*c| c.counters = try counterOf(ch, c.layer);
-    try exl3_linear.glinear(e.lin, e.s, calls, m, ch.gz, true, true);
 }
 
 /// The pool's compressed-attention caches (model.py PoolCache: comp, index_k, comp_raw), by kv-source layer: the

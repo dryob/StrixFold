@@ -214,6 +214,9 @@ serve_env() {
     TF_COLL_STRIPE_MIB="$COLL_STRIPE_MIB" TF_COLL_RTO_MIN_US="$COLL_RTO_MIN_US" TF_COLL_PROGRESS_MS="$COLL_PROGRESS_MS"
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
+  if [ "${STRIX_DECODE_ATTN:-0}" = 1 ]; then
+    SERVE_ENV+=(TF_DS_STRIX_DECODE_ATTN=1 "TF_DS_STRIX_DECODE_ATTN_MODULE=${STRIX_DECODE_ATTN_MODULE:-}")
+  fi
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")
@@ -234,6 +237,9 @@ serve_env() {
   [ -n "$ROUND_MS" ] && SERVE_ENV+=(TF_DS_ROUND_MS="$ROUND_MS")
   [ -n "$DRAFT_MS" ] && SERVE_ENV+=(TF_DS_DRAFT_MS="$DRAFT_MS")
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
+  if [ "$RANK" = 1 ] && [ "${STRIX_DENSE_VERIFY:-}" = 1 ]; then
+    SERVE_ENV+=(TF_DS_STRIX_DENSE_VERIFY=1 TF_DS_STRIX_DENSE_VERIFY_MODULE="${STRIX_DENSE_VERIFY_MODULE:-}")
+  fi
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
   [ -n "${COPY_NO_HEAD:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_COPY_NO_HEAD="$COPY_NO_HEAD")
   [ "${COPY_ADAPTIVE_DEPTH:-}" = 1 ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_COPY_ADAPTIVE_DEPTH=1)
@@ -251,6 +257,9 @@ serve_env() {
   [ -n "${TRACE_ROUNDS:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_TRACE_ROUNDS="$TRACE_ROUNDS")
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
+  if [ "$RANK" = 1 ] && [ "${DECODE_SWEEP:-0}" = 1 ]; then
+    SERVE_ENV+=(TF_DS_DECODE_SWEEP=1 TF_DS_DECODE_SWEEP_MODULE="${DECODE_SWEEP_MODULE:-}")
+  fi
   # the prefetch's forked stream overlaps the graph's main branch only with HIP's segment scheduling (a debug variable)
   [ "$L2_PREFETCH" = 1 ] && SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1)
   # the split doubles Chunk's cap-independent buffers (+474 MB at 16K, +0.62-0.68 GiB per rank at 63,488): serve.conf keeps it on (PREFILL_SPLIT_LARGE=1); LARGE=0 clears it above 16384
