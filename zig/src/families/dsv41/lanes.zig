@@ -1173,9 +1173,12 @@ pub const Lanes = struct {
             const n = cf.n;
             f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
             f.start += n;
-            const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
-            if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
-            if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or f.start == f.keep or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+            if (model.inline_keep) {
+                for (model.interiorCuts(cf.start, f.start, f.replay)) |at| {
+                    if (at != 0) try self.keepBoundary(f, at);
+                }
+            }
+            try self.keepBoundary(f, f.start);
             if (f.start < len and m.now() - t0 >= budget_ns) {
                 m.joinAhead(); // as rank 1 does at fill_pause: the next chunk reads its Engram rows (pre_read false)
                 try m.stream.synchronize(); // the slice's chunks done, so the round's measured time is the round's own
@@ -1209,6 +1212,18 @@ pub const Lanes = struct {
         l.first = self.take(token);
         self.closeFill();
         return true;
+    }
+
+    fn keepBoundary(self: *Lanes, f: *const Fill, at: usize) !void {
+        const s = f.s;
+        const grid = at % model.chunk_rows == 0;
+        if (!f.cut and grid and at <= f.last_end) {
+            if (self.disk) |d| if (d.streaming) try self.diskStream(d, f.slot, f.base, at, f.last_end);
+        }
+        if (f.keyed and at < f.len and at <= f.replay and
+            (at == f.last_end or at == f.keep or (grid and markEnds(s.reuse.marks, at)))) {
+            if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(at));
+        }
     }
 
     /// The pass's next chunk as rank 1 hears it: after a cut-in fill_resume first, then the chunk's frame.
@@ -1716,9 +1731,10 @@ pub const Lanes = struct {
         if (try self.begin(.snap_save)) {
             try self.wire.int(self.gpa, u64, sn.id);
             try self.wire.int(self.gpa, u32, @intCast(l.slot));
+            if (model.inline_keep) try self.wire.int(self.gpa, u32, at);
             try self.flush();
         }
-        self.m.snapCopy(l.slot, sn.buf.ptr, true) catch |err| {
+        self.m.saveAt(l.slot, sn.buf.ptr, at) catch |err| {
             // rank 1 has the frame and may hold its part under this id: it lets it go as this rank does (the errdefers)
             self.sendDrop(sn.id) catch {};
             return err;
@@ -2615,10 +2631,11 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .snap_save => {
                 const id = try r.int(u64);
                 const s: usize = try r.int(u32);
+                const at = if (model.inline_keep) try r.int(u32) else 0;
                 try r.end();
                 if (s >= max_streams) return error.BadSlot;
                 var b = try gpu.DeviceBuffer.alloc(m.ctx.d, m.snapBytes());
-                m.snapCopy(s, b.ptr, true) catch |err| {
+                m.saveAt(s, b.ptr, at) catch |err| {
                     try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
                     b.free();
                     continue;
