@@ -100,6 +100,12 @@ serve_load() {
   # the SSE keepalive (rank 0; unset, empty or 0: off, the server as before)
   [ -z "${SSE_KEEPALIVE:-}" ] || [[ $SSE_KEEPALIVE =~ ^[0-9]+$ ]] ||
     die "SSE_KEEPALIVE must be a whole number of seconds (0 or empty: off), not $SSE_KEEPALIVE"
+  if [ -n "${SHUTDOWN_GRACE_S:-}" ]; then
+    [[ $SHUTDOWN_GRACE_S =~ ^[1-9][0-9]?$ ]] && [ "$SHUTDOWN_GRACE_S" -le 35 ] ||
+      die "SHUTDOWN_GRACE_S must be whole seconds from 1 to 35 (unset or empty: server default)"
+    [ "${STOP_TIMEOUT_S:-}" -gt "$SHUTDOWN_GRACE_S" ] 2>/dev/null ||
+      die "STOP_TIMEOUT_S must be greater than SHUTDOWN_GRACE_S"
+  fi
   # sf-disk (off unless PROMPT_DISK_GIB > 0): it writes what the memory tier keeps, so that must be on
   [[ $PROMPT_DISK_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "PROMPT_DISK_GIB must be a number of GiB (0: off), not $PROMPT_DISK_GIB"
   if serve_disk_on; then
@@ -204,6 +210,9 @@ serve_env() {
     TF_DS_MODALITIES="$MODALITIES" TF_DS_GRAPHS="$GRAPHS" TF_DS_ARENA_GIB="$ARENA_GIB"
     TF_COLL_STRIPE_MIB="$COLL_STRIPE_MIB" TF_COLL_RTO_MIN_US="$COLL_RTO_MIN_US" TF_COLL_PROGRESS_MS="$COLL_PROGRESS_MS"
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
+  if [ "$RANK" = 0 ] && [ -n "${SHUTDOWN_GRACE_S:-}" ]; then
+    SERVE_ENV+=(TENSORFOLD_SHUTDOWN_GRACE_S="$SHUTDOWN_GRACE_S")
+  fi
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
