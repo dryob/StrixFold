@@ -27,7 +27,7 @@ pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: 
 pub const SharedFfn = struct { w1: Linear, w3: Linear, w2: Linear, edit: ?Edit = null };
 
 /// edit.zig's edit of one projection's output rows, on the device: r and g fp32 [D] (dense.zig's edit).
-pub const Edit = struct { r: u64, g: u64, alpha: f32 };
+pub const Edit = struct { r: u64, g: u64, alpha: f32, rank: u32 };
 
 /// A layer's routed experts and its shared expert (the last entry), as exl3_experts.prepare lays them out. On a 2D node
 /// (exl3/experts2d.py prepare) gate / up hold its intermediate blocks (width of the half's down_k) and down its
@@ -221,7 +221,7 @@ const Loader = struct {
         var nb: [96]u8 = undefined;
         const r = try L.upload(try std.fmt.bufPrint(&nb, "layers.{d}.{s}.edit.r", .{ i, @tagName(which) }), v.r);
         const g = try L.upload(try std.fmt.bufPrint(&nb, "layers.{d}.{s}.edit.g", .{ i, @tagName(which) }), v.g);
-        return .{ .r = r, .g = g, .alpha = v.alpha };
+        return .{ .r = r, .g = g, .alpha = v.alpha, .rank = v.rank };
     }
 
     fn upload(L: *Loader, name: []const u8, bytes: []const u8) !u64 {

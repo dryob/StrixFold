@@ -677,11 +677,13 @@ pub const Model = struct {
         // an edited projection (TF_DS_EDIT) needs dense.hip's edit too (a kit built before it has none)
         var n_edits: usize = 0;
         for (m.w.layers) |lay| {
-            const edited = lay.wo_b_edit != null or (if (lay.shared) |sh| sh.edit != null else false);
-            n_edits += @as(usize, @intFromBool(lay.wo_b_edit != null)) + @intFromBool(if (lay.shared) |sh| sh.edit != null else false);
-            if (edited and (m.dk == null or m.dk.?.edit == null)) {
-                std.log.err("layer {d} is edited (TF_DS_EDIT) and the kit has no dense.edit", .{lay.idx});
-                return error.MissingKernel;
+            for ([_]?weights.Edit{ lay.wo_b_edit, if (lay.shared) |sh| sh.edit else null }) |maybe| {
+                const ed = maybe orelse continue;
+                n_edits += 1;
+                if (m.dk == null or m.dk.?.editKernel(ed.rank) == null) {
+                    std.log.err("layer {d} has a rank-{d} edit (TF_DS_EDIT) and the kit lacks {s}", .{ lay.idx, ed.rank, if (ed.rank == 1) "dense.edit" else "dense.edit_k" });
+                    return error.MissingKernel;
+                }
             }
         }
         if (m.edit_id.len > 0) std.log.info("dsv41: TF_DS_EDIT {s}: {d} projections edited", .{ m.edit_id, n_edits });
