@@ -57,17 +57,27 @@ pub fn main(init: std.process.Init) !u8 {
         },
         else => |x| return x,
     };
+    serve.installSignals(init.environ_map) catch |err| switch (err) {
+        error.InvalidShutdownGrace => return 2,
+        else => return err,
+    };
     var problem: []const u8 = "";
     const dir = try hub.resolve(a, io, init.environ_map, args.model, &problem) orelse return fail(problem);
+    if (serve.stopping()) return 0;
     // an engine with raw_exit ends the process through leave() after the teardown below (this defer runs last)
     var code: u8 = 0;
-    var leaving = false; // only once serve.run has returned; an earlier exit (a bad flag, a failed open) is unchanged
+    var leaving = false; // only after a successful open and serve (or a stop before listening)
     defer if (leaving) leave.leave(code);
     const text = hf_text.HfText.load(gpa, io, dir, a, &problem) catch |e| return fail(if (problem.len > 0) problem else @errorName(e));
     defer text.deinit();
     const model_type = modelType(a, io, dir);
+    if (serve.stopping()) return 0;
     const opened = try engines.open(a, gpa, io, dir, model_type, args, &problem) orelse return fail(problem);
     defer opened.close(opened.ctx);
+    if (serve.stopping()) {
+        leaving = opened.raw_exit;
+        return 0;
+    }
     code = serve.run(gpa, io, args, .{
         .engine = opened.engine,
         .text = text.text(),

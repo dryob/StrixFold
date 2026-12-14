@@ -35,6 +35,10 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("tensorfold serve: error: {s}\n", .{u.message});
         return 2;
     };
+    server.serve.installSignals(init.environ_map) catch |err| switch (err) {
+        error.InvalidShutdownGrace => return 2,
+        else => return err,
+    };
     const dir = args.model;
     const vocab_bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "vocab.json" }), a, .limited(1 << 20));
     const vocab = try std.json.parseFromSliceLeaky(std.json.Value, a, vocab_bytes, .{});
@@ -56,6 +60,12 @@ pub fn main(init: std.process.Init) !u8 {
     if (init.environ_map.get("TF_FAKE_VISION")) |v| if (std.mem.eql(u8, v, "1")) {
         const placeholder = "<\u{ff5c}deepseek_image\u{ff5c}>";
         engine.info_.vision = .{ .ctx = &engine, .placeholder = placeholder, .token = text.tokenId(placeholder) orelse return error.NoImageToken, .prepare = imagePrepare, .max_tokens = if (init.environ_map.get("TF_FAKE_VISION_MAX")) |m| std.fmt.parseInt(u32, m, 10) catch 0 else 0, .max_pixels = if (init.environ_map.get("TF_FAKE_VISION_MAX_PIXELS")) |m| std.fmt.parseInt(u64, m, 10) catch 0 else 0 };
+    };
+    // A synthetic engine close lives outside serve.run, as the real engine's close does.
+    defer if (init.environ_map.get("TF_FAKE_CLOSE")) |mode| {
+        server.log.raw("CLOSE begin\n");
+        if (std.mem.eql(u8, mode, "stall")) std.Io.sleep(io, .fromSeconds(60), .awake) catch unreachable;
+        server.log.raw("CLOSE done\n");
     };
     return server.serve.run(gpa, io, args, .{
         .engine = engine.engine(),

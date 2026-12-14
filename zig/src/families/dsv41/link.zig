@@ -116,11 +116,17 @@ pub const Link = struct {
     /// without the receiving thread's sleep and wake-up (a core's deepest idle state takes 433 us to leave on GB10; the
     /// follower's frames come a fraction of a millisecond after its GPU goes idle), and after it the read blocks.
     pub fn recvSpin(l: Link, buf: []u8, spin_ns: u64) ![]u8 {
+        return l.recvSpinUntil(buf, spin_ns, null);
+    }
+
+    /// A follower owning this link can stop in the header or body without another thread touching its descriptor.
+    pub fn recvSpinUntil(l: Link, buf: []u8, spin_ns: u64, comptime stopping: ?fn () bool) ![]u8 {
         var len: [4]u8 = undefined;
         var got: usize = 0;
         const t0 = monotonicNs();
         var polls: u32 = 0;
         while (got < len.len) {
+            if (stopping) |stop| if (stop()) return error.Stopping;
             const n = c.recv(l.fd, @as([*]u8, &len) + got, len.len - got, c.MSG.DONTWAIT);
             if (n > 0) {
                 got += @intCast(n);
@@ -136,11 +142,35 @@ pub const Link = struct {
             if (polls % 64 == 0 and monotonicNs() -% t0 > spin_ns) break;
             std.atomic.spinLoopHint();
         }
-        if (got < len.len) try l.readAll(len[got..]);
+        if (got < len.len) try l.readUntil(len[got..], stopping);
         const n = std.mem.readInt(u32, &len, .little);
         if (n > buf.len) return error.FrameTooLong;
-        try l.readAll(buf[0..n]);
+        try l.readUntil(buf[0..n], stopping);
+        if (stopping) |stop| if (stop()) return error.Stopping;
         return buf[0..n];
+    }
+
+    fn readUntil(l: Link, out: []u8, comptime stopping: ?fn () bool) !void {
+        const stop = stopping orelse return l.readAll(out);
+        var got: usize = 0;
+        while (got < out.len) {
+            if (stop()) return error.Stopping;
+            const n = c.recv(l.fd, out[got..].ptr, out.len - got, c.MSG.DONTWAIT);
+            if (n > 0) {
+                got += @intCast(n);
+                continue;
+            }
+            if (n == 0) return error.PeerDown;
+            switch (c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => {},
+                else => return error.PeerDown,
+            }
+            // A process-directed signal can hit another thread; the idle read still rechecks it.
+            var fds = [_]c.pollfd{.{ .fd = l.fd, .events = c.POLL.IN, .revents = 0 }};
+            const rc = c.poll(&fds, fds.len, 50);
+            if (rc < 0 and c.errno(rc) != .INTR) return error.PeerDown;
+        }
     }
 
     fn monotonicNs() u64 {

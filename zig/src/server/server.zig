@@ -92,6 +92,8 @@ pub const Server = struct {
     next_id: std.atomic.Value(u64) = .init(1),
     /// Connections open now; a stop waits for them before freeing what they read.
     open_connections: std.atomic.Value(u32) = .init(0),
+    connections_mutex: std.Io.Mutex = .init,
+    connections: std.DoublyLinkedList = .{},
     /// The idle keepalive on the engine's queue, armed by --keep-warm; null when off or not Metal.
     keepalive: ?*api.keepalive.Keepalive = null,
     preparing: std.atomic.Value(i64) = .init(0),
@@ -312,18 +314,48 @@ pub const Server = struct {
     /// Accepts connections until ``stop`` is set, each on its own thread.
     pub fn serve(srv: *Server, listener: listener_mod.Listener, stop: *const std.atomic.Value(bool)) void {
         while (listener.accept(stop)) |c| {
-            const t = std.Thread.spawn(.{ .stack_size = 8 << 20 }, connection, .{ srv, c }) catch {
+            // Count ownership before spawn: after the accept loop ends, a worker
+            // that hasn't started yet must still keep the server alive.
+            _ = srv.open_connections.fetchAdd(1, .acq_rel);
+            const t = std.Thread.spawn(.{ .stack_size = 8 << 20 }, connection, .{ srv, c, stop }) catch {
                 _ = std.posix.system.close(c.fd);
+                _ = srv.open_connections.fetchSub(1, .acq_rel);
                 continue;
             };
             t.detach();
         }
     }
 
-    fn connection(srv: *Server, accepted: listener_mod.Listener.Accepted) void {
-        _ = srv.open_connections.fetchAdd(1, .acq_rel);
+    const Connection = struct { fd: std.posix.socket_t, node: std.DoublyLinkedList.Node = .{} };
+
+    /// Called after acceptance stops. Wake reads and writes, including idle
+    /// keep-alives. Each worker still owns its descriptor and closes it itself.
+    pub fn stopConnections(srv: *Server) void {
+        srv.connections_mutex.lockUncancelable(srv.io);
+        defer srv.connections_mutex.unlock(srv.io);
+        var next = srv.connections.first;
+        while (next) |node| : (next = node.next) {
+            const c: *Connection = @fieldParentPtr("node", node);
+            _ = std.posix.system.shutdown(c.fd, std.posix.SHUT.RDWR);
+        }
+    }
+
+    fn connection(srv: *Server, accepted: listener_mod.Listener.Accepted, stop: *const std.atomic.Value(bool)) void {
         defer _ = srv.open_connections.fetchSub(1, .acq_rel);
         defer _ = std.posix.system.close(accepted.fd);
+        var tracked: Connection = .{ .fd = accepted.fd };
+        srv.connections_mutex.lockUncancelable(srv.io);
+        if (stop.load(.acquire)) {
+            srv.connections_mutex.unlock(srv.io);
+            return;
+        }
+        srv.connections.append(&tracked.node);
+        srv.connections_mutex.unlock(srv.io);
+        defer {
+            srv.connections_mutex.lockUncancelable(srv.io);
+            srv.connections.remove(&tracked.node);
+            srv.connections_mutex.unlock(srv.io);
+        }
         var peer_buf: [64]u8 = undefined;
         const peer = listener_mod.peerText(&peer_buf, accepted.peer);
         var conn = http_conn.Conn.init(srv.gpa, accepted.fd, peer) catch return;
@@ -335,7 +367,7 @@ pub const Server = struct {
         defer arena.deinit();
         conn.arena = &arena;
         conn.retry_after_s = srv.queue.limits.retry_s;
-        while (true) {
+        while (!stop.load(.acquire)) {
             // an idle kept-alive connection keeps its read buffer and up to idle_keep, not its last prompt
             _ = arena.reset(.{ .retain_with_limit = idle_keep });
             conn.trimIdle(idle_keep);
@@ -346,6 +378,7 @@ pub const Server = struct {
                 .handled => if (conn.close) break else continue,
                 .ready => {},
             }
+            if (stop.load(.acquire)) break;
             if (!srv.authenticate(&conn, a)) break;
             if (conn.header("Expect")) |expect| if (std.ascii.eqlIgnoreCase(expect, "100-continue") and std.mem.order(u8, conn.version, "HTTP/1.1") != .lt) conn.sendContinue();
             srv.dispatch(&conn, a);

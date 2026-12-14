@@ -11,6 +11,7 @@ cd "$HOME/tfp/deploy/current/tools/dsv41-hip"
 export TF_SERVE_CONF=$HOME/tfp/run/conf/my.conf
 source ./serve_lib.sh
 serve_load "$RANK"
+serve_check_shutdown_grace
 # this host's Engram tables elsewhere (a faster disk the container mounts): the directory's path in $here/engram-dir. Keep the
 # directory's NAME (the sf-disk identity has it): a symlink of the same name does.
 [ -s "$here/engram-dir" ] && ENGRAM_DIR=$(head -n 1 "$here/engram-dir")
@@ -100,4 +101,5 @@ fi
 # this host's CPU list for the rank (taskset -c syntax) instead of the conf's ENGINE_CPUS, in $here/engine-cpus: on the helper's host
 # it must leave out the helper's CPU (an engine thread on it delays the helper's poll, and a late reply trips the deadline)
 if [ -s "$here/engine-cpus" ]; then ec=$(head -n 1 "$here/engine-cpus" | tr -cd '0-9,-'); [ -n "$ec" ] && ENGINE_CPUS=$ec; fi
-exec flock -n /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"
+# Keep the lock in the rank process, so a signal to this PID reaches the engine.
+exec flock -n -F /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"

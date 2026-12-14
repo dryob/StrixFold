@@ -176,6 +176,7 @@ EOF
 chmod +x "$T/bin/taskset"
 cat > "$HOME/tfp/deploy/current/tools/dsv41-hip/serve_lib.sh" <<'EOF'
 serve_load() { ENGINE_CPUS=0; }
+serve_check_shutdown_grace() { :; }
 serve_env() { SERVE_ENV=(PATH=/usr/bin:/bin); }
 serve_cmd() { SERVE_CMD=(unused --hip-kit unused); }
 EOF

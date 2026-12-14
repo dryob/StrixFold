@@ -68,11 +68,54 @@ class LockWatchTest(unittest.TestCase):
         self.wait_for(lambda: not self.available(), "watcher never acquired the test lock")
         return watcher
 
-    def rank(self):
-        rank = self.process(TOOLS / "pidexec.sh", self.pidfile, "sleep", "60")
-        self.wait_for(lambda: self.pidfile.exists() and self.pidfile.stat().st_size, "rank did not publish its PID")
-        self.assertEqual(self.pidfile.read_text().strip(), str(rank.pid))
+    def rank(self, pidfile=None):
+        pidfile = self.pidfile if pidfile is None else pidfile
+        rank = self.process(TOOLS / "pidexec.sh", pidfile, "sleep", "60")
+        self.wait_for(pidfile.exists, "rank did not publish its PID")
+        self.assertEqual(pidfile.read_text().strip(), str(rank.pid))
         return rank
+
+    def serve(self, rank, command, grace, *args):
+        rope = self.run_dir / "rope"
+        rope.mkdir(exist_ok=True)
+        for table in ("plain-cos", "plain-sin", "compressed-cos", "compressed-sin"):
+            (rope / f"rope-{table}.f32").write_bytes(bytes(64 * 128))
+        conf = self.run_dir / "serve.conf"
+        conf.write_text(f'''
+DEPLOY_DIR=$HOME/deploy BUNDLE= MODEL_DIR= RANK_CACHE= DS_KIT=$HOME/rope
+ENGRAM_DIR= TOKEN_MAP= RUN_ROOT=$HOME KIT_SUBDIR=kit
+MODALITIES=text PARALLEL=1 STREAMS=1 CONTEXT=8 WORLD=2 GRAPHS=0 COLL_KIND=host DRAFTS=0
+SERVE_HOST=127.0.0.1 SERVE_PORT=0 STOP_TIMEOUT_S=4 SHUTDOWN_GRACE_S={grace}
+''')
+        return subprocess.run([TOOLS / f"serve-rank{rank}.sh", command, *args],
+                              env={**self.env, "TF_SERVE_CONF": str(conf), "RUN_ID": "grace"},
+                              capture_output=True, text=True, timeout=5)
+
+    def test_invalid_shutdown_grace_refuses_both_starts(self):
+        holder = self.run_dir / "external.pid"
+        self.process("flock", "-F", self.lock, TOOLS / "pidexec.sh", holder, "sleep", "60")
+        self.wait_for(holder.exists, "external owner did not publish its lock PID")
+        for rank in (0, 1):
+            for grace, error in ((36, "SHUTDOWN_GRACE_S must be whole seconds"),
+                                 (4, "STOP_TIMEOUT_S must be greater than SHUTDOWN_GRACE_S")):
+                with self.subTest(rank=rank, grace=grace):
+                    start = self.serve(rank, "start", grace, "--external-lock", holder)
+                    self.assertNotEqual(start.returncode, 0)
+                    self.assertIn(error, start.stderr)
+                    self.assertFalse((self.run_dir / "grace" / f"rank{rank}.pid").exists())
+                    self.assertFalse(self.available(), "start disturbed the external lock")
+
+    def test_invalid_shutdown_grace_does_not_block_stop(self):
+        run = self.run_dir / "grace"
+        run.mkdir()
+        ranks = [self.rank(run / f"rank{rank}.pid") for rank in (0, 1)]
+        for rank, proc in enumerate(ranks):
+            with self.subTest(rank=rank):
+                stop = self.serve(rank, "stop", 36)
+                self.assertEqual(stop.returncode, 0, stop.stderr)
+                self.assertEqual(proc.wait(timeout=2), -signal.SIGTERM)
+                if rank == 0:
+                    self.assertIsNone(ranks[1].poll(), "rank 0 stop signalled rank 1")
 
     def test_missing_pidfile_expires_and_late_start_is_refused(self):
         # Keep the holder a child of the harness so its actual lifetime and teardown are observable.

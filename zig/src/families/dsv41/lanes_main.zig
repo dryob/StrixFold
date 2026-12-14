@@ -158,6 +158,7 @@ pub fn main(init: std.process.Init) !u8 {
     var rank1_code: u8 = 1;
     var rank1_leaving = false; // only its two normal ways out; an error exit is unchanged
     defer if (o.rank != 0 and rank1_leaving) rank1Exit(rank1_code);
+    if (o.rank != 0) dsv41.follower_stop.install();
 
     var driver = try gpu.Driver.open();
     defer driver.close();
@@ -172,6 +173,11 @@ pub fn main(init: std.process.Init) !u8 {
     try w.flush();
 
     if (o.rank != 0) {
+        if (dsv41.follower_stop.stopping()) {
+            rank1_code = 0;
+            rank1_leaving = true;
+            return 0;
+        }
         if (profile) {
             m.prof = true;
             if (m.eh) |*eh| eh.io = io;
@@ -204,7 +210,7 @@ pub fn main(init: std.process.Init) !u8 {
                 log_time.print("dsv41: rank {d} stops: its device failed ({s})\n", .{ o.rank, @errorName(err) });
                 rank1Exit(1);
             }
-            rank1_code = if (stoppedHere(io)) 0 else 1; // a PeerDown with the marker is the stop it asked for
+            rank1_code = if (stoppedHere(io) or (err == error.PeerDown and dsv41.follower_stop.stopping())) 0 else 1;
             rank1_leaving = true;
             return 1;
         };
