@@ -55,6 +55,13 @@ const pruned_rows: usize = 512;
 
 /// model.py's RING_EXTRA: window ring slots beyond the window (a verify window never clobbers a key it reads).
 pub const ring_extra = 16;
+/// A pair contains two fresh text sequences, each at most this many rows.
+pub const batch_max_rows = 8;
+
+pub fn envBatch() bool {
+    const v = std.c.getenv("TF_DS_PROMPT_BATCH") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
 /// model.py's RAW: per-position compressor inputs kept (a ratio-2 group's earlier row for the next chunk).
 pub const raw_rows = 64;
 
@@ -356,6 +363,7 @@ pub const Chunk = struct {
     head_x: u64 = 0, // bf16 [1, D]: collapse_norm of the last row
     head_l: u64 = 0, // fp32 [1, this rank's vocabulary columns]: its logits
     head_g: u64 = 0, // fp32 [world, 1, columns]: their gather (the prompt's logits, rank after rank)
+    head_b: u64 = 0, // the first prompt's gathered logits in a pair (head_g holds the second)
     pending: bool = false, // gm holds a MoE gather whose post is not in h yet
     // the last moe()'s router input (what tri_norm.route read): fp32 chunk sums [n, route_kc, E] (rowmm_gate, a
     // decode-sized chunk), else fp32 logits [n, E] (route_kc 0: hipBLAS / cuBLAS, or rowmm2's fallback)
@@ -622,6 +630,7 @@ pub const Chunk = struct {
             ch.head_l = try a.take(l.n * 4);
             const hn = if (two2d(e)) |t| t.hw[0] + t.hw[1] else l.n; // a rank's vocabulary half (2D: both pairs' parts)
             ch.head_g = try a.take(e.world * hn * 4);
+            ch.head_b = 0;
         }
         if (e.w.dspark) |ds| {
             // the drafter (draft.zig): its stages' linears as a layer's, main_proj, and the stages' wkv as one group
@@ -953,6 +962,36 @@ pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_
     ch.pos = ch.pos0;
     try upload(e, ch.pos, host_pos.ptr, n * 8);
     try e.embed(ch.ids, ch.h, ch.pre, n, ch.invalid, .at(.prompt_embed, 0));
+}
+
+/// Embed [A, B] together. Segment kernels both start at zero and share the same aligned position table.
+pub fn beginMerged(e: *const Engine, ch: *Chunk, ids: []const i64, n: usize, host_pos: []i64) !void {
+    ch.n = 2 * n;
+    ch.start = 0;
+    ch.pending = false;
+    ch.resetUploadCache();
+    for (host_pos[0..n], 0..) |*p, i| p.* = @intCast(i);
+    try upload(e, ch.ids, ids.ptr, ids.len * 8);
+    ch.pos = ch.pos0;
+    try upload(e, ch.pos, host_pos.ptr, n * 8);
+    try e.embed(ch.ids, ch.h, ch.pre, ch.n, ch.invalid, .at(.prompt_embed, 0));
+}
+
+/// View a segment of the mixed input; only the selection and candidate mask survive into later attention layers.
+/// Other scratch (including the aligned positional uploads) can be reused on this one FIFO stream.
+pub fn placeSegment(e: *const Engine, ch: *const Chunk, seg: *Chunk, i: usize) void {
+    const r = i * seg.n;
+    seg.x = ch.x + r * e.c.hidden * 2;
+    seg.cidx = ch.cidx + r * e.c.index_topk * 8;
+    seg.pool = if (ch.pool != 0) ch.pool + r * ch.pool_ms else 0;
+}
+
+/// A segment's collective lays out [rank, n, D]. The shared HC mixes need [rank, 2n, D].
+pub fn placeGather(e: *const Engine, n: usize, i: usize, src: u64, dst: u64) !void {
+    const bytes = n * e.c.hidden * 4;
+    for (0..e.world) |q| {
+        try gpu.copyD2DAsync(e.d, e.s.handle, dst + (2 * q + i) * bytes, src + q * bytes, bytes);
+    }
 }
 
 /// merge_image_embeddings on the chunk: each span row's embedding (in every one of the hc streams) replaced by its
@@ -1668,10 +1707,33 @@ fn engramAheadInto(eh: *EngramHost, c: *const Config, seq: []const i32, start: u
 /// `seq`, the whole sequence's ids so far; read from the tables; decoded to bf16 as Engram._decode does), their
 /// projection summed over the ranks in rank order, rounded to bf16, and the gate into the streams.
 pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq: []const i32) !void {
-    const ew = e.w.layers[li].engram_wkv orelse return;
-    const n = ch.n;
-    const prof = eh.io != null;
+    if (e.w.layers[li].engram_wkv == null) return;
     var tq = try engramRows(e, ch, eh, li, seq, false, true);
+    try engramGather(e, ch, eh, li, &tq);
+}
+
+/// Hash and read each prompt from its own start, then project and exchange both sets of rows together.
+/// The ordinary read-ahead state belongs to a single sequence, so a pair does not consult it.
+pub fn engramApplyMerged(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, a: []const i32, b: []const i32) !void {
+    const ew = e.w.layers[li].engram_wkv orelse return;
+    const j = std.mem.indexOfScalar(u16, e.c.engram_layers.slice(), @intCast(li)) orelse return error.NotAnEngramLayer;
+    const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
+    if ((eh.hi - eh.lo) * t.row_w != ew.k) return error.EngramShape;
+    try engramPost(e, ch);
+    var tq = if (eh.io != null) pstamp(e, eh) else 0;
+    var dst = ch.eb;
+    for ([_][]const i32{ a, b }) |seq| {
+        const rows = try readEngramRows(eh, seq, 0, seq.len, j, t);
+        try upload(e, dst, rows.ptr, rows.len * 2);
+        dst += rows.len * 2;
+    }
+    try mm(e, ch, ew, ch.eb, ew.k, ch.engramOut(e, ew.n), .fp32, ew.n);
+    try engramGather(e, ch, eh, li, &tq);
+}
+
+fn engramGather(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, tq: *u64) !void {
+    const ew = e.w.layers[li].engram_wkv.?;
+    const n = ch.n;
     const ek = ch.engramOut(e, ew.n); // where engramRows wrote the projection (TP2 on HIP: in place)
     // 2D chunks past the rings: the pair's sum then the pairs' bf16 halves (Two.engramSum), the same bits
     const psum = if (two2d(e)) |two| two.rings == null or n >= 64 else false;
@@ -1680,8 +1742,22 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     } else {
         if (two2d(e)) |two| try two.quarters(e, ek, ch.ekg, n, two.ew, 4) else try e.comm.allGather(.at(.prompt_engram, li), ek, ch.ekg, n * ew.n, .f32, e.s);
     }
-    if (prof) eh.p_x += lap(e, eh, &tq);
-    try engramGate(e, ch, eh, li, if (psum) .summed else .whole, &tq);
+    if (eh.io != null) eh.p_x += lap(e, eh, tq);
+    try engramGate(e, ch, eh, li, if (psum) .summed else .whole, tq);
+}
+
+fn readEngramRows(eh: *EngramHost, seq: []const i32, start: usize, n: usize, l: usize, t: engram_io.Table) ![]const u16 {
+    const cols = eh.hasher.cols();
+    const k = eh.hi - eh.lo;
+    const m = n * k;
+    eh.hasher.hashes(seq, start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
+    for (0..n) |r| {
+        for (0..k) |j| eh.flat[r * k + j] = eh.hashes[(r * eh.hasher.layers + l) * cols + eh.lo + j];
+    }
+    if (eh.paio) |aio| try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else try eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
+    const rows = eh.rows[0 .. m * t.row_w];
+    engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], rows, m, t.row_w, t.row_s, 8);
+    return rows;
 }
 
 /// engramApply up to its gather: the pending MoE post, the rows (read ahead when fillChunk's thread has them: a
@@ -1697,7 +1773,6 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
     const li32: u16 = @intCast(li);
     const l = std.mem.indexOfScalar(u16, c.engram_layers.slice(), li32) orelse return error.NotAnEngramLayer;
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
-    const cols = eh.hasher.cols();
     const k = eh.hi - eh.lo;
     const m = n * k;
     const prof = eh.io != null;
@@ -1711,12 +1786,7 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
         rows = st.rows[l][(ch.start - st.start) * k * t.row_w ..];
         if (ch.start + n == st.start + st.n) st.ready[l] = false;
     } else {
-        eh.hasher.hashes(seq, ch.start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
-        for (0..n) |r| {
-            for (0..k) |j| eh.flat[r * k + j] = eh.hashes[(r * eh.hasher.layers + l) * cols + eh.lo + j];
-        }
-        if (eh.paio) |aio| try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else try eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
-        engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
+        rows = try readEngramRows(eh, seq, ch.start, n, l, t);
     }
     if (m * t.row_w != n * ew.k) return error.EngramShape;
     if (prof) eh.p_rows += lap(e, eh, &tq);
@@ -1951,8 +2021,7 @@ fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: 
 /// row at or past replay), which ends here.
 pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, replay: usize, host_pos: []i64) !bool {
     try attnMixes(e, ch, li);
-    if (e.w.layers[li].comp_wkv == null) return error.NoKvSource;
-    try kvSourceUpdate(e, ch, cs, sh, li, false);
+    try replayKeys(e, ch, cs, sh, li);
     const first = @max(ch.start, replay) - ch.start;
     if (first >= ch.n) return false;
     if (first == 0) return true;
@@ -1973,6 +2042,12 @@ pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     try upload(e, ch.pos0, host_pos[first..].ptr, n * 8);
     ch.pos = ch.pos0;
     return true;
+}
+
+/// The replay boundary's compressor, separated so a pair can mix jointly and write each cache independently.
+pub fn replayKeys(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize) !void {
+    if (e.w.layers[li].comp_wkv == null) return error.NoKvSource;
+    try kvSourceUpdate(e, ch, cs, sh, li, false);
 }
 
 /// DSpark tap j (_forward_k at a tap layer): a pending MoE gather posted into the streams first (hc_post, not fused),
@@ -2010,14 +2085,15 @@ pub fn windowLogits(e: *const Engine, ch: *Chunk, r0: usize, rows: usize, out_l:
 /// its pre, the head's columns (one row through the head's own group, fp32) and their gather: head_g holds the
 /// prompt's logits, the ranks' columns in rank order.
 pub fn head(e: *const Engine, ch: *Chunk) !void {
+    try headAt(e, ch, ch.n - 1);
+}
+
+/// The stock one-row head at an explicit row. Only the first call posts the pending MoE gather.
+pub fn headAt(e: *const Engine, ch: *Chunk, row: usize) !void {
     const c = e.c;
-    const n = ch.n;
-    if (ch.pending) {
-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
-        ch.pending = false;
-    }
-    const last_h = ch.h + (n - 1) * c.hc * c.hidden * 2;
-    const last_pre = ch.pre + (n - 1) * c.hc * 4;
+    try engramPost(e, ch);
+    const last_h = ch.h + row * c.hc * c.hidden * 2;
+    const last_pre = ch.pre + row * c.hc * 4;
     try tri_basic.collapseNorm(e.t, last_h, last_pre, e.w.norm, ch.head_x, c.eps, 1, c.hidden);
     const hl = e.w.head;
     try mmRows(e, ch, 1, hl, ch.head_x, c.hidden, ch.headOut(e), .fp32, hl.n);
@@ -2034,6 +2110,38 @@ pub fn endLayer(ch: *Chunk) void {
 
 test "hd ** -0.5 as the served build passes it" {
     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
+}
+
+test "merged prompt gather interleaves segments within each rank" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const Fake = struct {
+        fn copy(dst: gpu.abi.Ptr, src: gpu.abi.Ptr, n: usize, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            const d: [*]u8 = @ptrCast(dst.?);
+            const s: [*]const u8 = @ptrCast(src.?);
+            @memcpy(d[0..n], s[0..n]);
+            return gpu.abi.success;
+        }
+    };
+    var d: gpu.Driver = undefined;
+    d.api.hipMemcpyDtoDAsync = Fake.copy;
+    var c: Config = undefined;
+    c.hidden = 2;
+    var e: Engine = undefined;
+    e.c = &c;
+    e.world = 2;
+    e.d = &d;
+    e.s = .{ .d = &d, .handle = null };
+
+    for (1..batch_max_rows + 1) |n| {
+        var src: [2 * 2 * batch_max_rows]f32 = undefined;
+        var dst: [2 * 2 * 2 * batch_max_rows]f32 = @splat(-1);
+        for (0..2) |i| {
+            for (0..2) |rank| @memset(src[rank * n * c.hidden ..][0 .. n * c.hidden], @floatFromInt(2 * rank + i));
+            try placeGather(&e, n, i, @intFromPtr(&src), @intFromPtr(&dst));
+        }
+        for (dst[0 .. 4 * n * c.hidden], 0..) |v, j| try std.testing.expectEqual(@as(f32, @floatFromInt(j / (n * c.hidden))), v);
+        for (dst[4 * n * c.hidden ..]) |v| try std.testing.expectEqual(@as(f32, -1), v);
+    }
 }
 
 test "R3 upload cache keeps ZIP ring tables private across reuse" {

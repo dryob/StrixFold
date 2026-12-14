@@ -321,6 +321,8 @@ pub const Model = struct {
     arena: prompt.Arena,
     eng: prompt.Engine,
     ch: prompt.Chunk,
+    prompt_batch: bool = false,
+    pair_gather: u64 = 0, // [rank, batch_max_rows, D] fp32, one segment at a time
     // TF_DS_PREFILL_SPLIT: a chunk's second half (fillSplit; ch then holds the first), and the fewest rows of a first
     // half worth splitting for (0: off)
     ch2: ?prompt.Chunk = null,
@@ -433,6 +435,7 @@ pub const Model = struct {
         if (round_twice != 0) std.log.info("dsv41: TF_DS_ROUND_TWICE={d}: every decode round runs twice (a replay test)", .{round_twice});
         r9700.shared = if (std.c.getenv("TF_DS_R9700")) |v| (if (std.mem.eql(u8, std.mem.span(v), "shared")) true else if (std.mem.span(v).len == 0) false else return error.BadSetting) else false; // every rank alike
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
+        m.prompt_batch = gpu.backend == .hip and o.world == 2 and o.streams >= 2 and prompt.envBatch();
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         weights.fuse_shared = if (std.c.getenv("TF_DS_SHARED_FUSE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
         weights.embed_link = if (std.c.getenv("TF_DS_EMBED_LINK")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
@@ -627,8 +630,9 @@ pub const Model = struct {
             const ready_flag = " engram_startup=1";
             const keep_flag = " inline_keep=1"; // snap_save also carries the absolute cut; disk layout unchanged
             const tail_flag = " r9_tail_v2=1";
-            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len]u8 = undefined;
-            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "" });
+            const pair_flag = " prompt_batch=1"; // handshake only: no change to the ordinary prompt-cache namespace
+            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len + pair_flag.len]u8 = undefined;
+            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "", if (m.prompt_batch) pair_flag else "" });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
@@ -803,6 +807,11 @@ pub const Model = struct {
             std.log.info("dsv41: TF_DS_EMBED_LINK: rank 0's embedding rows reach this rank over the collective (rows a launch at most {d}; this rank {s} the table)", .{ cap, if (o.rank == 0) "keeps" else "does not load" });
         }
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
+        m.pair_gather = 0;
+        if (m.prompt_batch) {
+            m.pair_gather = try m.arena.take(o.world * prompt.batch_max_rows * c.hidden * 4);
+            m.ch.head_b = try m.arena.take(o.world * m.w.head.n * 4);
+        }
         m.ch2 = try prompt.Chunk.initSplitHalf(&m.eng, &m.arena, caps[1], m.context_cap, &m.ch, split_blas_ws, m.split_zip, m.phase_timer);
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
         m.blas = try blas.Blas.open(m.stream, m.ch.blas_ws);
@@ -1430,6 +1439,87 @@ pub const Model = struct {
             }
         }
         return m.fillWhole(seq, start, n, replay);
+    }
+
+    /// One layer pass over two fresh text prompts. The caller owns distinct live slots and extents.
+    /// A's last-row logits are in ch.head_b, B's are in ch.head_g.
+    pub fn fillMerged(m: *Model, a: []const i32, b: []const i32, slot_a: usize, base_a: usize, slot_b: usize, base_b: usize) !void {
+        if (!m.prompt_batch) return error.NeedsPromptBatch;
+        const e = &m.eng;
+        const c = e.c;
+        const ch = &m.ch;
+        const n = a.len;
+        if (n == 0 or b.len != n or n > @min(c.window, prompt.batch_max_rows) or 2 * n > ch.cap or n > m.caches.cap) return error.BadChunk;
+        if (slot_a == slot_b or slot_a >= m.streams or slot_b >= m.streams) return error.BadSlot;
+        const gap = @max(base_a, base_b) - @min(base_a, base_b);
+        if (gap < n or @max(base_a, base_b) > m.caches.cap -| n) return error.BadView;
+        for ([_][]const i32{ a, b }, 0..) |seq, i| for (seq, m.ids64[i * n ..][0..n]) |id, *out| {
+            if (id < 0 or @as(u32, @intCast(id)) >= c.vocab or c.image_token == @as(u32, @intCast(id))) return error.MergeNeedsText;
+            out.* = id;
+        };
+        const views = [2]prompt.Caches{ try m.caches.view(e, slot_a, base_a), try m.caches.view(e, slot_b, base_b) };
+
+        m.joinAhead(); // no single-sequence reader may own the AIO lane while this pair reads
+        const saved_aux = e.t.aux;
+        e.t.aux = &m.prompt_aux;
+        defer e.t.aux = saved_aux;
+        const saved_spans = ch.spans;
+        ch.spans = &.{};
+        defer ch.spans = saved_spans;
+        // These short prompts have no interior keep cut. Don't patch the state of a paused long prompt.
+        const saved_cuts = e.cuts;
+        for (&e.cuts) |*cut| cut.at = 0;
+        defer e.cuts = saved_cuts;
+
+        try prompt.beginMerged(e, ch, m.ids64[0 .. 2 * n], n, m.host_pos);
+        var seg = ch.*;
+        seg.n = n;
+        seg.ga = m.pair_gather;
+        seg.gm = m.pair_gather;
+        const slots = [2]usize{ slot_a, slot_b };
+        var shared: [2]prompt.Shared = .{ .{}, .{} };
+        for (e.w.layers, 0..) |lay, li| {
+            const kv_done = li == c.layers / 2;
+            if (kv_done) {
+                // As in fillWhole's replay=0, post/mix once here to make the decoder's initial keys,
+                // then do its normal attention mix below. Only the compressor is segment-local.
+                try prompt.attnMixes(e, ch, li);
+                for (&views, &shared, 0..) |*cs, *sh, i| {
+                    prompt.placeSegment(e, ch, &seg, i);
+                    try prompt.replayKeys(e, &seg, cs, sh, li);
+                }
+            }
+            if (lay.engram_wkv != null) try prompt.engramApplyMerged(e, ch, if (m.eh) |*eh| eh else return error.NoEngramTables, li, a, b);
+            try prompt.attnMixes(e, ch, li);
+            if (m.dr != null) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+            for (&views, &shared, slots, 0..) |*cs, *sh, slot, i| {
+                prompt.placeSegment(e, ch, &seg, i);
+                try prompt.attention(e, &seg, cs, sh, li, m.rings[li] + slot * e.ringBytes(), 0, kv_done);
+                try prompt.gather(e, &seg, seg.attnOut(e), seg.ga, .at(.prompt_attn, li));
+                try prompt.placeGather(e, n, i, seg.ga, ch.ga);
+            }
+            try prompt.ffnMixes(e, ch, li);
+            for (0..2) |i| {
+                prompt.placeSegment(e, ch, &seg, i);
+                try prompt.moe(e, &seg, li);
+                try prompt.gather(e, &seg, seg.moeOut(e), seg.gm, .at(.prompt_moe, li));
+                try prompt.placeGather(e, n, i, seg.gm, ch.gm);
+            }
+            prompt.endLayer(ch);
+        }
+        ch.upload_cache = seg.upload_cache; // one cache tracks the same device tables for both equal segment shapes
+        try prompt.headAt(e, ch, n - 1);
+        try gpu.copyD2DAsync(e.d, e.s.handle, ch.head_b, ch.head_g, e.world * e.w.head.n * 4);
+        try prompt.headAt(e, ch, 2 * n - 1);
+        if (m.dr) |*dr| {
+            const dw = c.hidden;
+            for (slots, 0..) |slot, i| {
+                for (0..c.dspark_taps.slice().len) |j| {
+                    try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j) + i * n * dw * 2, dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, n);
+                }
+                try dr.absorb(e, ch, &m.dpool.?, slot, dr.at, n, 0);
+            }
+        }
     }
 
     /// Where fillSplit cuts a chunk of n rows whose first `enc` rows are before the replay cut: near n / 2, the first
@@ -2183,11 +2273,16 @@ pub const Model = struct {
 
     /// The prompt's logits on the host (after a fill's last chunk).
     pub fn promptLogitsHost(m: *Model) ![]const f32 {
+        return m.promptLogitsHostAt(m.ch.head_g);
+    }
+
+    /// Last-row logits at a prompt head buffer. The next read reuses the same host slice.
+    pub fn promptLogitsHostAt(m: *Model, src: u64) ![]const f32 {
         const d = m.ctx.d;
         try m.stream.synchronize();
         m.zip_trace.flush();
         try m.coll.check();
-        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0..m.vocab]), m.ch.head_g);
+        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0..m.vocab]), src);
         return m.logits[0..m.vocab];
     }
 
@@ -2243,6 +2338,34 @@ pub const Model = struct {
         }
     }
 };
+
+test "merged prompt rejects ineligible requests before launching" {
+    var m: Model = undefined;
+    m.prompt_batch = false;
+    try std.testing.expectError(error.NeedsPromptBatch, m.fillMerged(&.{1}, &.{2}, 0, 0, 1, 8));
+
+    var c: Config = undefined;
+    c.window = 128;
+    c.vocab = 16;
+    c.image_token = 15;
+    m.eng.c = &c;
+    m.ch.cap = 16;
+    m.caches.cap = 32;
+    m.prompt_batch = true;
+    m.streams = 2;
+    var ids: [16]i64 = undefined;
+    m.ids64 = &ids;
+    try std.testing.expectError(error.BadChunk, m.fillMerged(&.{}, &.{}, 0, 0, 1, 8));
+    try std.testing.expectError(error.BadChunk, m.fillMerged(&.{1}, &.{ 2, 3 }, 0, 0, 1, 8));
+    const long: [prompt.batch_max_rows + 1]i32 = @splat(1);
+    try std.testing.expectError(error.BadChunk, m.fillMerged(&long, &long, 0, 0, 1, 16));
+    try std.testing.expectError(error.BadSlot, m.fillMerged(&.{1}, &.{2}, 0, 0, 0, 8));
+    try std.testing.expectError(error.BadView, m.fillMerged(&.{ 1, 2 }, &.{ 2, 3 }, 0, 0, 1, 1));
+    try std.testing.expectError(error.BadView, m.fillMerged(&.{ 1, 2 }, &.{ 2, 3 }, 0, 0, 1, 31));
+    try std.testing.expectError(error.MergeNeedsText, m.fillMerged(&.{1}, &.{-2}, 0, 0, 1, 8));
+    try std.testing.expectError(error.MergeNeedsText, m.fillMerged(&.{1}, &.{15}, 0, 0, 1, 8));
+    try std.testing.expectError(error.MergeNeedsText, m.fillMerged(&.{1}, &.{16}, 0, 0, 1, 8));
+}
 
 test "inline keep restores only prefix rows across both ZIP halves and the disk grid" {
     if (gpu.backend != .hip) return error.SkipZigTest;
