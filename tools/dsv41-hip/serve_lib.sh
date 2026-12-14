@@ -365,23 +365,31 @@ serve_unit_start() {
     die "systemd-run --user could not start unit $unit on $(hostname) (SPAWN_UNIT=1 needs a user manager)"
 }
 
-# serve_spawn PIDFILE LOG LOCKED: start SERVE_CMD with exactly SERVE_ENV in the background (on ENGINE_CPUS when set),
-# under this box's GPU lock unless LOCKED is 1 (the caller holds it); PIDFILE gets the rank's own pid (not the lock
-# wrapper's: a signal to it reaches the rank), written once the lock is held and the rank starts. SPAWN_UNIT=1: the
-# rank runs as the transient user unit tfp-rank<R>-<run id> instead of a nohup'd child of this session.
+# serve_spawn PIDFILE LOG [--locked | --external-lock PIDFILE]: start SERVE_CMD with exactly SERVE_ENV under the
+# GPU lock. --locked requires this run's watcher; --external-lock names a live caller-owned holder's PID receipt.
+# The rank writes its own PID (not the lock wrapper's) on admission. With SPAWN_UNIT=1 it runs in a transient user
+# unit tfp-rank<R>-<run id>, otherwise as a nohup'd child of this session.
 serve_spawn() {
-  local pidfile=$1 log=$2 locked=$3 lock=() pin=() wrap=() wv=WRAP$RANK
-  [ "$locked" = 1 ] || lock=(flock -w "$LOCK_WAIT_S" /var/tmp/halo-gpu.lock)
+  local pidfile=$1 log=$2 lock=() admission=() pin=() wrap=() wv=WRAP$RANK
+  shift 2
+  case $#:${1:-} in
+    0:) lock=(flock -w "$LOCK_WAIT_S" /var/tmp/halo-gpu.lock);;
+    1:--locked) admission=(--locked "${pidfile%/*}/lock.pid");;
+    2:--external-lock)
+      [[ $2 = /* ]] || die "--external-lock needs an absolute holder PID file path"
+      admission=(--external-lock "$2");;
+    *) die "usage: start [--locked | --external-lock PIDFILE]";;
+  esac
   [ -n "${ENGINE_CPUS:-}" ] && pin=(taskset -c "$ENGINE_CPUS")
   [ -n "${!wv:-}" ] && read -ra wrap <<< "${!wv}"
-  rm -f "$pidfile"
   local i
   if [ "$SPAWN_UNIT" = 1 ]; then
     local unit; unit=$(serve_unit "rank$RANK" "$(dirname "$pidfile")")
     : > "$log"
-    serve_unit_start "$unit" "$log" "${lock[@]}" "$SERVE_TOOLS/pidexec.sh" "$pidfile" "${pin[@]}" env -i "${SERVE_ENV[@]}" "${wrap[@]}" "${SERVE_CMD[@]}"
+    serve_unit_start "$unit" "$log" "${lock[@]}" "$SERVE_TOOLS/pidexec.sh" "$pidfile" "${admission[@]}" \
+      "${pin[@]}" env -i "${SERVE_ENV[@]}" "${wrap[@]}" "${SERVE_CMD[@]}"
     for i in $(seq 1 "$LOCK_WAIT_S"); do
-      [ -s "$pidfile" ] && return 0
+      [ -n "$(serve_pid "$pidfile")" ] && return 0
       systemctl --user is-active --quiet "$unit" || die "the rank did not start (unit $unit ended: lock wait or exec failed; $log)"
       sleep 1
     done
@@ -389,10 +397,11 @@ serve_spawn() {
     die "the GPU lock on $(hostname) was not free within ${LOCK_WAIT_S}s"
   fi
   # in the run's directory (the log's): the deployment is read-only, and a wrapper (rocprofv3) writes beside it
-  (cd "$(dirname "$log")" && exec nohup "${lock[@]}" sh -c 'echo $$ > "$0"; exec "$@"' "$pidfile" "${pin[@]}" env -i "${SERVE_ENV[@]}" "${wrap[@]}" "${SERVE_CMD[@]}") </dev/null >"$log" 2>&1 &
+  (cd "$(dirname "$log")" && exec nohup "${lock[@]}" "$SERVE_TOOLS/pidexec.sh" "$pidfile" "${admission[@]}" \
+    "${pin[@]}" env -i "${SERVE_ENV[@]}" "${wrap[@]}" "${SERVE_CMD[@]}") </dev/null >"$log" 2>&1 &
   local wrapper=$!
   for i in $(seq 1 "$LOCK_WAIT_S"); do
-    [ -s "$pidfile" ] && return 0
+    [ -n "$(serve_pid "$pidfile")" ] && return 0
     kill -0 "$wrapper" 2>/dev/null || die "the rank did not start (lock wait or exec failed; $log)"
     sleep 1
   done
@@ -403,51 +412,83 @@ serve_spawn() {
 serve_latest() { basename "$(readlink "$RUN_ROOT/latest" 2>/dev/null)" 2>/dev/null || true; }
 
 # serve_pid FILE: the live pid in FILE, or nothing.
-serve_pid() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null && cat "$1"; return 0; }
+serve_pid() (
+  source "$SERVE_TOOLS/pidfile.sh"
+  pidfile_live "$1" || true
+)
 
 # serve_stop PIDFILE NAME: SIGTERM, then SIGKILL after STOP_TIMEOUT_S.
-serve_stop() {
-  local pid; pid=$(serve_pid "$1")
+serve_stop() (
+  source "$SERVE_TOOLS/pidfile.sh"
+  local pid identity; pid=$(serve_pid "$1")
   [ -n "$pid" ] || { echo "$2: not running"; return 0; }
-  kill -TERM "$pid"
+  identity=$(pidfile_identity "$pid" 2>/dev/null) || return 0
+  [ "$(serve_pid "$1")" = "$pid" ] && kill -TERM "$pid" 2>/dev/null || return 0
   local i
-  for i in $(seq 1 "$STOP_TIMEOUT_S"); do kill -0 "$pid" 2>/dev/null || { echo "$2: stopped ($pid)"; return 0; }; sleep 1; done
-  kill -KILL "$pid" 2>/dev/null || true
-  echo "$2: killed after ${STOP_TIMEOUT_S}s ($pid)"
-}
+  for i in $(seq 1 "$STOP_TIMEOUT_S"); do
+    [ "$(pidfile_identity "$pid" 2>/dev/null)" = "$identity" ] || { echo "$2: stopped ($pid)"; return 0; }
+    sleep 1
+  done
+  if [ "$(pidfile_identity "$pid" 2>/dev/null)" = "$identity" ] && kill -KILL "$pid" 2>/dev/null; then
+    echo "$2: sent SIGKILL after ${STOP_TIMEOUT_S}s ($pid)"
+  fi
+)
 
 # serve_lock_hold DIR [WAIT_S]: hold this box's GPU lock for the run (a holder process; its pid in DIR/lock.pid once
 # held), waiting at most WAIT_S (default LOCK_WAIT_S); a holder that did not get it in time is taken down, never left.
 # The holder (lock_watch.sh) lets the lock go when this box's rank (DIR/rank<R>.pid) ends, also when nothing stopped it.
 serve_lock_hold() {
   local dir=$1 wait=${2:-$LOCK_WAIT_S} i
-  rm -f "$dir/lock.pid"
-  [ -n "$(serve_pid "$dir/rank$RANK.pid")" ] || rm -f "$dir/rank$RANK.pid"  # an earlier rank's, in a reused run dir
+  local watch=("$SERVE_TOOLS/lock_watch.sh" "$dir/rank$RANK.pid" "${LOCK_STARTUP_S:-}" "$dir/lock.pid")
+  [ -z "$(serve_pid "$dir/lock.pid")" ] || die "run already holds the GPU lock: $dir"
   if [ "$SPAWN_UNIT" = 1 ]; then  # the holder as a unit (tfp-lock<R>-<run id>): it must outlive this session too
     local unit; unit=$(serve_unit "lock$RANK" "$dir")
-    serve_unit_start "$unit" "$dir/lock.log" flock -w "$wait" /var/tmp/halo-gpu.lock "$SERVE_TOOLS/pidexec.sh" "$dir/lock.pid" \
-      "$SERVE_TOOLS/lock_watch.sh" "$dir/rank$RANK.pid"
+    serve_unit_start "$unit" "$dir/lock.log" flock -F -w "$wait" /var/tmp/halo-gpu.lock "${watch[@]}"
     for i in $(seq 1 "$wait"); do
-      [ -s "$dir/lock.pid" ] && return 0
+      [ -n "$(serve_pid "$dir/lock.pid")" ] && return 0
       systemctl --user is-active --quiet "$unit" || break
       sleep 1
     done
-    [ -s "$dir/lock.pid" ] && return 0
-    systemctl --user stop "$unit" >/dev/null 2>&1 || true; rm -f "$dir/lock.pid"
+    serve_lock_finish "$dir" systemctl --user stop "$unit" && return 0
     die "the GPU lock on $(hostname) was not free within ${wait}s"
   fi
-  nohup flock -w "$wait" /var/tmp/halo-gpu.lock sh -c "echo \$\$ > '$dir/lock.pid'; exec '$SERVE_TOOLS/lock_watch.sh' '$dir/rank$RANK.pid'" \
-    </dev/null >/dev/null 2>&1 &
+  nohup flock -F -w "$wait" /var/tmp/halo-gpu.lock "${watch[@]}" </dev/null >"$dir/lock.log" 2>&1 &
   local holder=$!
   for i in $(seq 1 "$wait"); do
-    [ -s "$dir/lock.pid" ] && return 0
+    [ -n "$(serve_pid "$dir/lock.pid")" ] && return 0
     kill -0 "$holder" 2>/dev/null || break
     sleep 1
   done
-  [ -s "$dir/lock.pid" ] && return 0
-  # flock gave up, or got the lock just now: its child (the sleeping holder) and flock itself go
-  pkill -P "$holder" 2>/dev/null; kill "$holder" 2>/dev/null; rm -f "$dir/lock.pid"
+  serve_lock_finish "$dir" kill "$holder" && return 0
   die "the GPU lock on $(hostname) was not free within ${wait}s"
 }
 
-serve_lock_release() { local pid; pid=$(serve_pid "$1/lock.pid"); [ -n "$pid" ] && kill "$pid"; rm -f "$1/lock.pid"; return 0; }
+# A holder which has published wins; otherwise cancel the pending acquisition under its publication guard.
+serve_lock_finish() (
+  local dir=$1; shift
+  exec 9>"$dir/rank$RANK.pid.guard" && flock -x 9 || return 1
+  [ -n "$(serve_pid "$dir/lock.pid")" ] && return 0
+  "$@" >/dev/null 2>&1 || true
+  return 1
+)
+
+serve_lock_release() (
+  local rankpid=$1/rank$RANK.pid file=$1/lock.pid
+  [ -d "$1" ] || return 0
+  source "$SERVE_TOOLS/pidfile.sh"
+  exec 9>"$rankpid.guard" && flock -x 9 || return 1
+  if pidfile_live "$rankpid" >/dev/null; then
+    echo "GPU lock not released: rank $RANK is still running" >&2
+    return 1
+  fi
+  # A new watcher sees the withdrawal under the same guard. A legacy watcher requires a signal.
+  if [ ! -e "$file.identity" ]; then
+    local pid; pid=$(serve_pid "$file")
+    if [ -n "$pid" ] && ! tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fxq -- "$rankpid"; then
+      echo "GPU lock not released: cannot identify the legacy watcher for rank $RANK" >&2
+      return 1
+    fi
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+  fi
+  rm -f -- "$file" "$file.deadline"
+)
