@@ -608,6 +608,15 @@ pub const Model = struct {
         };
         m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
         errdefer m.w.deinit();
+        var r9_edit: r9700.EditIdentity = .{};
+        if (m.edit_id.len != 0) {
+            r9_edit.id = try std.fmt.parseInt(u64, m.edit_id, 16);
+            for (m.w.layers) |lay| for ([_]?weights.Edit{ lay.wo_b_edit, if (lay.shared) |sh| sh.edit else null }) |maybe| {
+                if (maybe) |ed| r9_edit.require_bound = r9_edit.require_bound or ed.rank > 1;
+            };
+        }
+        // The separate fixed P14 replay pack and kernels still implement only rank-one edits.
+        if (m.tail.enabled and r9_edit.require_bound) return error.NotPortedYet;
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
         if (weights.draft_experts_r9700) {
             const ds = m.w.dspark.?;
@@ -709,8 +718,8 @@ pub const Model = struct {
                     false;
                 // no slab or no ready helper: the model starts all the same; the first round finds the offload
                 // unavailable (Model.r9Usable), trips the breaker and both ranks run as without TF_DS_R9700
-                m.r9 = r9700.R9700.open(d, m.kit, caps.wall_clock_hz) catch |err| switch (err) {
-                    error.R9700NoSlab, error.R9700HelperNotReady, error.R9700SlabSize => blk: {
+                m.r9 = r9700.R9700.open(d, m.kit, caps.wall_clock_hz, r9_edit) catch |err| switch (err) {
+                    error.R9700NoSlab, error.R9700HelperNotReady, error.R9700SlabSize, error.R9700EditMismatch => blk: {
                         std.log.warn("dsv41: TF_DS_R9700=shared but the helper is not usable ({t}): serving without the offload", .{err});
                         break :blk null;
                     },

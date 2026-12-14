@@ -185,6 +185,8 @@ struct Prep {U64 x;int32_t stride;U64 pick,sg,su,xg,xu;int32_t k,slots,e,r;U64 i
 struct Group {U64 xa,xb,wa,wb,ka,kb,ids,count,members,z;int32_t k,n,p,sk,maxm,slots;tf_ds_exl3_decode_epi ep;};
 struct Swiglu {U64 g,u;int64_t ld;U64 h;int64_t ldh;int32_t rows,width;float limit;};
 struct Edit {U64 r,g;float alpha;U64 y;int64_t ldy;U64 out;int64_t ldo;int32_t n,accumulate;};
+struct EditK {U64 r,g;float alpha;U64 y;int64_t ldy;U64 out;int64_t ldo;int32_t n,accumulate;uint32_t rank;};
+static_assert(offsetof(EditK,rank)==sizeof(Edit));
 static_assert(sizeof(Prep)==152 && offsetof(Prep,epoch)==144);
 static_assert(sizeof(Group)==248 && offsetof(Group,ep)==104);
 static_assert(offsetof(Edit,y)==24 && offsetof(Swiglu,limit)==48);
@@ -321,14 +323,14 @@ __global__ void __launch_bounds__(FT) drx_front(const uint4* src,uint4* xdst,con
 
 struct Engine {
     struct Linear {U64 t,su,sv,tp,kp;int k2;};
-    struct Layer {Linear w[3];U64 r=0,g=0;float alpha=0;};
+    struct Layer {Linear w[3];U64 r=0,g=0;float alpha=0;uint32_t rank=0;};
     // a drafter stage: exl3_experts' tables (weights.zig Experts) of its 129 whole experts, the gate and its bias
     struct Stage {U64 tp[3],k2[3],suh_g,suh_u,svh_g,svh_u,suh_d,svh_d,gate_w,gate_b;};
     hipStream_t stream{};
     hipStream_t dstream{};   // the drafter graphs' (and armed heads') own stream: a head's no-op chain after a request of
                              // another class never sits in front of a shared-expert graph
     hipModule_t ex{},dense{},drx{};
-    hipFunction_t prep{},gu{},down{},rot{},gl[2]{},swi{},edit{};
+    hipFunction_t prep{},gu{},down{},rot{},gl[2]{},swi{},edit{},edit_k{};
     hipFunction_t dprep{},dgu{},ddown{};
     // drafter options (environment, read at start; the defaults keep cadb5fd's computation):
     //  TF_P5_DRX_SKG (4): gate / up's K splits (4, 8, 16 or 20: 320 k tiles over SKG splits x 4 waves)
@@ -361,6 +363,8 @@ struct Engine {
     // the drafter graphs' GPU stamps (drx_front, drx_reply): host-mapped, coherent; the server reads them after each graph
     volatile U64* stamps=nullptr;U64* stamps_dev=nullptr;
     int W=tier_s::W;
+    U64 edit_id=0;
+    bool bound_edit=false;
     U64 alloc(size_t n,const void* p=nullptr){
         void* q;HIP(hipMalloc(&q,n));memory.push_back(q);
         if(p)HIP(hipMemcpy(q,p,n,hipMemcpyHostToDevice));else HIP(hipMemset(q,0,n));
@@ -381,21 +385,24 @@ struct Engine {
         std::ifstream f(weights,std::ios::binary);
         auto read=[&](void* to,size_t n){require(bool(f.read(static_cast<char*>(to),n)),"truncated weights");};
         char tag[8];uint32_t dims[4];read(tag,8);read(dims,16);
-        require(!memcmp(tag,"TFP5WG01",8)&&dims[0]==L&&dims[1]==D&&(dims[2]==tier_s::W||(!slab&&dims[2]==tier_s::W/2))&&!dims[3],"wrong weight pack format");
+        const bool v1=!memcmp(tag,"TFP5WG01",8),v2=!memcmp(tag,"TFP5WG02",8);
+        require((v1||v2)&&dims[0]==L&&dims[1]==D&&(dims[2]==tier_s::W||(!slab&&dims[2]==tier_s::W/2))&&!dims[3],"wrong weight pack format");
         W=dims[2];
+        if(v2){read(&edit_id,8);bound_edit=true;}
         std::vector<char> buf(size_t(D)*W*10/16);
-        auto dev=[&](size_t n){read(buf.data(),n);return alloc(n,buf.data());};
+        auto dev=[&](size_t n){if(n>buf.size())buf.resize(n);read(buf.data(),n);return alloc(n,buf.data());};
         for(int l=0;l<L;++l){
-            auto& a=layers[l];uint32_t edited;read(&edited,4);
-            require(edited==uint32_t(l>=10 && l<=36),"wrong edit layer set");
+            auto& a=layers[l];read(&a.rank,4);
+            require(a.rank<=uint32_t(v1?1:D),"invalid shared edit rank");
+            if(a.rank>1&&!edit_k)fn(&edit_k,dense,"dense_edit_k");
             for(int j=0;j<3;++j){
                 auto& w=a.w[j];read(&w.k2,4);require(w.k2==8||w.k2==10,"invalid K2");
                 int k=j==2?W:D,n=j==2?D:W;
                 w.t=dev(size_t(k)*n*w.k2/16);w.su=dev(2*k);w.sv=dev(2*n);
-                if(!edited){w.tp=upload(w.t);w.kp=upload(w.k2);}
+                if(!a.rank){w.tp=upload(w.t);w.kp=upload(w.k2);}
             }
             require(a.w[0].k2==a.w[1].k2,"gate/up K2 mismatch");
-            if(edited){a.r=dev(4*D);a.g=dev(4*D);read(&a.alpha,4);require(std::isfinite(a.alpha),"nonfinite alpha");}
+            if(a.rank){a.r=dev(4*size_t(a.rank)*D);a.g=dev(4*D);read(&a.alpha,4);require(std::isfinite(a.alpha),"nonfinite alpha");}
         }
         require(f.peek()==std::char_traits<char>::eof()&&!f.bad(),"trailing weight data");
         x=alloc(2*R*D);y=alloc(4*R*D);xg=alloc(2*R*D);xu=alloc(2*R*D);xd=alloc(2*R*W);
@@ -550,11 +557,12 @@ struct Engine {
     }
     void compute(int layer,int r){
         const auto& a=layers[layer];
-        if(!a.r){plain(a,r);return;}
+        if(!a.rank){plain(a,r);return;}
         linear(r,a,false);
         launch(swi,dim3((r*W+255)/256),256,0,stream,Swiglu{g,u,W,h,W,r,W,10});
         linear(r,a,true);
-        launch(edit,dim3(r),256,0,stream,Edit{a.r,a.g,a.alpha,raw,D,y,D,D,0});
+        if(a.rank==1)launch(edit,dim3(r),256,0,stream,Edit{a.r,a.g,a.alpha,raw,D,y,D,D,0});
+        else launch(edit_k,dim3(r),256,4*a.rank,stream,EditK{a.r,a.g,a.alpha,raw,D,y,D,D,0,a.rank});
     }
     // a request's layer: 0 .. L-1 the target's shared experts (as before), L .. L+DS-1 a drafter stage's whole MoE
     // layers L .. L+DS-1: stage l-L whole; L+DS .. L+2DS-1 (TF_P5_DRX_ROUTED_ONLY): stage l-L-DS, routed slots only
@@ -717,7 +725,7 @@ void server(Mapping& m,Engine& e,int rate_khz,const char* kit){
                (unsigned long long)tail->pack.limit,double(ns()-t0)/1e6);
         fprintf(stderr,"P14 ready streams=%d peak_rss_kib=%ld\n",tail->mem.copy ? 2 : 1,peak);
     }
-    U64 last=start_epoch(*m.cpu,ns());
+    U64 last=start_epoch(*m.cpu,ns(),e.edit_id,e.bound_edit);
     const uint32_t epoch=acquire(&m.cpu->epoch);
     printf("READY pid=%d helper epoch=%u last=%llu graphs=%d\n",getpid(),epoch,(unsigned long long)last,layers*R);fflush(stdout);
     // Idle backoff (helper4): spin only while traffic is recent. After TF_P5_IDLE_SPIN_US (default 30000) without a request the loop
@@ -1012,7 +1020,7 @@ void run_client(Mapping& m,Engine& e,int rate,const std::string& mode){
             expected[l].assign(ref.begin(),ref.begin()+r*D);
         }
         for(int rep=0;rep<=24;++rep)for(int j=0;j<L;++j){
-            int l=(j*17+rep*3)%L, type=l>=10&&l<=36;
+            int l=(j*17+rep*3)%L, type=e.layers[l].rank!=0;
             auto q=c.send(l,r,20000);
             if(q.code!=ok){fprintf(stderr,"verify reply r=%d layer=%d rep=%d code=%u us=%.2f\n",r,l,rep,q.code,q.us);require(false,"missing or rejected verify reply");}
             if(rep){times[type].push_back(q.us);over[type]+=q.us>=300;}
@@ -1026,7 +1034,7 @@ void run_client(Mapping& m,Engine& e,int rate,const std::string& mode){
             }
         }
         for(int t=0;t<2;++t){
-            auto& v=times[t];std::sort(v.begin(),v.end());
+            auto& v=times[t];if(v.empty())continue;std::sort(v.begin(),v.end());
             auto pct=[&](int p){return v[(v.size()*p+99)/100-1];};
             printf("PASS %s r=%d n=%zu p50_us=%.3f p99_us=%.3f max_us=%.3f cold_max_us=%.3f over300=%zu max_abs=%.9g rmse=%.9g\n",t?"edited":"plain",r,v.size(),pct(50),pct(99),v.back(),coldmax[t],over[t],maxerr[t],std::sqrt(sse[t]/count[t]));
         }

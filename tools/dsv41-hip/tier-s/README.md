@@ -37,7 +37,16 @@ The scripts contain no host name, address, path or service name: everything come
 ## Setup (once)
 
 1. Build the engine (`tools/dsv41-hip/zig_build.sh native-hip …`) for **both** ranks and put the result in `$TIER_S_DIR/bin` (`tf-dsv41-lanes`, `tensorfold-native`) and `$TIER_S_DIR/kit` (the kernel kit), on both hosts. Both ranks must carry the same build: the handshake compares the kit manifest.
-2. Build the helper: `helper/build.sh OUTDIR` inside the container the ranks run in; copy `OUTDIR/helper` and the `*.hsaco` to `$TIER_S_DIR/run/` on the rank 0 host. Prepare `weights.bin` (the shared experts) in `$TIER_S_WEIGHTS_DIR`.
+2. Build the helper: `helper/build.sh OUTDIR` inside the container the ranks run in; copy `OUTDIR/helper` and the `*.hsaco` to `$TIER_S_DIR/run/` on the rank 0 host. Prepare `weights.bin` (the shared experts) in `$TIER_S_WEIGHTS_DIR`. For a new pack, stage it offline:
+
+   ```sh
+   python3 -I helper/stage_shared.py weights.bin --base /path/to/exl3-checkpoint \
+     --base-id 'REPO@REV' --edit /path/to/ranks-edit.safetensors
+   ```
+
+   Run the command from `tools/dsv41-hip/tier-s`. Omit `--edit` for a plain pack. The helper's shared kernels
+   require K2 8 or 10. Existing `TFP5WG01` packs still load; rank-k edits use `TFP5WG02` and a rebuilt helper kit.
+   The rank compares the helper's pack edit ID before using it.
 3. Rank 0 host, as root: copy `tier-s.env.example` to `/etc/tier-s/tier-s.env`, fill it in; copy `rank.sh`, `install.sh`, `tier-s.sh`, `r9-pin.sh`, `ups.py` to `$TIER_S_DIR/ops/` (`rank.sh` also to `$TIER_S_DIR/`); `install.sh stage`; `install.sh enable`; reboot (or `systemctl start tier-s-boot tier-s-rank0`).
 4. Rank 1 host: copy `rank.sh`, `rank1-stop.sh` to `$TIER_S_DIR/`; install `rank1-drop-in.conf` as `~/.config/systemd/user/<rank1 unit>.service.d/50-tier-s.conf`; `systemctl --user daemon-reload`; restart the unit.
 5. `tier-s.sh status` on the rank 0 host.

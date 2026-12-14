@@ -32,6 +32,8 @@ const off = struct {
     const done_seq = 256;
     const status = 448;
     const heartbeat_ns = 512;
+    const edit_id = 640;
+    const edit_epoch = 648;
 };
 
 /// r9700.hip's R9State: rank 0's own mapped coherent words.
@@ -252,6 +254,17 @@ pub const Counters = struct {
 /// r9700.hip's reasons for the sticky `failed` (State.reason).
 const reason_names = [_][]const u8{ "?", "slab header", "a request still outstanding", "deadline", "another helper epoch", "done past seq", "helper status", "rows", "a reply row is not finite" };
 
+pub const EditIdentity = struct {
+    id: u64 = 0,
+    require_bound: bool = false,
+
+    fn matches(want: EditIdentity, map: []const u8, epoch: u32) bool {
+        if (R9700.word(u32, map, off.edit_epoch) != epoch) return !want.require_bound;
+        return R9700.word(u64, map, off.edit_id) == want.id and
+            R9700.word(u32, map, off.epoch) == epoch and R9700.word(u32, map, off.edit_epoch) == epoch;
+    }
+};
+
 pub const R9700 = struct {
     map: []align(std.heap.page_size_min) u8,
     slab: gpu.HostBuffer,
@@ -267,6 +280,7 @@ pub const R9700 = struct {
     logged_ok: u64 = 0,
     told: bool = false,
     stale_ns: u64 = 1_500_000_000,
+    edit: EditIdentity = .{},
     // the report's split (harvest): State's sums as the last harvest read them, and each class's counters
     seen: Counters = .{},
     by: [3]Counters = .{ .{}, .{}, .{} },
@@ -278,7 +292,7 @@ pub const R9700 = struct {
         return @atomicLoad(T, @as(*const T, @ptrCast(@alignCast(map.ptr + at))), .acquire);
     }
 
-    pub fn open(d: *const gpu.Driver, kit: *const gpu.Kit, wall_clock_hz: u64) !R9700 {
+    pub fn open(d: *const gpu.Driver, kit: *const gpu.Kit, wall_clock_hz: u64, edit: EditIdentity) !R9700 {
         const path: [*:0]const u8 = if (std.c.getenv("TF_DS_R9700_SLAB")) |v| v else "/dev/shm/tf-r9700-slab";
         const deadline_us: u64 = if (std.c.getenv("TF_DS_R9700_DEADLINE_US")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting else 300;
         // (counted only: exposed waits longer than this are `late` in the log line)
@@ -306,6 +320,7 @@ pub const R9700 = struct {
             std.log.err("TF_DS_R9700=shared: the slab {s} has no ready ABI v1 helper (epoch {d})", .{ std.mem.span(path), epoch });
             return error.R9700HelperNotReady;
         }
+        if (!edit.matches(map, epoch)) return error.R9700EditMismatch;
         if (req != done) {
             std.log.err("TF_DS_R9700=shared: the slab has a request outstanding (req {d}, done {d}); wait for the ready helper or use a coordinated recycle", .{ req, done });
             return error.R9700HelperNotReady;
@@ -343,7 +358,7 @@ pub const R9700 = struct {
         } else std.log.info("dsv41: TF_DS_R9700=shared: no grace deadline (TF_DS_R9700_GRACE_S {d}, TF_DS_R9700_GRACE_US {d} against the deadline's {d} us)", .{ grace_s, grace_us, deadline_us });
         const every: u64 = (try reportSetting()) orelse 20000;
         if (every != 20000) std.log.info("dsv41: TF_DS_R9700_REPORT={d}: the offload's report is logged every {d} replies", .{ every, every });
-        return .{ .report_every = every, .stale_ns = stale_ms * std.time.ns_per_ms, .map = map, .slab = slab, .slab_dev = try slab.device(), .state_buf = state_buf, .state = st, .state_dev = try state_buf.device(), .send = send, .wait = wait, .grace = grace, .warm_ticks = ticks(wall_clock_hz, warm_us), .hz = wall_clock_hz };
+        return .{ .report_every = every, .edit = edit, .stale_ns = stale_ms * std.time.ns_per_ms, .map = map, .slab = slab, .slab_dev = try slab.device(), .state_buf = state_buf, .state = st, .state_dev = try state_buf.device(), .send = send, .wait = wait, .grace = grace, .warm_ticks = ticks(wall_clock_hz, warm_us), .hz = wall_clock_hz };
     }
 
     pub fn close(r: *R9700) void {
@@ -482,6 +497,7 @@ pub const R9700 = struct {
         const done = word(u64, r.map, off.done_seq);
         const epoch = word(u32, r.map, off.epoch); // both modes acquire completion before reading its epoch
         if (word(u64, r.map, off.magic_) != magic or word(u32, r.map, off.abi_) != abi or epoch == 0) return "the slab's header is not a ready helper's";
+        if (!r.edit.matches(r.map, epoch)) return "its shared weights use a different edit";
         if (req != done) return "a request is still outstanding in the slab";
         const st = r.state;
         if (mode == .fast_draft) {
@@ -816,8 +832,20 @@ test "fast drafter re-arm waits for the timed-out reply and keeps the breaker bu
     r.map = &slab;
     r.state = &st;
     r.stale_ns = sec;
+    r.edit = .{};
     r.told = true;
     const failure = r.passFailure().?;
+
+    // Rank-k offload cannot use an unbound helper, an old epoch, or another edit.
+    const edited: EditIdentity = .{ .id = 0x1234, .require_bound = true };
+    try std.testing.expect(!edited.matches(&slab, 9));
+    put(&slab, u64, off.edit_id, edited.id);
+    put(&slab, u32, off.edit_epoch, 9);
+    try std.testing.expect(edited.matches(&slab, 9));
+    try std.testing.expect(!edited.matches(&slab, 10));
+    put(&slab, u64, off.edit_id, 0x5678);
+    try std.testing.expect(!edited.matches(&slab, 9));
+    put(&slab, u32, off.edit_epoch, 0);
 
     fast_draft_rearm = false;
     trip(t0, failure.trip);
@@ -853,6 +881,10 @@ test "fast drafter re-arm waits for the timed-out reply and keeps the breaker bu
     try std.testing.expectEqual(@as(u64, 73), st.seq);
     try std.testing.expectEqual(@as(u32, 9), st.epoch);
     put(&slab, u32, off.status, 0);
+    r.edit = edited;
+    try std.testing.expectEqualStrings("its shared weights use a different edit", r.rearmWhy(later, retry).?);
+    put(&slab, u64, off.edit_id, edited.id);
+    put(&slab, u32, off.edit_epoch, 9);
     try std.testing.expectEqual(null, r.rearmWhy(later, retry));
     try std.testing.expectEqual(@as(u32, 0), st.failed);
     try std.testing.expectEqual(@as(u64, 73), R9700.word(u64, &slab, off.req_seq));
