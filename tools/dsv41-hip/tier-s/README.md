@@ -44,11 +44,13 @@ The scripts contain no host name, address, path or service name: everything come
 
 You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9700-attach.sh`): a fail-closed script that authorizes the dock, resizes BAR0 to 32 GiB and probes amdgpu, refusing while a non-isolated GPU process exists. It is host-specific (dock UUID) and not part of this directory.
 
+The sample rank 1 drop-in uses `%h/tier-s`. For a different directory, update both script paths in that drop-in and pass `-e TIER_S_DIR=/path/to/tier-s` to `podman exec` in `ExecStart`. The directory must be mounted in the container.
+
 ## What it does
 
 - **Boot** (`tier-s-boot`, before rank 0): attach the card, pin `profile_peak` and `power/control=on` on the whole PCIe path, check ASPM is off on the path, the MES firmware is the tested one, no driver alert is in the kernel log, then start the isolated helper unit and wait for `READY`. Any failure: no helper, rank 0 still starts and serves **plain** (the same build with the offload off: production's bytes).
 - **Settle rule**: a card that Linux used less than `TIER_S_SETTLE` (13 min) ago is not attached at boot: an attach 30 s after a restart left the card without a driver (MES `SET_HW_RSRC` failed), while every attach after 13+ min idle worked. The boot then starts plain; the guard attaches by itself once the card has settled (stops rank 0, attach, helper, starts rank 0: one pair restart), at most twice. A failed attach is not retried in place.
-- **Guard** (`tier-s-guard`, every 20 s): writes `profile_peak` again if it ever changes; on a kernel driver alert, a missing helper or an UPS not on line power (two polls) it **degrades**: the helper is stopped, rank 0 replays the round and serves plain, nothing restarts, the card stays untouched. Telemetry every 60 s.
+- **Guard** (`tier-s-guard`, every 20 s): writes `profile_peak` again if it ever changes; on a new kernel driver alert, a missing helper or an UPS not on line power (two polls) it **degrades**: the helper is stopped, rank 0 replays the round and serves plain, nothing restarts, the card stays untouched. The guard advances through the kernel journal even while degraded; `recycle` skips the old backlog, but alerts from the new start still trip the guard. Telemetry every 60 s.
 - **In the engine** (`TF_DS_R9700_*`): per-round deadline (5 ms) with a replay without the offload, a non-finite reply refuses the round, a sticky breaker that re-arms after `TF_DS_R9700_REARM_S` (30 s, at most 20 times), a helper heartbeat (`TF_DS_R9700_STALE_MS`), rounds above `TF_DS_R9700_ROWS` rows (16) run plain.
 - **Power**: see rule 3 (`peak` or `auto`).
 - **Idle helper**: the helper spins for 30 ms after the last request, then sleeps 200 µs per poll (`TF_P5_IDLE_SPIN_US`, `TF_P5_IDLE_SLEEP_US`; 0 = always spin): −3.5 W package power idle, helper CPU 99.8% → 0.3%, speed unchanged.
@@ -84,7 +86,7 @@ You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9
 | `load-ring`, `link-threads`, `prompt-wait` (`spin`, `mwaitx` or `block`) | each its own | for builds that have them: `TF_DS_LOAD_RING=1`, `TF_COLL_LINK_THREADS=1`, `TF_COLL_PROMPT_WAIT`; other builds ignore the variables |
 | `copy-corpus` (a number of tokens), `copy-no-head`, `fill-rounds` (a number), `tokenizer-thread`, `models-capabilities` | rank 0 | for builds that have them: `TENSORFOLD_COPY_CORPUS`, `TF_LANES_COPY_NO_HEAD=1`, `TF_FILL_ROUNDS`, `TF_TOKENIZER_THREAD=1`, `TENSORFOLD_MODELS_CAPABILITIES=1` |
 
-The unit's environment may also set `TF_DS_R9700_ROWS`, `_REARM_S`, `_REARM_MAX`, `_STALE_MS`, `_GRACE_S`, `_GRACE_US` and `_WARMUP_US` for rank 0; `rank.sh` passes the ones that are set (builds without a setting ignore it).
+Set `TF_DS_R9700_ROWS`, `TF_DS_R9700_REARM_S`, `TF_DS_R9700_REARM_MAX`, `TF_DS_R9700_STALE_MS`, `TF_DS_R9700_GRACE_S`, `TF_DS_R9700_GRACE_US` and `TF_DS_R9700_WARMUP_US` for rank 0 in `/etc/tier-s/rank0.env` (optional), or in the rank 0 unit's environment. Only these optional settings are forwarded into Podman; `rank.sh` passes nonempty values (builds without a setting ignore it).
 
 ## Rollback (no card)
 
