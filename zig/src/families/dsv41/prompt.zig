@@ -156,6 +156,7 @@ pub const Engine = struct {
     plain: Rope,
     compressed: Rope,
     cuts: [2]KeepCut = .{ .{}, .{} },
+    wide_zip: bool = false,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     two: ?*const Two = null, // a node of the four-node 2D split (prompt2d.zig, CUDA only); `world` stays TP2's
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
@@ -371,6 +372,16 @@ pub const Chunk = struct {
     }
 
     pub fn init(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !Chunk {
+        return initWithScratch(e, a, cap, tokens, null);
+    }
+
+    pub fn initWideHalf(e: *const Engine, a: *Arena, cap: usize, tokens: usize, first: *const Chunk) !Chunk {
+        // Borrow only on the audited HIP TP2 compute stream, before the ZIP gather.
+        const wide = e.wide_zip and cap == first.cap and gpu.backend == .hip and e.world == 2 and e.s.handle == e.t.stream.handle;
+        return initWithScratch(e, a, cap, tokens, if (wide) first else null);
+    }
+
+    fn initWithScratch(e: *const Engine, a: *Arena, cap: usize, tokens: usize, wide: ?*const Chunk) !Chunk {
         const c = e.c;
         const d = c.hidden;
         const hc = c.hc;
@@ -509,7 +520,9 @@ pub const Chunk = struct {
         xs.rows = cap;
         xs.slots = sl;
         inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d", "order", "jobs", "meta" }, 0..) |f, j| {
-            @field(xs, f) = try a.take(sz[j]);
+            // Only the four large write-before-read arrays; keep all metadata
+            // (including grouped fallback counters and members) half-local.
+            @field(xs, f) = if (j < 4 and wide != null) @field(wide.?.xs, f) else try a.take(sz[j]);
         }
         ch.xs = xs;
         ch.xsd = try decodeScratch(e, a, ex, sl);
@@ -551,7 +564,7 @@ pub const Chunk = struct {
                 max_xk = @max(max_xk, input_k, output_k, query_k);
             }
         }
-        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
+        ch.ws = if (wide) |other| other.ws else .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
         ch.blas_ws = try a.take(blas.Blas.workspace_bytes);
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
@@ -587,12 +600,16 @@ pub const Chunk = struct {
         ch.gxh = try a.take(128 * max_gk * 2);
         ch.gz = try a.take(@max(max_gz, 1) * 4);
         // the scratch as experts.py makes it: zeros, the member lists -1
-        for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
+        for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }, 0..) |p, n, j| {
+            if (j >= 4 or wide == null) try fill(e, p, 0, n);
+        }
         try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
         try fill(e, ch.neg, 0xff, cap * 8);
-        var had: [128 * 128]u16 = undefined;
-        exl3_prefill.hadamard(&had);
-        try upload(e, ch.ws.h, &had, had.len * 2);
+        if (wide == null) {
+            var had: [128 * 128]u16 = undefined;
+            exl3_prefill.hadamard(&had);
+            try upload(e, ch.ws.h, &had, had.len * 2);
+        }
         return ch;
     }
 };

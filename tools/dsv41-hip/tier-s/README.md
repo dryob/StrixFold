@@ -76,6 +76,7 @@ The sample rank 1 drop-in uses `%h/tier-s`. For a different directory, update bo
 | file | rank | setting |
 |---|---|---|
 | `keep-grain` (a number) | both, the same | `TF_DS_KEEP_GRAIN`: a prompt pass also keeps a state at a multiple of N rows (256 measured: the next turn of a 50K-token conversation 1.6–2.5 s → 1.4–1.6 s, prefill unchanged; 128 and 64 gave no more) |
+| `prefill-wide` | both, the same | `TF_DS_PREFILL_WIDE=1` opts in to HIP TP2 ZIP batches of up to 4096 rows; see the cache note below |
 | `embed-link` | both, the same | `TF_DS_EMBED_LINK=1` (only rank 0 keeps the embedding table) |
 | `graphs-max` (a number) | each its own | `TF_DS_GRAPHS_MAX` |
 | `prefix-root` (a path) | each its own | the parent of the prompt-cache directory (see rule 6) |
@@ -88,6 +89,18 @@ The sample rank 1 drop-in uses `%h/tier-s`. For a different directory, update bo
 | `copy-corpus` (a number of tokens), `copy-no-head`, `fill-rounds` (a number), `tokenizer-thread`, `models-capabilities` | rank 0 | for builds that have them: `TENSORFOLD_COPY_CORPUS`, `TF_LANES_COPY_NO_HEAD=1`, `TF_FILL_ROUNDS`, `TF_TOKENIZER_THREAD=1`, `TENSORFOLD_MODELS_CAPABILITIES=1` |
 
 Set `TF_DS_R9700_ROWS`, `TF_DS_R9700_REARM_S`, `TF_DS_R9700_REARM_MAX`, `TF_DS_R9700_STALE_MS`, `TF_DS_R9700_GRACE_S`, `TF_DS_R9700_GRACE_US` and `TF_DS_R9700_WARMUP_US` for rank 0 in `/etc/tier-s/rank0.env` (optional), or in the rank 0 unit's environment. Only these optional settings are forwarded into Podman; `rank.sh` passes nonempty values (builds without a setting ignore it).
+
+### Wide ZIP and the on-disk prompt cache
+
+Wide ZIP is off by default. It takes effect on HIP TP2 with `inline-keep`, `keep-grain` set to 256, split prefill
+enabled in ZIP mode, and phase timing off. Use the same setting on both ranks.
+
+Disk blocks and disk save points still use the 2048-row grid. Enabling wide ZIP changes the negotiated `chunk_caps` from
+`1024/1024` to `2048/2048`. That field is part of both the disk namespace identity and the prompt-chain seed, so
+the two modes deliberately do not reuse each other's disk entries. The common grid does not establish byte
+compatibility. Treat a mode switch as a cold-cache change unless the destination mode already has its own usable
+entries. Do not copy or rename entries between modes; unused namespaces under a shared root can be evicted by the
+cache budget (see rule 6 before changing a running pair's cache settings).
 
 ## Rollback (no card)
 
