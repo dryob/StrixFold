@@ -6,11 +6,12 @@ set -euo pipefail
 umask 077
 RANK=$1
 MODE=${2:-plain}
-here=$HOME/tier-s
+here=${TIER_S_DIR:-$HOME/tier-s}
 cd "$HOME/tfp/deploy/current/tools/dsv41-hip"
 export TF_SERVE_CONF=$HOME/tfp/run/conf/my.conf
 source ./serve_lib.sh
 serve_load "$RANK"
+serve_check_shutdown_grace
 # this host's Engram tables elsewhere (a faster disk the container mounts): the directory's path in $here/engram-dir. Keep the
 # directory's NAME (the sf-disk identity has it): a symlink of the same name does.
 [ -s "$here/engram-dir" ] && ENGRAM_DIR=$(head -n 1 "$here/engram-dir")

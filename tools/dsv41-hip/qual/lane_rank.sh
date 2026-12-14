@@ -10,6 +10,7 @@ export TF_SERVE_CONF=${1:?CONF}
 R=${2:?RANK}; DIR=${3:?DIR}; shift 3
 source "$(dirname "$0")/../serve_lib.sh"
 serve_load "$R"
+serve_check_shutdown_grace
 serve_check; serve_env; serve_lanes_cmd
 SERVE_CMD+=("$@")
 mkdir -p "$DIR"

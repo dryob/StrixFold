@@ -29,8 +29,6 @@ static_assert(__BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__ && __atomic_always_lock_fr
 #define HIP(expr) do { const auto hip_status_=(expr); if(hip_status_!=hipSuccess) throw std::runtime_error(std::string(#expr)+": "+hipGetErrorString(hip_status_)); } while(0)
 void require(bool yes,const char* why){if(!yes)throw std::runtime_error(why);}
 void sys(bool yes,const char* why){if(!yes)throw std::runtime_error(std::string(why)+": "+strerror(errno));}
-template<class T>T acquire(T* p){return __atomic_load_n(p,__ATOMIC_ACQUIRE);}
-template<class T>void release(T* p,T x){__atomic_store_n(p,x,__ATOMIC_RELEASE);}
 template<class T> __device__ T gpu_acquire(T* p){return __hip_atomic_load(p,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM);}
 template<class T> __device__ void gpu_release(T* p,T x){__hip_atomic_store(p,x,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_SYSTEM);}
 U64 ns(){timespec t{};clock_gettime(CLOCK_MONOTONIC,&t);return U64(t.tv_sec)*1000000000+t.tv_nsec;}
@@ -688,17 +686,9 @@ void server(Mapping& m,Engine& e,int rate_khz){
     for(int l:{0,10,11,29})for(int r=1;r<=R;++r)e.compute(l,r);
     for(int l=L;l<layers;++l)for(int r=1;r<=R;++r)e.run(l,r);
     HIP(hipStreamSynchronize(e.stream));
-    U64 old_magic=acquire(&m.cpu->magic);
-    require(old_magic==0 || (old_magic==magic && acquire(&m.cpu->abi)==abi),"slab is not ABI v1");
-    uint32_t prev=acquire(&m.cpu->epoch);
-    require(prev!=UINT32_MAX,"epoch exhausted: replace slab while clients are stopped");
-    require(acquire(&m.cpu->done_seq)<=acquire(&m.cpu->req_seq),"invalid slab sequences");
-    U64 last=acquire(&m.cpu->req_seq);
-    release(&m.cpu->abi,abi);
-    release(&m.cpu->heartbeat_ns,ns());
-    release(&m.cpu->epoch,prev+1);
-    release(&m.cpu->magic,magic);
-    printf("READY pid=%d helper epoch=%u last=%llu graphs=%d\n",getpid(),prev+1,(unsigned long long)last,layers*R);fflush(stdout);
+    U64 last=start_epoch(*m.cpu,ns());
+    printf("READY pid=%d helper epoch=%u last=%llu graphs=%d\n",getpid(),acquire(&m.cpu->epoch),
+           (unsigned long long)last,layers*R);fflush(stdout);
     // Idle backoff (helper4): spin only while traffic is recent. After TF_P5_IDLE_SPIN_US (default 30000) without a request the loop
     // sleeps TF_P5_IDLE_SLEEP_US (default 200) between polls, so an idle helper no longer holds a core at 100 % (a few watts of
     // package power, measured with RAPL). The first request after an idle spell waits at most one sleep (+ timer slack) once; the helper spins

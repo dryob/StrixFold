@@ -1,8 +1,9 @@
 #!/bin/bash
-# serve-rank0.sh start [--locked] | ready | chat PROMPT | stop | status: rank 0 of the TP2 server (node0),
+# serve-rank0.sh start [--locked | --external-lock PIDFILE] | ready | chat PROMPT | stop | status: rank 0 (node0),
 # tensorfold-native serve, from serve.conf (serve_lib.sh resolves it; RUN_ID names the run, default the UTC time).
 #   start   resolve, check the inputs, write RUN/resolved-rank0.json, start the server in the background
-#           (RUN/rank0.log, RUN/rank0.pid) under this box's GPU lock (--locked: the caller holds it already)
+#           (RUN/rank0.log, RUN/rank0.pid) under this box's GPU lock. --locked uses the run's own watcher;
+#           --external-lock names the absolute PID file of a caller-owned holder (caller releases the lock).
 #   ready   until /health answers (the weights loaded, rank 1 linked, the engine up) within READY_TIMEOUT_S, then the
 #           probe chat request (PROBE_PROMPT, greedy): ready only when its reply contains PROBE_EXPECT; the reply and
 #           its timing go to RUN/probe.json
@@ -18,6 +19,7 @@
 set -euo pipefail
 source "$(dirname "$0")/serve_lib.sh"
 serve_load 0
+case ${1:-} in start|check) serve_check_shutdown_grace;; esac
 RUN_ID=${RUN_ID:-$(serve_latest)}
 RUN=$RUN_ROOT/${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}
 URL=http://$SERVE_HOST:$SERVE_PORT
@@ -55,7 +57,7 @@ case ${1:-} in
     mkdir -p "$RUN"; ln -sfn "$(basename "$RUN")" "$RUN_ROOT/latest"
     [ -z "$(serve_pid "$RUN/rank0.pid")" ] || die "rank 0 already runs ($(cat "$RUN/rank0.pid"))"
     serve_check; serve_idle; serve_env; serve_cmd; serve_resolved "$RUN/resolved-rank0.json"
-    serve_spawn "$RUN/rank0.pid" "$RUN/rank0.log" "$([ "${2:-}" = --locked ] && echo 1 || echo 0)"
+    serve_spawn "$RUN/rank0.pid" "$RUN/rank0.log" "${@:2}"
     echo "rank 0 started ($(cat "$RUN/rank0.pid")): $RUN";;
   ready)
     for _ in $(seq 1 "$READY_TIMEOUT_S"); do
