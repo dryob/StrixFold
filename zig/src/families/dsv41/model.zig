@@ -32,6 +32,7 @@ const fan_mod = @import("fan.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
 const hip_load = @import("hip_load.zig");
 const tri_aux = @import("tri_aux.zig");
+const strix_decode_attn = @import("strix_decode_attn.zig");
 const tri_hc = @import("tri_hc.zig");
 const link = @import("link.zig");
 const ring2d = @import("ring2d.zig");
@@ -293,6 +294,7 @@ pub const Model = struct {
     aux_which: tri_aux.Which = tri_aux.Which.triton, // HIP: TF_DS_AUX, which Triton launches take w-tri's HIP kernels
     aux: tri_aux.Aux = .{}, // their kernels (Engine.t.aux)
     prompt_aux: tri_aux.Aux = .{},
+    strix_decode_attn_v1: ?strix_decode_attn.Plugin = null,
     dk: ?dense.Kernels = null, // HIP: dense.hip's kernels, when the kit has them (Engine.dk)
     r9: ?r9700.R9700 = null, // HIP rank 0 with TF_DS_R9700=shared (Engine.r9)
     r9_want: bool = false, // rank 0 with TF_DS_R9700=shared: an offloaded round needs r9
@@ -405,6 +407,7 @@ pub const Model = struct {
         m.gpa = gpa;
         m.aux_which = tri_aux.Which.triton;
         m.aux = .{};
+        m.strix_decode_attn_v1 = null;
         m.dk = null;
         m.r9 = null;
         m.r9_want = false;
@@ -874,12 +877,17 @@ pub const Model = struct {
         m.ids64 = try a.alloc(i64, exec_rows);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+        // Resolve once, before any target decode/verify graph can capture the function.
+        if (gpu.backend == .hip and m.aux.attn != null) {
+            m.strix_decode_attn_v1 = try strix_decode_attn.Plugin.fromEnv(gpa, io, d, m.kit.m.arch);
+            m.eng.t.strix_decode_attn = if (m.strix_decode_attn_v1) |*p| p else null;
+        }
         return m;
     }
 
     pub fn close(m: *Model) void {
         m.joinAhead();
-        m.stream.synchronize() catch {};
+        const drained = if (m.stream.synchronize()) |_| true else |_| false;
         if (m.eh) |*eh| if (eh.prefetch) |ring| ring.deinit();
         if (m.img_buf) |*b| b.free();
         if (m.window_l) |*b| b.free();
@@ -887,6 +895,9 @@ pub const Model = struct {
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();
         if (m.pgraphs) |*g| g.deinit();
+        if (m.strix_decode_attn_v1) |*p| {
+            if (drained) p.module.unload() else std.log.warn("dsv41: strix decode attention module kept after failed stream drain", .{});
+        }
         if (m.timer) |t| {
             t.deinit();
             m.gpa.destroy(t);

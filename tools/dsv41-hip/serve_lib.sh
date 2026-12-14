@@ -217,6 +217,9 @@ serve_env() {
     SERVE_ENV+=(TENSORFOLD_SHUTDOWN_GRACE_S="$SHUTDOWN_GRACE_S")
   fi
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
+  if [ "${STRIX_DECODE_ATTN:-0}" = 1 ]; then
+    SERVE_ENV+=(TF_DS_STRIX_DECODE_ATTN=1 "TF_DS_STRIX_DECODE_ATTN_MODULE=${STRIX_DECODE_ATTN_MODULE:-}")
+  fi
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")
