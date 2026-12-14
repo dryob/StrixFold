@@ -10,6 +10,7 @@ unset TIER_S_DIR TIER_S_HOST TIER_S_NUT
 mkdir -p "$HOME/tfp/deploy/current/tools/dsv41-hip" "$T/bin" "$T/units" "$T/etc" "$T/run" \
   "$T/sys/bus/pci/devices/0000:01:00.0" "$T/shm"
 printf 'auto\n' > "$T/etc/power"
+printf '300.00 0.00\n' > "$T/uptime"
 ln -s "$T/amdgpu" "$T/sys/bus/pci/devices/0000:01:00.0/driver"
 touch "$T/amdgpu"
 for script in tier-s.sh install.sh rank.sh; do
@@ -17,22 +18,33 @@ for script in tier-s.sh install.sh rank.sh; do
       -e "s|/var/lib/tier-s|$T/state|g; s|/run/tier-s|$T/run|g; s|/var/log/tier-s|$T/log|g" \
       -e "s|/etc/tier-s|$T/etc|g; s|/dev/shm/tf-r9700-slab-w61|$T/shm/slab|g" \
       -e "s|/sys/|$T/sys/|g; s|/var/tmp/halo-gpu.lock|$T/rank.lock|g; s|/usr/local/libexec/tier-s|$T/libexec|g" \
+      -e "s|/proc/uptime|$T/uptime|g" \
       "$src/$script" > "$T/$script"
 done
 cat > "$T/fakes" <<'EOF'
 id() { case $1 in -u) echo 2401;; -g) echo 3402;; *) return 2;; esac; }
 getent() { printf 'operator:x:2401:3402::%s:/bin/bash\n' "$HOME"; }
 install() { printf '%s\n' "$*" >> "$T/installs"; cp "${@: -2:1}" "${@: -1}"; }
-lspci() { echo '0000:01:00.0'; }
-date() { case $1 in +%s*) echo 1000;; *) echo time;; esac; }
+lspci() { [[ -e $T/no-card ]] || echo '0000:01:00.0'; }
+date() { case $1 in +%s*) cat "$T/clock" 2>/dev/null || echo 1000;; *) echo time;; esac; }
+fake_attach() { return 1; }
+export TIER_S_ATTACH=fake_attach
 systemctl() {
+  case $1 in stop|start) printf '%s\n' "$*" >> "$T/service-actions";; esac
   case "$1 $2" in
     'stop tier-s-helper.service') echo inactive > "$T/helper"; echo stop >> "$T/trips";;
-    'stop tier-s-rank0.service') echo inactive > "$T/helper";;
+    'stop tier-s-rank0.service')
+      [[ ! -e $T/stop-fails ]] || return 6
+      if [[ ${3:-} == tier-s-helper.service ]]; then echo inactive > "$T/helper"; fi;;
     'start tier-s-helper.service')
       echo active > "$T/helper"
-      if [[ -e $T/inject ]]; then echo '1002.000001 GPU reset during recycle' >> "$T/events"; fi;;
-    'start tier-s-rank0.service') :;;
+      if [[ -e $T/inject ]]; then echo '1001.000003 GPU reset during recycle' >> "$T/events"; fi;;
+    'start tier-s-rank0.service')
+      [[ ! -e $T/start-fails ]] || return 7
+      if [[ -e $T/inject-rank ]]; then
+        echo '1003.000002 GPU reset during rank start' >> "$T/events"
+        echo 1003.000003 > "$T/clock"
+      fi;;
     'is-active tier-s-helper.service') cat "$T/helper";;
     is-active\ *) echo active;;
     'show -p') echo helper-invocation;;
@@ -67,6 +79,7 @@ journalctl() {
 }
 sleep() {
   [[ $1 == 20 ]] || return 0
+  [[ ! -e $T/one-poll ]] || exit 0
   printf '%s:%s:%s\n' "$(cat "$T/helper")" "$(wc -l < "$T/log/KERNEL-ALERT")" "$(wc -l < "$T/trips")" >> "$T/polls"
   case $(wc -l < "$T/polls") in
     1) :;;
@@ -99,7 +112,18 @@ timeout 10 bash "$T/tier-s.sh" guard >> "$T/guard.stdout"
 check 'guard logs once, skips old alerts, and retries the fresh alert after restart and read failure' \
   $'inactive:1:1\ninactive:1:1\nactive:1:1\nactive:1:1\ninactive:2:2' "$(cat "$T/polls")"
 check 'only the first and fresh kernel entry are recorded' \
-  $'1001.000001 GPU reset first\n1002.000001 GPU reset during recycle' "$(cut -d' ' -f2- "$T/log/KERNEL-ALERT")"
+  $'1001.000001 GPU reset first\n1001.000003 GPU reset during recycle' "$(cut -d' ' -f2- "$T/log/KERNEL-ALERT")"
+
+# With no cursor yet, the since timestamp must precede the rank start too.
+rm "$T/inject"
+: > "$T/events"
+printf '1003.000001\n' > "$T/clock"
+touch "$T/one-poll" "$T/inject-rank"
+bash "$T/tier-s.sh" recycle > "$T/recycle.stdout"
+timeout 10 bash "$T/tier-s.sh" guard > "$T/guard.stdout"
+check 'empty journal preserves the kernel alert from rank startup' \
+  '1003.000002 GPU reset during rank start' "$(tail -n 1 "$T/log/KERNEL-ALERT" | cut -d' ' -f2-)"
+rm "$T/inject-rank"
 
 bash "$T/tier-s.sh" helper-pre
 printf 'existing slab\n' > "$T/shm/slab"
@@ -107,6 +131,41 @@ bash "$T/tier-s.sh" helper-pre
 check 'new slab is created once with the service user primary UID/GID and mode' \
   "-o 2401 -g 3402 -m 600 /dev/null $T/shm/slab" "$(cat "$T/installs")"
 check 'existing slab is not replaced' 'existing slab' "$(cat "$T/shm/slab")"
+
+printf '%s\n' 'existing latch' > "$T/run/degraded"
+printf '%s\n' '--after-cursor=0' > "$T/run/guard-position"
+touch "$T/stop-fails"
+: > "$T/service-actions"
+rc=0; bash "$T/tier-s.sh" recycle > "$T/recycle.stdout" 2>&1 || rc=$?
+check 'recycle stop failure leaves position, slab and latch intact and never starts units' \
+  $'failed\n--after-cursor=0\nexisting slab\nexisting latch\nstop tier-s-rank0.service tier-s-helper.service' \
+  "$(if ((rc)); then echo failed; else echo success; fi; cat "$T/run/guard-position" "$T/shm/slab" "$T/run/degraded" "$T/service-actions" 2>/dev/null)"
+
+rm -f "$T/run/degraded"
+printf '%s\n' '--after-cursor=1' > "$T/run/guard-position"
+printf 'on\n' > "$T/etc/mode"
+printf 'no-card: settling\n' > "$T/run/boot.txt"
+: > "$T/service-actions"
+timeout 10 bash "$T/tier-s.sh" guard > "$T/guard.stdout" 2>&1
+check 'late attach stop failure leaves position and slab intact and never attaches or starts rank 0' \
+  $'--after-cursor=1\nexisting slab\nstop tier-s-rank0.service' \
+  "$(cat "$T/run/guard-position" "$T/shm/slab" "$T/service-actions" 2>/dev/null; if [[ -e $T/run/attached ]]; then echo attached; fi)"
+
+rm "$T/stop-fails"
+rm -f "$T/state/last-use"
+touch "$T/start-fails"
+: > "$T/service-actions"
+timeout 10 bash "$T/tier-s.sh" guard > "$T/guard.stdout" 2>&1
+check 'late attach reports a failed rank start instead of success and keeps the guard running' \
+  $'stop tier-s-rank0.service\nstart tier-s-rank0.service\nlate attach: rank 0 start failed' \
+  "$(cat "$T/service-actions"; sed -n 's/^time \(late attach: rank 0 start.*\)/\1/p' "$T/guard.stdout")"
+
+for path in helper plain; do
+  if [[ $path == plain ]]; then touch "$T/no-card"; fi
+  rc=0; bash "$T/tier-s.sh" recycle > "$T/recycle.stdout" 2>&1 || rc=$?
+  check "recycle ($path) propagates a failed rank start without claiming success" \
+    $'7\nrecycle: rank 0 start failed' "$rc"$'\n'"$(sed -n 's/^time \(recycle: rank 0 start.*\)/\1/p' "$T/recycle.stdout")"
+done
 
 export PATH=$T/bin:$PATH
 cat > "$T/bin/taskset" <<'EOF'
