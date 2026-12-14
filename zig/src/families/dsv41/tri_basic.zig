@@ -3,6 +3,7 @@
 const std = @import("std");
 const gpu = @import("gpu");
 const tri = @import("tri.zig");
+const tri_aux = @import("tri_aux.zig");
 const aot = gpu.aot;
 const Tri = tri.Tri;
 const u = tri.u;
@@ -17,7 +18,19 @@ fn ci(name: []const u8, v: usize) aot.Const {
 
 /// hc_pre: h [R, 4, D] bf16 -> out [R, D] = RMSNorm(sum_j pre_in[j] h_j); pre_out / post / comb from h's own mixes.
 pub fn hcPre(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, rows: usize, d: usize) !void {
-    try t.run("_hc_partial", .{ u(rows), hc_blocks, 1 }, &.{ p("X", "*bf16", h), p("FN", "*fp32", fn_w), p("PART", "*fp32", part) }, &.{ ci("WIDE", 4 * d), ci("NB", hc_blocks), ci("SUB", 128) });
+    var ran_partial = false;
+    if (t.aux) |x| if (x.hc_partial) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb) {
+        const a: tri_aux.HcPartialArgs = .{ .x = h, .@"fn" = fn_w, .part = part, .rows = @intCast(rows) };
+        try t.runHip("aux.hc_partial", f, tri_aux.hcPartialGrid(rows), a);
+        ran_partial = true;
+    };
+    if (!ran_partial) {
+        try t.run("_hc_partial", .{ u(rows), hc_blocks, 1 }, &.{ p("X", "*bf16", h), p("FN", "*fp32", fn_w), p("PART", "*fp32", part) }, &.{ ci("WIDE", 4 * d), ci("NB", hc_blocks), ci("SUB", 128) });
+    }
+    if (t.aux) |x| if (x.hc_finish) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1) {
+        const a: tri_aux.HcFinishArgs = .{ .x = h, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w, .out = out, .pre_out = pre_out, .post = post, .comb = comb, .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters) };
+        return t.runHip("aux.hc_finish", f, .{ u(rows), 1, 1 }, a);
+    };
     try t.run("_hc_finish", .{ u(rows), 1, 1 }, &.{
         p("X", "*bf16", h),          p("PART", "*fp32", part),       p("BASE", "*fp32", base), p("SCALE", "*fp32", scale),
         p("PRE_IN", "*fp32", pre_in), p("NW", "*bf16", norm_w),      p("OUT", "*bf16", out),   p("PRE_OUT", "*fp32", pre_out),

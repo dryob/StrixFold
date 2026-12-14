@@ -443,4 +443,133 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, n_cols) == 92, "n_cols");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, id0) == 96, "id0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, step) == 100, "step");
 
+/* w-tri: the mHC posted streams and mixes of a prompt chunk (aux_hc.hip, tf_ds_aux_hc_hot_d5120). Device addresses:
+ * x bf16 [rows, 4, 5120]; xo bf16 [rows, 4, 5120] (flags bit 0, posted); g fp32 [world, rows, 5120], rank q at
+ * g + q rs elements; post fp32 [rows, 4]; comb fp32 [rows, 4, 4]; fn fp32 [24, 20480]; part fp32 [rows, 40, 32]
+ * (slots 0..24 written); pre_in fp32 [rows, 4] and out bf16 [rows, 5120] (flags bit 1, MALL-hot pre-collapse cc).
+ * world 1 or 2. Grid (10 ceil(rows / 32), 1, 1), block 256. */
+typedef struct {
+    uint64_t x, xo, g, post, comb, fn, part;
+    int64_t rs;
+    int32_t rows, world, flags, pad0;
+    uint64_t pre_in, out;
+} tf_ds_aux_hc_hot_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_hot_args) == 96, "tf_ds_aux_hc_hot_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_hot_args, x) == 0 && offsetof(tf_ds_aux_hc_hot_args, xo) == 8, "hcm0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_hot_args, g) == 16 && offsetof(tf_ds_aux_hc_hot_args, post) == 24, "hcm1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_hot_args, comb) == 32 && offsetof(tf_ds_aux_hc_hot_args, fn) == 40, "hcm2");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_hot_args, part) == 48 && offsetof(tf_ds_aux_hc_hot_args, rs) == 56, "hcm3");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_hot_args, rows) == 64 && offsetof(tf_ds_aux_hc_hot_args, world) == 68, "hcm4");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_hot_args, flags) == 72 && offsetof(tf_ds_aux_hc_hot_args, pad0) == 76, "hcm5");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_hot_args, pre_in) == 80 && offsetof(tf_ds_aux_hc_hot_args, out) == 88, "hcm6");
+
+/* exl3.rot_in_batch and exl3.gemm_batch (exl3.hip, exl3_prefill.zig): up to 4 prompt-chunk dense linears per launch. */
+#define TF_DS_EXL3_PBATCH_MAX 4
+
+typedef struct {
+    uint64_t x;
+    uint64_t suh;
+    uint64_t xh;
+    int64_t ldx;
+    int32_t x_dtype;
+    int32_t k;
+    int32_t first_blk;
+    int32_t n_blks;
+} tf_ds_exl3_prot_item;
+TF_DS_ASSERT(sizeof(tf_ds_exl3_prot_item) == 48, "tf_ds_exl3_prot_item size");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, x) == 0, "prot x");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, suh) == 8, "prot suh");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, xh) == 16, "prot xh");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, ldx) == 24, "prot ldx");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, x_dtype) == 32, "prot x_dtype");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, k) == 36, "prot k");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, first_blk) == 40, "prot first_blk");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, n_blks) == 44, "prot n_blks");
+
+typedef struct {
+    int32_t n;
+    int32_t m;
+    int32_t shared_x;
+    int32_t pad0;
+    tf_ds_exl3_prot_item l[TF_DS_EXL3_PBATCH_MAX];
+} tf_ds_exl3_prot_args;
+TF_DS_ASSERT(sizeof(tf_ds_exl3_prot_args) == 208, "tf_ds_exl3_prot_args size");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_args, n) == 0, "prot_args n");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_args, m) == 4, "prot_args m");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_args, shared_x) == 8, "prot_args shared_x");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_args, l) == 16, "prot_args l");
+
+typedef struct {
+    uint64_t xh;
+    uint64_t words;
+    int64_t stride_k;
+    int64_t stride_nb;
+    uint64_t svh;
+    uint64_t out;
+    int64_t o_stride;
+    int32_t k;
+    int32_t n;
+    int32_t out_f32;
+    int32_t first_wg;
+} tf_ds_exl3_pgemm_item;
+TF_DS_ASSERT(sizeof(tf_ds_exl3_pgemm_item) == 72, "tf_ds_exl3_pgemm_item size");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, xh) == 0, "pgemm xh");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, words) == 8, "pgemm words");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, stride_k) == 16, "pgemm stride_k");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, stride_nb) == 24, "pgemm stride_nb");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, svh) == 32, "pgemm svh");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, out) == 40, "pgemm out");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, o_stride) == 48, "pgemm o_stride");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, k) == 56, "pgemm k");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, n) == 60, "pgemm n");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, out_f32) == 64, "pgemm out_f32");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, first_wg) == 68, "pgemm first_wg");
+
+typedef struct {
+    int32_t n;
+    int32_t m;
+    tf_ds_exl3_pgemm_item l[TF_DS_EXL3_PBATCH_MAX];
+} tf_ds_exl3_pgemm_args;
+TF_DS_ASSERT(sizeof(tf_ds_exl3_pgemm_args) == 296, "tf_ds_exl3_pgemm_args size");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_args, n) == 0, "pgemm_args n");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_args, m) == 4, "pgemm_args m");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_args, l) == 8, "pgemm_args l");
+
+// Native 0-ULP HIP _hc_finish (aux_hc.hip, tf_ds_aux_hc_finish_d5120): grid (rows, 1, 1), block 256; flags bit 0: cc in out.
+typedef struct {
+    uint64_t x, part, base, scale, pre_in, nw, out, pre_out, post, comb;
+    float eps, hc_eps;
+    int32_t rows, iters, flags, pad0;
+} tf_ds_aux_hc_finish_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_finish_args) == 104, "tf_ds_aux_hc_finish_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, x) == 0 && offsetof(tf_ds_aux_hc_finish_args, part) == 8, "hcf0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, base) == 16 && offsetof(tf_ds_aux_hc_finish_args, scale) == 24, "hcf1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, pre_in) == 32 && offsetof(tf_ds_aux_hc_finish_args, nw) == 40, "hcf2");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, out) == 48 && offsetof(tf_ds_aux_hc_finish_args, pre_out) == 56, "hcf3");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, post) == 64 && offsetof(tf_ds_aux_hc_finish_args, comb) == 72, "hcf4");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, eps) == 80 && offsetof(tf_ds_aux_hc_finish_args, hc_eps) == 84, "hcf5");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, rows) == 88 && offsetof(tf_ds_aux_hc_finish_args, iters) == 92, "hcf6");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, flags) == 96 && offsetof(tf_ds_aux_hc_finish_args, pad0) == 100, "hcf7");
+
+// Native 0-ULP row-tiled HIP _hc_partial (aux_hc.hip, tf_ds_aux_hc_partial_d5120): grid (40*ceil(rows/32),1,1), 256.
+typedef struct {
+    uint64_t x, fn, part;
+    int32_t rows, pad0;
+} tf_ds_aux_hc_partial_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_partial_args) == 32, "tf_ds_aux_hc_partial_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_partial_args, x) == 0 && offsetof(tf_ds_aux_hc_partial_args, fn) == 8, "hcp0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_partial_args, part) == 16 && offsetof(tf_ds_aux_hc_partial_args, rows) == 24, "hcp1");
+
+// Fused tile-gather + topk_i64 + finish (aux.hip, tf_ds_aux_topk_i64_tiles): grid (rows, 1, 1), block 1024.
+typedef struct {
+    uint64_t keys, tpos, vis, out;
+    int64_t ks;
+    int32_t rows, n, k, pad0;
+} tf_ds_aux_topk_tiles_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_topk_tiles_args) == 56, "tf_ds_aux_topk_tiles_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, keys) == 0 && offsetof(tf_ds_aux_topk_tiles_args, tpos) == 8, "tkt0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, vis) == 16 && offsetof(tf_ds_aux_topk_tiles_args, out) == 24, "tkt1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, ks) == 32 && offsetof(tf_ds_aux_topk_tiles_args, rows) == 40, "tkt2");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, n) == 44 && offsetof(tf_ds_aux_topk_tiles_args, k) == 48, "tkt3");
+
 #endif

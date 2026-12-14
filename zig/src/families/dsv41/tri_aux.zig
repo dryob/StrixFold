@@ -50,6 +50,20 @@ pub const IndexArgs = extern struct { q: u64, k: u64, ks: u64, w: u64, vis: u64,
 /// tf_ds_aux_hc_mix_args. flags: 1 posted (xo written from x, the gathered g, post and comb).
 pub const HcMixArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0 };
 
+/// tf_ds_aux_hc_hot_args. flags: 1 posted (xo written), 2 write MALL-hot pre-collapse cc to out using pre_in.
+pub const HcHotArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0, pre_in: u64 = 0, out: u64 = 0 };
+
+/// tf_ds_aux_hc_finish_args: 0-ULP HIP replacement for Triton _hc_finish (flags bit 0: read MALL-hot cc from out).
+pub const HcFinishArgs = extern struct { x: u64, part: u64, base: u64, scale: u64, pre_in: u64, nw: u64, out: u64, pre_out: u64, post: u64, comb: u64, eps: f32, hc_eps: f32, rows: i32, iters: i32, flags: i32 = 0, pad0: i32 = 0 };
+
+/// tf_ds_aux_hc_partial_args: 0-ULP row-tiled HIP replacement for Triton _hc_partial (32 rows/WG).
+pub const HcPartialArgs = extern struct { x: u64, @"fn": u64, part: u64, rows: i32, pad0: i32 = 0 };
+
+/// tf_ds_aux_topk_tiles_args: fused tile-gather + topk_i64 + finish for topkSelectPruned (k <= 512).
+pub const TopkTilesArgs = extern struct { keys: u64, tpos: u64, vis: u64, out: u64, ks: i64, rows: i32, n: i32, k: i32, pad0: i32 = 0 };
+pub const topk_tiles_block = 1024;
+pub const topk_tiles_max_k = 512;
+
 /// tf_ds_aux_gate_args: out fp32 [rows, ne] = x bf16 [rows, 5120] . w fp16 [ne, 5120]^T. flags 0.
 pub const GateArgs = extern struct { x: u64, w: u64, out: u64, rows: i32, ne: i32, flags: i32 = 0, pad0: i32 = 0 };
 
@@ -148,6 +162,10 @@ pub const Aux = struct {
     attn: ?gpu.Function = null,
     index: ?gpu.Function = null,
     hc_mix: ?gpu.Function = null,
+    hc_hot: ?gpu.Function = null,
+    hc_finish: ?gpu.Function = null,
+    hc_partial: ?gpu.Function = null,
+    topk_i64_tiles: ?gpu.Function = null,
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
     rope: ?gpu.Function = null,
@@ -164,6 +182,11 @@ pub fn indexGrid(rows: usize, nt: usize) [3]u32 {
 /// aux.hc_mix_pf's grid: 10 column blocks a group of 32 rows.
 pub fn hcGrid(rows: usize) [3]u32 {
     return .{ @intCast(hc_cols * ((rows + hc_rows_wg - 1) / hc_rows_wg)), 1, 1 };
+}
+
+/// aux.hc_partial's grid: 40 blocks a group of 32 rows.
+pub fn hcPartialGrid(rows: usize) [3]u32 {
+    return .{ @intCast(hc_nb * ((rows + hc_rows_wg - 1) / hc_rows_wg)), 1, 1 };
 }
 
 /// aux.gate_logits' grid: the router build's 128 rows by 64 experts a workgroup, or the indexer build's 32 rows.

@@ -12,14 +12,58 @@ const tri_markov = @import("tri_markov.zig");
 const weights = @import("weights.zig");
 
 pub const DType = exl3_linear.DType;
+pub const pbatch_max = 4;
+
+pub const PRotItem = extern struct {
+    x: u64 = 0,
+    suh: u64 = 0,
+    xh: u64 = 0,
+    ldx: i64 = 0,
+    x_dtype: i32 = 0,
+    k: i32 = 0,
+    first_blk: i32 = 0,
+    n_blks: i32 = 0,
+};
+
+pub const PRotArgs = extern struct {
+    n: i32 = 0,
+    m: i32 = 0,
+    shared_x: i32 = 0,
+    pad0: i32 = 0,
+    l: [pbatch_max]PRotItem = @splat(.{}),
+};
+
+pub const PGemmItem = extern struct {
+    xh: u64 = 0,
+    words: u64 = 0,
+    stride_k: i64 = 0,
+    stride_nb: i64 = 0,
+    svh: u64 = 0,
+    out: u64 = 0,
+    o_stride: i64 = 0,
+    k: i32 = 0,
+    n: i32 = 0,
+    out_f32: i32 = 0,
+    first_wg: i32 = 0,
+};
+
+pub const PGemmArgs = extern struct {
+    n: i32 = 0,
+    m: i32 = 0,
+    l: [pbatch_max]PGemmItem = @splat(.{}),
+};
 
 pub const Kernels = struct {
     module: gpu.Module,
     rot_in: gpu.Function,
+    /// Optional row-tiled batched input rotation (16 rows/WG, up to 4 layers, coalesced shared x).
+    rot_in_batch: ?gpu.Function = null,
     unpack: [17][3]?gpu.Function = @splat(@splat(null)),
     /// The AMD kit's exl3.gemm by {k2, bm 128 | 256} (hip_load.zig): the trellis decoded inside the GEMM, in place of
     /// unpack + the Triton _gemm; null in a CUDA build or a kit without it.
     gemm: [17][2]?gpu.Function = @splat(@splat(null)),
+    /// Optional batched prompt GEMM (up to 4 same-K2 layers in one launch, e.g. wo_a[0..3] or wq_a+wkv).
+    gemm_batch: [17][2]?gpu.Function = @splat(@splat(null)),
     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
     kit_owned: bool = false,
 
@@ -104,6 +148,39 @@ fn dtypeBytes(t: DType) usize {
 /// largest call's, reused by every call on the stream, and the bf16 Hadamard (hadamard()).
 pub const Workspace = struct { xh: u64, w: u64, h: u64 };
 
+/// Row-tiled batched rot_in for 1..4 layers (16 rows per WG; reads shared x once when all inputs share x, ldx, k).
+pub fn rotInBatch(k: *const Kernels, stream: gpu.Stream, xs: []const u64, x_dtype: DType, ldxs: []const usize, suhs: []const u64, xhs: []const u64, ks: []const usize, m: usize) !void {
+    const f = k.rot_in_batch orelse return error.MissingKernel;
+    if (xs.len == 0 or xs.len > pbatch_max) return error.UnsupportedShape;
+    var shared = xs.len > 1;
+    var args: PRotArgs = .{ .n = @intCast(xs.len), .m = @intCast(m) };
+    const row_tiles = (m + 15) / 16;
+    var total_blks: usize = 0;
+    for (0..xs.len) |i| {
+        if (ks[i] % 128 != 0 or xs[i] % 16 != 0 or (ldxs[i] * dtypeBytes(x_dtype)) % 16 != 0) return error.Unaligned;
+        if (i > 0 and (xs[i] != xs[0] or ldxs[i] != ldxs[0] or ks[i] != ks[0])) shared = false;
+        const nblks = ((ks[i] / 128 + 3) / 4) * row_tiles;
+        args.l[i] = .{
+            .x = xs[i],
+            .suh = suhs[i],
+            .xh = xhs[i],
+            .ldx = @intCast(ldxs[i]),
+            .x_dtype = @backingInt(x_dtype),
+            .k = @intCast(ks[i]),
+            .first_blk = @intCast(total_blks),
+            .n_blks = @intCast(nblks),
+        };
+        total_blks += nblks;
+    }
+    if (shared) {
+        args.shared_x = 1;
+        total_blks = @intCast(args.l[0].n_blks);
+    }
+    var ka: gpu.Args = .{};
+    ka.add(args);
+    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(total_blks) }, .block = .{ .x = 128 } }, stream, &ka);
+}
+
 /// prefill.matmul without a bias (no DeepSeek-V4.1 linear has one): out [M, N] (row stride os elements) =
 /// x [M, K] (row stride ldx) @ W, the prompt path's arithmetic. With the kit's exl3.gemm for the layer's K2 (HIP), the
 /// rotated rows go straight into it; else unpack writes W_q and the Triton GEMM reads it.
@@ -112,6 +189,65 @@ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x
     if (k.gemm[l.k2][gemmTile(l.n, m)] != null) return gemm(k, t.stream, l, ws.xh, out, out_type, os, m);
     try unpack(k, t.stream, l, ws.w);
     try tri_markov.matmul(t, ws.xh, ws.w, ws.h, l.svh, null, out, out_type, os, m, l.k, l.n);
+}
+
+/// Batched prompt matmul for 2..4 dense EXL3 linears sharing K2; falls back per-layer if K2 differs or absent.
+pub fn matmulBatch(k: *const Kernels, t: tri.Tri, ws: Workspace, ls: []const weights.Linear, xs: []const u64, x_dtype: DType, ldxs: []const usize, outs: []const u64, out_types: []const tri_markov.OutType, oss: []const usize, m: usize) !void {
+    if (ls.len >= 2 and ls.len <= pbatch_max and k.rot_in_batch != null) {
+        const k2 = ls[0].k2;
+        var same_k2 = true;
+        var total_n: usize = 0;
+        for (ls) |l| {
+            if (l.dense != 0 or l.k2 != k2) same_k2 = false;
+            total_n += l.n;
+        }
+        const tile = gemmTile(total_n, m);
+        if (same_k2 and k.gemm_batch[k2][tile] != null) {
+            var suhs: [pbatch_max]u64 = undefined;
+            var xhs: [pbatch_max]u64 = undefined;
+            var ks: [pbatch_max]usize = undefined;
+            var shared = true;
+            var off: usize = 0;
+            for (ls, 0..) |l, i| {
+                suhs[i] = l.suh;
+                xhs[i] = ws.xh + off * 2;
+                ks[i] = l.k;
+                if (i > 0 and (xs[i] != xs[0] or ldxs[i] != ldxs[0] or l.k != ls[0].k)) shared = false;
+                off += m * l.k;
+            }
+            if (shared) {
+                try rotInBatch(k, t.stream, xs, x_dtype, ldxs, suhs[0..ls.len], xhs[0..ls.len], ks[0..ls.len], m);
+            } else {
+                for (ls, 0..) |l, i| try rotIn(k, t.stream, xs[i], x_dtype, ldxs[i], l.suh, xhs[i], m, l.k);
+            }
+            const bm: usize = if (tile == 1) 256 else 128;
+            const mt = (m + bm - 1) / bm;
+            var gargs: PGemmArgs = .{ .n = @intCast(ls.len), .m = @intCast(m) };
+            var total_wgs: usize = 0;
+            for (ls, 0..) |l, i| {
+                const s = exl3_linear.strides(l);
+                gargs.l[i] = .{
+                    .xh = xhs[i],
+                    .words = l.words,
+                    .stride_k = @intCast(s[0]),
+                    .stride_nb = @intCast(s[1]),
+                    .svh = l.svh,
+                    .out = outs[i],
+                    .o_stride = @intCast(oss[i]),
+                    .k = @intCast(l.k),
+                    .n = @intCast(l.n),
+                    .out_f32 = @intFromBool(out_types[i] == .fp32),
+                    .first_wg = @intCast(total_wgs),
+                };
+                total_wgs += (l.n / 128) * mt;
+            }
+            var ka: gpu.Args = .{};
+            ka.add(gargs);
+            try gpu.launch.launch(k.gemm_batch[k2][tile].?, .{ .grid = .{ .x = @intCast(total_wgs) }, .block = .{ .x = 256 } }, t.stream, &ka);
+            return;
+        }
+    }
+    for (ls, 0..) |l, i| try matmul(k, t, ws, l, xs[i], x_dtype, ldxs[i], outs[i], out_types[i], oss[i], m);
 }
 
 /// exl3.gemm's row tile for N columns at m rows: 256 (index 1) while that still makes 120 programs, or from 512 rows

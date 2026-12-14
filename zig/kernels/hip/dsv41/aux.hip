@@ -455,3 +455,123 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_aux_hc_mean4(const tf_ds
         out[r * os + d] = __float2bfloat16_rn(__fmul_rn(s, 0.25f));
     }
 }
+
+// Fused tile-gather + topk_i64 + finish for topkSelectPruned (k <= 512, 64-key tiles -> <= 32,768 candidates/row).
+// Reads keys directly from keys[row, (tpos[row, j] / 64) * 64 + 0..63] into registers (256 B coalesced tile loads),
+// runs exact 8-digit radix top-k, bitonic-sorts the k indices ascending, and masks >= vis[row] to -1.
+// Eliminates Triton _gather_tiles, bufs.cand DRAM round-trip, and Triton _topk_finish completely (bit-exact int64).
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_i64_tiles(tf_ds_aux_topk_tiles_args a) {
+    __shared__ unsigned int hist[256];
+    __shared__ uint64_t prefix_s, mask_s;
+    __shared__ int want_s, done_s, count_s;
+    __shared__ int64_t tpos_s[512];
+    __shared__ uint32_t cols[512];
+
+    const int r = (int)blockIdx.x;
+    if (r >= a.rows) return;
+    const int tid = (int)threadIdx.x;
+    const int k = a.k;
+    const int n = a.n;
+    const __attribute__((address_space(1))) int64_t* row =
+        (const __attribute__((address_space(1))) int64_t*)a.keys + (int64_t)r * a.ks;
+    const __attribute__((address_space(1))) int64_t* tpos_r =
+        (const __attribute__((address_space(1))) int64_t*)a.tpos + (int64_t)r * k;
+
+    if (tid < k) tpos_s[tid] = tpos_r[tid];
+    if (tid == 0) {
+        prefix_s = 0;
+        mask_s = 0;
+        want_s = k;
+        done_s = 0;
+        count_s = 0;
+    }
+    __syncthreads();
+
+    // Coalesced tile loads: 16 groups of 64 threads (2 wave32s per 64-key tile = 256 B coalesced loads).
+    const int g = tid >> 6;
+    const int off = tid & 63;
+    uint64_t kr[TOPK_REG];
+#pragma unroll
+    for (int j = 0; j < TOPK_REG; ++j) {
+        const int tj = j * 16 + g;
+        uint64_t u = 0ull;
+        if (tj < k) {
+            const int64_t pos = tpos_s[tj];
+            if (pos >= 0) {
+                const int64_t t = (pos >> 6) * 64 + off;
+                if (t < n) u = (uint64_t)row[t] ^ 0x8000000000000000ull;
+            }
+        }
+        kr[j] = u;
+    }
+
+    for (int d = 7; d >= 0; --d) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        if (done_s) break;
+        const uint64_t prefix = prefix_s, mask = mask_s;
+#pragma unroll
+        for (int j = 0; j < TOPK_REG; ++j) {
+            if (j * 16 + g < k && (kr[j] & mask) == prefix) atomicAdd(&hist[(kr[j] >> (8 * d)) & 0xff], 1u);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int want = want_s;
+            int b, above;
+            topk_bin(hist, want, b, above);
+            if (tid == 0) {
+                const int rest = want - above;
+                want_s = rest;
+                prefix_s = prefix | ((uint64_t)b << (8 * d));
+                mask_s = mask | (0xffull << (8 * d));
+                done_s = (int)hist[b] == rest;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint64_t prefix = prefix_s, mask = mask_s;
+#pragma unroll
+    for (int j = 0; j < TOPK_REG; ++j) {
+        if (j * 16 + g < k && (kr[j] & mask) > prefix) {
+            const int at = atomicAdd(&count_s, 1);
+            if (at < k) cols[at] = 0xFFFFFFFFu - (uint32_t)kr[j];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < TOPK_REG; ++j) {
+        if (j * 16 + g < k && (kr[j] & mask) == prefix) {
+            const int at = atomicAdd(&count_s, 1);
+            if (at < k) cols[at] = 0xFFFFFFFFu - (uint32_t)kr[j];
+        }
+    }
+
+    int p = 1;
+    while (p < k) p <<= 1;
+    if (tid >= k && tid < p) cols[tid] = 0xFFFFFFFFu;
+    for (int size = 2; size <= p; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            __syncthreads();
+            if (tid < p) {
+                const int j = tid ^ stride;
+                if (j > tid) {
+                    const bool up = (tid & size) == 0;
+                    const uint32_t ca = cols[tid], cb = cols[j];
+                    if ((ca > cb) == up) {
+                        cols[tid] = cb;
+                        cols[j] = ca;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    const int64_t vis_r = ((const __attribute__((address_space(1))) int64_t*)a.vis)[r];
+    __attribute__((address_space(1))) int64_t* out_r =
+        (__attribute__((address_space(1))) int64_t*)a.out + (int64_t)r * k;
+    if (tid < k) {
+        const int64_t c = (int64_t)cols[tid];
+        out_r[tid] = c < vis_r ? c : -1;
+    }
+}
