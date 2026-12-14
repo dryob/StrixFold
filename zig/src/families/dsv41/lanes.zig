@@ -49,14 +49,40 @@ pub const window_rows = 6;
 // even rejected rows. Neither ring can spend more than its spare rows on a single chain without overwriting history.
 const copy_ring_rows = @min(max_rows, @import("prompt.zig").ring_extra, draft.ring_extra, draft.max_absorb);
 
-fn copyWindowRows(round_rows: usize, offload_rows: ?usize) usize {
-    return @min(copy_ring_rows, round_rows, offload_rows orelse max_rows);
-}
+pub const CopyWidth = enum {
+    off,
+    legacy,
+    width16,
 
-test "adaptive copy: DS41 caps single chains at both rings, the configured round and the Tier S slab" {
-    try std.testing.expectEqual(@as(usize, 16), copyWindowRows(48, null));
-    try std.testing.expectEqual(@as(usize, 14), copyWindowRows(14, null));
-    try std.testing.expectEqual(@as(usize, 10), copyWindowRows(48, 10));
+    pub fn select(hip: bool, adaptive: ?[]const u8, width: ?[]const u8) CopyWidth {
+        if (!hip) return .off;
+        if (std.mem.eql(u8, width orelse "", "16")) return .width16;
+        return if (std.mem.eql(u8, adaptive orelse "", "1")) .legacy else .off;
+    }
+
+    fn rows(mode: CopyWidth, drafting: bool, round_rows: usize, offload_rows: ?usize) usize {
+        if (mode == .off or !drafting) return 0;
+        const cap = @min(copy_ring_rows, round_rows, offload_rows orelse max_rows);
+        return if (mode == .width16) @min(16, cap) else cap;
+    }
+};
+
+test "copy width: explicit 16 opts into the same capped path as legacy adaptive depth" {
+    const legacy = CopyWidth.select(true, "1", null);
+    const explicit = CopyWidth.select(true, null, "16");
+    try std.testing.expectEqual(CopyWidth.legacy, legacy);
+    try std.testing.expectEqual(CopyWidth.width16, explicit);
+    for ([_]CopyWidth{ legacy, explicit }) |mode| {
+        try std.testing.expectEqual(@as(usize, 16), mode.rows(true, 48, null));
+        try std.testing.expectEqual(@as(usize, 14), mode.rows(true, 14, null));
+        try std.testing.expectEqual(@as(usize, 10), mode.rows(true, 48, 10));
+        try std.testing.expectEqual(@as(usize, 0), mode.rows(false, 48, null));
+    }
+    try std.testing.expectEqual(@as(usize, 0), CopyWidth.select(true, null, null).rows(true, 48, null));
+    try std.testing.expectEqual(@as(usize, 0), CopyWidth.select(true, "0", null).rows(true, 48, null));
+    try std.testing.expectEqual(CopyWidth.legacy, CopyWidth.select(true, "1", ""));
+    try std.testing.expectEqual(CopyWidth.off, CopyWidth.select(true, null, "24"));
+    try std.testing.expectEqual(CopyWidth.off, CopyWidth.select(false, "1", "16"));
 }
 
 /// The image rows a fill_images frame carries at most.
@@ -932,7 +958,7 @@ pub const Lanes = struct {
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
-    copy_adaptive_depth: bool = false, // rank 0, TF_DS_COPY_ADAPTIVE_DEPTH=1
+    copy_width: CopyWidth = .off, // rank 0, TF_DS_COPY_ADAPTIVE_DEPTH=1 or TF_DS_COPY_WIDTH=16
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
@@ -980,10 +1006,9 @@ pub const Lanes = struct {
         };
     }
 
-    fn adaptiveCopyRows(self: *const Lanes) usize {
-        if (!self.copy_adaptive_depth or !self.m.drafting()) return 0;
+    pub fn adaptiveCopyRows(self: *const Lanes) usize {
         // Keep the same limit even if Tier S trips: a wide copy never forces its one-round plain path on re-arm.
-        return copyWindowRows(self.m.eng.round_rows, if (r9700.shared) r9700.rows_cap else null);
+        return self.copy_width.rows(self.m.drafting(), self.m.eng.round_rows, if (r9700.shared) r9700.rows_cap else null);
     }
 
     /// Ordinary windows still use the qualified head width; a separate opt-in admits a bounded greedy copy chain.

@@ -243,6 +243,8 @@ serve_env() {
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
   [ -n "${COPY_NO_HEAD:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_COPY_NO_HEAD="$COPY_NO_HEAD")
   [ "${COPY_ADAPTIVE_DEPTH:-}" = 1 ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_COPY_ADAPTIVE_DEPTH=1)
+  # Rank 0 only: explicit width-16 opt-in to the existing adaptive greedy suffix-copy path.
+  [ "$RANK" = 0 ] && [ "${COPY_WIDTH:-${TF_DS_COPY_WIDTH:-}}" = 16 ] && SERVE_ENV+=(TF_DS_COPY_WIDTH=16)
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_SLICE_MS="$FILL_SLICE_MS")
   [ -n "${QUEUE_MAX:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MAX="$QUEUE_MAX")
