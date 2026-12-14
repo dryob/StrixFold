@@ -56,12 +56,11 @@ pub const chunk_rows = 2048;
 /// multiple of N at or before its replay cut instead of the chunk end before it, so the conversation's next turn
 /// runs again at most N + the window rows of this prompt instead of up to a chunk. N divides chunk_rows and is a
 /// multiple of 16 (the compressors' ratio 2 and the candidates' blocks of 8 stay whole at a chunk's start). The pass
-/// normally cuts at that point, then realigns a resume. TF_DS_INLINE_KEEP instead executes up to chunk_rows from
+/// normally cuts at that point, then realigns a resume. TF_DS_INLINE_KEEP instead executes up to exec_rows from
 /// the resume and snapshots interior cuts while the per-layer rows are still live. Disk marks stay on their grid.
 pub var keep_grain: usize = chunk_rows;
 pub var inline_keep = false;
-// Only the execution buffers widen. A disk block, a mark and a pool
-// allocation unit remain 2048 rows; preRead and both peers use chunkLen.
+// The execution width changes chunk_caps, not the 2048-row disk block, mark grid or pool allocation unit.
 var exec_rows: usize = chunk_rows;
 
 test "wide ZIP preserves grid and fine saves with off-grid starts" {
@@ -173,7 +172,7 @@ pub fn interiorCuts(start: usize, end: usize, replay: usize) [2]usize {
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
 pub const frame_protocol = 7;
 
-/// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
+/// Prompt buffer capacities: chunk_rows for an unsplit chunk, or two halves of exec_rows for split prefill.
 pub fn chunkCaps(split_min: usize) [2]usize {
     return if (split_min > 0) .{ exec_rows / 2, exec_rows / 2 } else .{ chunk_rows, 0 };
 }
@@ -574,6 +573,7 @@ pub const Model = struct {
         if (o.open_coll) |open_coll| {
             var plan: [512]u8 = undefined;
             var id = try m.identity(o, &plan);
+            // The disk plan retains chunk_caps, but not the handshake-only flags appended below.
             m.plan_text = try a.dupe(u8, id.plan);
             // Refuse mixed binaries at the identity handshake; the startup frame does not change the disk plan.
             const ready_flag = " engram_startup=1";
@@ -728,8 +728,7 @@ pub const Model = struct {
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null };
         m.eng.round_rows = o.round_rows;
         m.eng.wide_zip = exec_rows > chunk_rows;
-        // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
-        // need fillSplit's Engram steps after it)
+        // Split prefill is TP2 only and does not support Engram layers past the replay cut.
         if (m.split_min > 0) {
             if (m.two != null) return error.SplitNeedsTp2;
             for (c.engram_layers.slice()) |l| if (l >= c.layers / 2) return error.SplitEngramPastCut;
