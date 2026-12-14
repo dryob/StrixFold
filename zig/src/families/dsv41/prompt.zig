@@ -280,6 +280,7 @@ pub const Chunk = struct {
     ga: u64, // fp32 [world, cap, D]: its gather
     neg: u64, // int64 [cap], -1: no ring slot (model.py _neg)
     ring_idx: u64, // int64 [ring]
+    ring_scatter_idx: u64, // distinct from ring_idx only while caching
     rslot: u64 = 0, // int64 [RING_EXTRA]: ring mode's slots, pos % R
     pm_: u64 = 0, // fp32 [16, heads, 8]: the split attention's partials (ring mode's rows)
     pl_: u64 = 0,
@@ -361,6 +362,37 @@ pub const Chunk = struct {
     route_in: u64 = 0,
     route_kc: usize = 0,
 
+    // These tables are private to each ZIP half, even when it borrows indexer scratch.
+    upload_cache: ?UploadCache = null,
+
+    const UploadCache = struct {
+        const Key = [3]usize; // base/start, count, modulus/ratio
+
+        vis: ?Key = null,
+        wlo: ?i64 = null,
+        rslot: ?Key = null,
+        ring_gather: ?Key = null,
+        ring_scatter: ?Key = null,
+        raw: ?Key = null,
+        groups: ?Key = null,
+
+        // A failed upload (including a partial groups/gpos update) must not leave an old hit.
+        fn needsUpload(slot: anytype, key: anytype) bool {
+            if (slot.*) |old| if (std.meta.eql(old, key)) return false;
+            slot.* = null;
+            return true;
+        }
+    };
+
+    fn resetUploadCache(ch: *Chunk) void {
+        if (ch.upload_cache) |*cache| cache.* = .{};
+    }
+
+    fn allocRingIndices(ch: *Chunk, a: *Arena, ring_rows: usize) !void {
+        ch.ring_idx = try a.take(ring_rows * 8);
+        ch.ring_scatter_idx = if (ch.upload_cache != null) try a.take(ring_rows * 8) else ch.ring_idx;
+    }
+
     /// Every buffer for `cap` rows from `a`, the compressed layers' for chunks ending by position `tokens`; the scratch
     /// the served build zeros (or fills with -1) is set the same.
     /// Where the layer writes its attention partial [n, D] and the MoE's (fp32), an Engram layer its projection [n, cols]
@@ -426,6 +458,8 @@ pub const Chunk = struct {
         ch.n = 0;
         ch.start = 0;
         ch.pending = false;
+        ch.upload_cache = if (std.c.getenv("TF_DS_R3_UPLOAD_CACHE")) |v|
+            (if (std.mem.eql(u8, std.mem.span(v), "1")) UploadCache{} else null) else null;
         ch.ids = try a.take(cap * 8);
         ch.pos0 = try a.take(cap * 8);
         ch.pos = ch.pos0;
@@ -449,7 +483,7 @@ pub const Chunk = struct {
         ch.pa = try a.take(cap * d * 4);
         ch.ga = try a.take(e.world * cap * d * 4);
         ch.neg = try a.take(cap * 8);
-        ch.ring_idx = try a.take((c.window + ring_extra) * 8);
+        try ch.allocRingIndices(a, c.window + ring_extra);
         ch.rslot = try a.take(ring_extra * 8);
         ch.pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
         ch.pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
@@ -913,6 +947,7 @@ pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_
     ch.n = n;
     ch.start = start;
     ch.pending = false;
+    ch.resetUploadCache();
     for (host_pos[0..n], 0..) |*p, i| p.* = @intCast(start + i);
     try upload(e, ch.ids, ids.ptr, n * 8);
     ch.pos = ch.pos0;
@@ -987,6 +1022,15 @@ fn mmBatch(e: *const Engine, ch: *const Chunk, ls: []const weights.Linear, xs: [
 /// by the gather path (off: ring mode, as the served lane reads, the slot's previous request's keys below the floor).
 pub var replay_floor = false;
 
+fn uploadModuloIndices(comptime capacity: usize, e: *const Engine, dst: u64, slot: ?*?Chunk.UploadCache.Key, base: usize, len: usize, modulus: usize) !void {
+    const key: Chunk.UploadCache.Key = .{ base, len, modulus };
+    if (slot) |s| if (!Chunk.UploadCache.needsUpload(s, key)) return;
+    var idx: [capacity]i64 = undefined;
+    for (0..len) |j| idx[j] = @intCast((base + j) % modulus);
+    try upload(e, dst, &idx, len * 8);
+    if (slot) |s| s.* = key;
+}
+
 /// attention_k: the partial pa [n, D] fp32 of this rank's heads; the chunk's keys go into the layer's window ring
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
 /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
@@ -1029,23 +1073,23 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
     const lo = @max(floor, start -| (c.window - 1));
     const wsrc_rows = if (ring_mode) ring_rows else start - lo + n;
+    const cached = if (ch.upload_cache) |*cache| cache else null;
     if (ring_mode) {
         // kv_norm_rope into ring rows pos % R (and its rows out), the attention's window keys the ring, WLO zero
-        var slots: [ring_extra]i64 = undefined;
-        for (0..n) |j| slots[j] = @intCast((start + j) % ring_rows);
-        try upload(e, ch.rslot, &slots, n * 8);
+        try uploadModuloIndices(ring_extra, e, ch.rslot, if (cached) |cache| &cache.rslot else null, start, n, ring_rows);
         try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.rslot, c.eps, true, rd, ch.wsrc, n, hd);
     } else if (start > lo) {
         // wsrc[:start - lo] = ring[arange(lo, start) % R]
-        var ridx: [256]i64 = undefined;
-        if (start - lo > ridx.len) return error.WindowTooLong;
-        for (0..start - lo) |j| ridx[j] = @intCast((lo + j) % ring_rows);
-        try upload(e, ch.ring_idx, &ridx, (start - lo) * 8);
+        if (start - lo > 256) return error.WindowTooLong;
+        try uploadModuloIndices(256, e, ch.ring_idx, if (cached) |cache| &cache.ring_gather else null, lo, start - lo, ring_rows);
         try fill(e, ch.invalid, 0, 4);
         try e.ops.gatherRows(e.s, ring, ring_rows, ch.ring_idx, ch.wsrc, hd * 2, start - lo, ch.invalid);
     }
     var lo64: i64 = if (ring_mode) 0 else @intCast(lo);
-    try upload(e, ch.wlo, &lo64, 8);
+    if (cached == null or Chunk.UploadCache.needsUpload(&cached.?.wlo, lo64)) {
+        try upload(e, ch.wlo, &lo64, 8);
+        if (cached) |cache| cache.wlo = lo64;
+    }
     const kv = ch.wsrc + (start - lo) * hd * 2;
     // slots -1: the keys go to wsrc only (ring_mode is off); the ring is written after the attention
     if (!ring_mode) try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.neg, c.eps, true, rd, kv, n, hd);
@@ -1058,10 +1102,14 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         const src = sh.kv_layer orelse return error.NoKvSource;
         const n_comp_end = (start + n) / r;
         // vis = (pos + 1) // ratio: the compressed entries row i may see (host-made: the same integers)
-        var vis_host: [4096]i64 = undefined;
-        if (n > vis_host.len) return error.ChunkTooLong;
-        for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
-        try upload(e, ch.vis, &vis_host, n * 8);
+        const key: Chunk.UploadCache.Key = .{ start, n, r };
+        if (cached == null or Chunk.UploadCache.needsUpload(&cached.?.vis, key)) {
+            var vis_host: [4096]i64 = undefined;
+            if (n > vis_host.len) return error.ChunkTooLong;
+            for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
+            try upload(e, ch.vis, &vis_host, n * 8);
+            if (cached) |cache| cache.vis = key;
+        }
         if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope, iq_done);
         const kk = sh.kk orelse return error.NoIndexerSelection;
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
@@ -1101,10 +1149,8 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
     const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
     if (keep > 0) {
-        var idx: [256]i64 = undefined;
-        for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % ring_rows);
-        try upload(e, ch.ring_idx, &idx, keep * 8);
-        try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep);
+        try uploadModuloIndices(256, e, ch.ring_scatter_idx, if (cached) |cache| &cache.ring_scatter else null, start + n - keep, keep, ring_rows);
+        try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.ring_scatter_idx, ring, hd * 2, hd * 2, keep);
     }
     // wo_a: each group's column block of o read in place, written into its column block of u; then wo_b to fp32
     const groups = lay.groups;
@@ -1175,9 +1221,7 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
         };
         // rk[pw] = kv[-keep:], rs[pw] = score[-keep:]: pw = positions start + n - keep .. % RAW
         const keep: usize = @min(n, raw_rows);
-        var idx: [raw_rows]i64 = undefined;
-        for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % raw_rows);
-        try upload(e, ch.raw_idx, &idx, keep * 8);
+        try uploadModuloIndices(raw_rows, e, ch.raw_idx, if (ch.upload_cache) |*cache| &cache.raw else null, start + n - keep, keep, raw_rows);
         try e.ops.scatterRows(e.s, ch.kvc + (n - keep) * hd * 4, hd * 4, ch.raw_idx, cs.raw_kv[li], hd * 4, hd * 4, keep);
         try e.ops.scatterRows(e.s, ch.scc + (n - keep) * hd * 4, hd * 4, ch.raw_idx, cs.raw_score[li], hd * 4, hd * 4, keep);
         if (full == 0) { // a one-row chunk (a prompt one past a chunk end): its row waits in the store, no new group
@@ -1189,15 +1233,20 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
     }
     sh.kv_layer = li;
     // groups first // r .. and their positions group * r (the rotations _rot reads)
-    var g_host: [4096]i64 = undefined;
-    var p_host: [4096]i64 = undefined;
-    if (full > g_host.len) return error.ChunkTooLong;
-    for (0..full) |j| {
-        g_host[j] = @intCast(start / r + j);
-        p_host[j] = @intCast((start / r + j) * r);
+    const cached = if (ch.upload_cache) |*cache| cache else null;
+    const key: Chunk.UploadCache.Key = .{ start, full, r };
+    if (cached == null or Chunk.UploadCache.needsUpload(&cached.?.groups, key)) {
+        var g_host: [4096]i64 = undefined;
+        var p_host: [4096]i64 = undefined;
+        if (full > g_host.len) return error.ChunkTooLong;
+        for (0..full) |j| {
+            g_host[j] = @intCast(start / r + j);
+            p_host[j] = @intCast((start / r + j) * r);
+        }
+        try upload(e, ch.groups, &g_host, full * 8);
+        try upload(e, ch.gpos, &p_host, full * 8);
+        if (cached) |cache| cache.groups = key;
     }
-    try upload(e, ch.groups, &g_host, full * 8);
-    try upload(e, ch.gpos, &p_host, full * 8);
     const rot = e.compressed;
     if (lay.idx_wk) |iwk| {
         const id = c.index_head_dim;
@@ -1907,6 +1956,7 @@ pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     std.mem.swap(u64, &ch.pre, &ch.pre_f);
     ch.start += first;
     ch.n = n;
+    ch.resetUploadCache();
     // pos[first:] uploaded to the aligned pos0: a view first * 8 bytes in is 8 bytes off 16 when first is odd
     try upload(e, ch.pos0, host_pos[first..].ptr, n * 8);
     ch.pos = ch.pos0;
@@ -1972,6 +2022,80 @@ pub fn endLayer(ch: *Chunk) void {
 
 test "hd ** -0.5 as the served build passes it" {
     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
+}
+
+test "R3 upload cache keeps ZIP ring tables private across reuse" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const testing = std.testing;
+    const Fake = struct {
+        fn capturing(_: gpu.abi.Stream, status: *gpu.abi.CaptureStatus) callconv(.c) gpu.abi.Result {
+            status.* = .none;
+            return gpu.abi.success;
+        }
+        fn copy(dst: gpu.abi.Ptr, src: gpu.abi.Ptr, n: usize, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            const d: [*]u8 = @ptrCast(dst.?);
+            const s: [*]const u8 = @ptrCast(src.?);
+            @memcpy(d[0..n], s[0..n]);
+            return gpu.abi.success;
+        }
+        fn record(_: gpu.abi.Event, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            return gpu.abi.success;
+        }
+        fn query(_: gpu.abi.Event) callconv(.c) gpu.abi.Result {
+            return gpu.abi.success;
+        }
+        fn indices(addr: u64) []const i64 {
+            return @as([*]const i64, @ptrFromInt(addr))[0..3];
+        }
+    };
+    var driver: gpu.Driver = undefined;
+    driver.api.hipStreamIsCapturing = Fake.capturing;
+    driver.api.hipMemcpyHtoDAsync = Fake.copy;
+    driver.api.hipEventRecord = Fake.record;
+    driver.api.hipEventQuery = Fake.query;
+    var pinned: [512]u8 align(16) = undefined;
+    var st: gpu.Staging = .{
+        .d = &driver,
+        .ring = .{ .d = &driver, .bytes = &pinned },
+        .events = @splat(.{ .d = &driver, .handle = null }),
+        .free_len = 1,
+    };
+    st.free_events[0] = 0;
+    var e: Engine = undefined;
+    e.s = .{ .d = &driver, .handle = null };
+    e.staging = &st;
+
+    var device: [5 * 256]u8 align(256) = undefined;
+    var a: Arena = .{ .d = &driver, .n = 1, .cur = 0 };
+    a.blocks[0] = .{ .d = &driver, .ptr = @intFromPtr(&device), .len = device.len };
+    var off: Chunk = undefined;
+    off.upload_cache = null;
+    try off.allocRingIndices(&a, 16);
+    try testing.expectEqual(off.ring_idx, off.ring_scatter_idx);
+    var halves: [2]Chunk = undefined;
+    for (&halves, 0..) |*ch, i| {
+        ch.upload_cache = .{};
+        try ch.allocRingIndices(&a, 16);
+        const cache = &ch.upload_cache.?;
+        try uploadModuloIndices(16, &e, ch.ring_idx, &cache.ring_gather, 15 + i * 3, 3, 16);
+        try uploadModuloIndices(16, &e, ch.ring_scatter_idx, &cache.ring_scatter, 4 + i * 3, 3, 16);
+    }
+    try testing.expectEqualSlices(i64, &.{ 15, 0, 1 }, Fake.indices(halves[0].ring_idx));
+    try testing.expectEqualSlices(i64, &.{ 4, 5, 6 }, Fake.indices(halves[0].ring_scatter_idx));
+    try testing.expectEqualSlices(i64, &.{ 2, 3, 4 }, Fake.indices(halves[1].ring_idx));
+    try testing.expectEqualSlices(i64, &.{ 7, 8, 9 }, Fake.indices(halves[1].ring_scatter_idx));
+    const ch = &halves[0];
+    const staged = st.staged;
+    try uploadModuloIndices(16, &e, ch.ring_idx, &ch.upload_cache.?.ring_gather, 15, 3, 16);
+    try testing.expectEqual(staged, st.staged);
+    ch.resetUploadCache();
+    try uploadModuloIndices(16, &e, ch.ring_idx, &ch.upload_cache.?.ring_gather, 15, 3, 16);
+    try testing.expectEqual(staged + 24, st.staged);
+    try testing.expect(halves[1].upload_cache.?.ring_gather != null);
+
+    e.staging = null;
+    try testing.expectError(error.NoStaging, uploadModuloIndices(16, &e, ch.ring_idx, &ch.upload_cache.?.ring_gather, 14, 3, 16));
+    try testing.expect(ch.upload_cache.?.ring_gather == null);
 }
 
 test "split scratch flags independently alias BLAS and eligible indexer buffers" {
