@@ -8,6 +8,7 @@ const plan = @import("plan.zig");
 const rank_cache = @import("rank_cache.zig");
 const checkpoint = @import("checkpoint.zig");
 const edit_mod = @import("edit.zig");
+const prefetch = @import("prefetch.zig");
 const dio = @import("core").direct_io;
 
 /// The largest stretch of the rank cache read whole for one layer's experts.
@@ -206,8 +207,10 @@ const Loader = struct {
     span_bytes: u64 = 0, // bytes read as spans and the time they took, for the load's log line
     span_ns: u64 = 0,
     skip_experts: bool = false, // the blocks loaded from here on keep no expert tables (draft_experts_r9700)
+    pf: ?*prefetch.Prefetch = null,
 
     fn deinit(L: *Loader) void {
+        if (L.pf) |p| p.stop(); // join before load returns the borrowed cache file to its caller
         L.host.deinit(L.gpa);
         L.aux.deinit(L.gpa);
         if (L.span_buf) |b| std.heap.page_allocator.free(b);
@@ -238,6 +241,10 @@ const Loader = struct {
     fn entry(L: *Loader, key: []const u8) ![]u8 {
         if (L.spanned(key)) |bytes| return bytes;
         try L.host.resize(L.gpa, try L.src.size(key));
+        if (L.pf) |p| {
+            const e = L.src.cache.index.get(key).?; // a pool is only started for a cache source
+            p.reach(e.offset + e.bytes);
+        }
         try L.src.read(key, L.host.items);
         return L.host.items;
     }
@@ -285,6 +292,7 @@ const Loader = struct {
             .shards => return,
         };
         if (hi <= lo or hi - lo > max_span) return;
+        if (L.pf) |p| p.reach(hi); // direct span reads also move the read-ahead window
         if (L.direct == null) {
             var path: [64]u8 = undefined;
             L.direct = try dio.File.open(try std.fmt.bufPrintSentinel(&path, "/proc/self/fd/{d}", .{c.file.handle}, 0));
@@ -660,6 +668,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     errdefer w.deinit();
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits };
     defer L.deinit();
+    if (src == .cache) L.pf = prefetch.start(gpa, src.cache.file.handle, src.cache.index);
     if (!(embed_link and s.rank != 0)) w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);
