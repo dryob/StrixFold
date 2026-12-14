@@ -26,6 +26,7 @@ MOUNTS=${TIER_S_RANK0_MOUNTS:--v $h:$h -v /var/tmp:/var/tmp -v /etc/localtime:/e
 asuser() { runuser -u "$u" -- env HOME="$h" XDG_RUNTIME_DIR=/run/user/$uid "$@"; }
 units() { # DIR: the four unit files
   local U=$1
+  local rank0_env='-e TF_DS_R9700_ROWS -e TF_DS_R9700_REARM_S -e TF_DS_R9700_REARM_MAX -e TF_DS_R9700_STALE_MS -e TF_DS_R9700_GRACE_S -e TF_DS_R9700_GRACE_US -e TF_DS_R9700_WARMUP_US'
   cat > "$U"/tier-s-boot.service <<E
 [Unit]
 Description=Tier S: attach the R9700, pin it at profile_peak, start the helper (before DS41 rank 0)
@@ -46,7 +47,6 @@ E
 Description=Tier S helper on the R9700 (isolated: KFD + $RCARD only, SDMA off)
 [Service]
 User=$u
-Group=$u
 Environment=HOME=$h
 Environment=XDG_RUNTIME_DIR=/run/user/$uid
 Type=exec
@@ -69,9 +69,9 @@ Wants=tier-s-boot.service
 StartLimitIntervalSec=0
 [Service]
 User=$u
-Group=$u
 Environment=HOME=$h
 Environment=XDG_RUNTIME_DIR=/run/user/$uid
+EnvironmentFile=-/etc/tier-s/rank0.env
 Type=exec
 DevicePolicy=closed
 DeviceAllow=/dev/kfd rw
@@ -82,7 +82,7 @@ TimeoutStopSec=70
 Restart=always
 RestartSec=30
 ExecStartPre=+$D/tier-s.sh rank0-pre
-ExecStart=/usr/bin/podman run --rm --pull=never --name tier-s-rank0 --cgroups=disabled --network=host --ipc=host --uts=host --userns=keep-id --group-add keep-groups --security-opt label=disable --ulimit core=0:0 --init --device=/dev/kfd -v /dev/dri:/dev/dri $MOUNTS -w $h -e HOME=$h -e R9_DEADLINE_US=$DEADLINE -e R9_PROD=1 -e R9_L2=$L2 -e TIER_S_DIR=$DIR $image /bin/bash $DIR/rank.sh 0 r9
+ExecStart=/usr/bin/podman run --rm --pull=never --name tier-s-rank0 --cgroups=disabled --network=host --ipc=host --uts=host --userns=keep-id --group-add keep-groups --security-opt label=disable --ulimit core=0:0 --init --device=/dev/kfd -v /dev/dri:/dev/dri $MOUNTS -w $h -e HOME=$h -e R9_DEADLINE_US=$DEADLINE -e R9_PROD=1 -e R9_L2=$L2 -e TIER_S_DIR=$DIR $rank0_env $image /bin/bash $DIR/rank.sh 0 r9
 ExecStop=+$D/tier-s.sh rank0-stop
 [Install]
 WantedBy=multi-user.target
