@@ -1,6 +1,12 @@
 # shellcheck shell=bash
 # Linux process identity for the first-light launchers. Keep PIDFILE itself a single numeric PID.
 
+# /proc/uptime gives both the watcher and the admitting process the same monotonic centiseconds.
+pidfile_uptime_cs() {
+  local now
+  read -r now _ < /proc/uptime && printf '%s\n' "$((10#${now/./}))"
+}
+
 pidfile_identity() {
   local stat
   local -a fields

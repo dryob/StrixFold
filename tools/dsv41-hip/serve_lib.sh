@@ -365,17 +365,21 @@ serve_unit_start() {
     die "systemd-run --user could not start unit $unit on $(hostname) (SPAWN_UNIT=1 needs a user manager)"
 }
 
-# serve_spawn PIDFILE LOG LOCKED: start SERVE_CMD with exactly SERVE_ENV in the background (on ENGINE_CPUS when set),
-# under this box's GPU lock unless LOCKED is 1 (the caller holds it); PIDFILE gets the rank's own pid (not the lock
-# wrapper's: a signal to it reaches the rank), written once the lock is held and the rank starts. SPAWN_UNIT=1: the
-# rank runs as the transient user unit tfp-rank<R>-<run id> instead of a nohup'd child of this session.
+# serve_spawn PIDFILE LOG [--locked | --external-lock PIDFILE]: start SERVE_CMD with exactly SERVE_ENV under the
+# GPU lock. --locked requires this run's watcher; --external-lock names a live caller-owned holder's PID receipt.
+# The rank writes its own PID (not the lock wrapper's) on admission. With SPAWN_UNIT=1 it runs in a transient user
+# unit tfp-rank<R>-<run id>, otherwise as a nohup'd child of this session.
 serve_spawn() {
-  local pidfile=$1 log=$2 locked=$3 lock=() admission=() pin=() wrap=() wv=WRAP$RANK
-  if [ "$locked" = 1 ]; then
-    admission=(--locked "${pidfile%/*}/lock.pid")
-  else
-    lock=(flock -w "$LOCK_WAIT_S" /var/tmp/halo-gpu.lock)
-  fi
+  local pidfile=$1 log=$2 lock=() admission=() pin=() wrap=() wv=WRAP$RANK
+  shift 2
+  case $#:${1:-} in
+    0:) lock=(flock -w "$LOCK_WAIT_S" /var/tmp/halo-gpu.lock);;
+    1:--locked) admission=(--locked "${pidfile%/*}/lock.pid");;
+    2:--external-lock)
+      [[ $2 = /* ]] || die "--external-lock needs an absolute holder PID file path"
+      admission=(--external-lock "$2");;
+    *) die "usage: start [--locked | --external-lock PIDFILE]";;
+  esac
   [ -n "${ENGINE_CPUS:-}" ] && pin=(taskset -c "$ENGINE_CPUS")
   [ -n "${!wv:-}" ] && read -ra wrap <<< "${!wv}"
   local i
@@ -486,5 +490,5 @@ serve_lock_release() (
     fi
     [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
   fi
-  rm -f -- "$file"
+  rm -f -- "$file" "$file.deadline"
 )

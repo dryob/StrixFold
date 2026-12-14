@@ -95,7 +95,7 @@ class LockWatchTest(unittest.TestCase):
                 source "$1/serve_lib.sh"
                 RANK=0 SPAWN_UNIT=0 LOCK_WAIT_S=2
                 SERVE_ENV=() SERVE_CMD=(touch "$2/late")
-                serve_spawn "$2/rank0.pid" "$2/rank0.log" 1
+                serve_spawn "$2/rank0.pid" "$2/rank0.log" --locked
             ''', "bash", TOOLS, self.run_dir,
         ], env=self.env, capture_output=True, timeout=5)
         self.assertNotEqual(late.returncode, 0)
@@ -135,6 +135,68 @@ class LockWatchTest(unittest.TestCase):
         self.assertIsNone(rank.poll())
         self.assertFalse(self.available())
         rank.kill()
+        self.assertEqual(watcher.wait(timeout=5), 0)
+        self.assertTrue(self.available())
+
+    def test_start_accepts_explicit_external_lock_receipt(self):
+        holder = self.run_dir / "external holder.pid"
+        owner = self.process("flock", self.lock, "bash", "-c",
+                             'echo "$$" > "$1"; exec sleep 60', "bash", holder)
+        self.wait_for(holder.exists, "external owner did not publish its lock PID")
+        self.assertFalse(self.available())
+
+        # Use the public launcher; replace only config/model/engine preflight with a synthetic rank.
+        launcher = self.run_dir / "serve-rank1.sh"
+        launcher.symlink_to(TOOLS / launcher.name)
+        (self.run_dir / "serve_lib.sh").write_text('''
+            source "$TEST_SERVE_LIB"
+            serve_load() { RANK=$1 RUN_ROOT=$HOME SPAWN_UNIT=0 LOCK_WAIT_S=2; }
+            serve_check() { :; }
+            serve_idle() { :; }
+            serve_env() { SERVE_ENV=(); }
+            serve_cmd() { SERVE_CMD=(sleep 60); }
+            serve_resolved() { :; }
+        ''')
+        self.env.update(TEST_SERVE_LIB=str(TOOLS / "serve_lib.sh"), RUN_ID="external")
+        run = self.run_dir / "external"
+        started = self.run_dir / "started"
+        wrapper = self.process("bash", "-c", 'source "$0" start "$@"; touch "$HOME/started"; wait',
+                               launcher, "--external-lock", holder)
+        pidfile = run / "rank1.pid"
+        self.wait_for(lambda: started.exists() or wrapper.poll() is not None, "launcher did not settle")
+        self.assertTrue(started.exists(), "launcher did not start with a live external GPU lock")
+        rank = int(pidfile.read_text())
+        self.wait_for(lambda: Path(f"/proc/{rank}/comm").read_text().strip() == "sleep",
+                      "published PID never became the rank command")
+        os.kill(rank, signal.SIGTERM)
+        wrapper.wait(timeout=5)
+        self.assertIsNone(owner.poll(), "rank exit stopped the external owner")
+        self.assertFalse(self.available(), "rank exit released the externally owned lock")
+
+    def test_expired_rank_refused_before_watcher_polls(self):
+        # Freeze the actual watcher at its first poll sleep, outside the admission guard.
+        sleep = self.run_dir / "sleep"
+        sleep.write_text('''#!/bin/bash
+            kill -STOP "$PPID"
+            touch "$TEST_LOCK.paused"
+            exec /bin/sleep "$@"
+        ''')
+        sleep.chmod(0o700)
+        holder = self.run_dir / "lock.pid"
+        watcher = self.process("flock", "-F", self.lock, TOOLS / "lock_watch.sh", self.pidfile, "1", holder)
+        paused = self.run_dir / "gpu.lock.paused"
+        self.wait_for(paused.exists, "watcher did not reach its first poll sleep")
+        time.sleep(1.1)
+        self.assertEqual(holder.read_text().strip(), str(watcher.pid))
+        self.assertFalse(self.available(), "the expired watcher must still hold its flock")
+
+        marker = self.run_dir / "late-rank"
+        late = subprocess.run([TOOLS / "pidexec.sh", self.pidfile, "--locked", holder, "touch", marker],
+                              env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(late.returncode, 0, "pidexec admitted a rank after the startup deadline")
+        self.assertIn("startup deadline expired", late.stderr)
+        self.assertFalse(self.pidfile.exists() or marker.exists())
+        watcher.send_signal(signal.SIGCONT)
         self.assertEqual(watcher.wait(timeout=5), 0)
         self.assertTrue(self.available())
 
