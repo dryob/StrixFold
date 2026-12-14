@@ -44,7 +44,10 @@ jobs:
           "$RUNNER_TEMP/test_slab"
       - name: Server shutdown regression
         if: ${{ hashFiles('zig/tests/server/shutdown_test.py') != '' }}
-        run: bash zig/tests/server/build.sh && python3 zig/tests/server/shutdown_test.py -v
+        run: |
+          bash zig/tests/server/build.sh
+          python3 zig/tests/server/shutdown_test.py -v
+          python3 zig/tests/server/follower_stop_test.py zig-out/server/follower_stop_fixture
       - name: Zig host unit tests
         # The full test target hits the CUDA facade; test-dsv41-hip-host builds HIP objects.
         run: |

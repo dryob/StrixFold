@@ -100,12 +100,6 @@ serve_load() {
   # the SSE keepalive (rank 0; unset, empty or 0: off, the server as before)
   [ -z "${SSE_KEEPALIVE:-}" ] || [[ $SSE_KEEPALIVE =~ ^[0-9]+$ ]] ||
     die "SSE_KEEPALIVE must be a whole number of seconds (0 or empty: off), not $SSE_KEEPALIVE"
-  if [ -n "${SHUTDOWN_GRACE_S:-}" ]; then
-    [[ $SHUTDOWN_GRACE_S =~ ^[1-9][0-9]?$ ]] && [ "$SHUTDOWN_GRACE_S" -le 35 ] ||
-      die "SHUTDOWN_GRACE_S must be whole seconds from 1 to 35 (unset or empty: server default)"
-    [ "${STOP_TIMEOUT_S:-}" -gt "$SHUTDOWN_GRACE_S" ] 2>/dev/null ||
-      die "STOP_TIMEOUT_S must be greater than SHUTDOWN_GRACE_S"
-  fi
   # sf-disk (off unless PROMPT_DISK_GIB > 0): it writes what the memory tier keeps, so that must be on
   [[ $PROMPT_DISK_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "PROMPT_DISK_GIB must be a number of GiB (0: off), not $PROMPT_DISK_GIB"
   if serve_disk_on; then
@@ -116,6 +110,15 @@ serve_load() {
       [ -z "${!k:-}" ] || [[ ${!k} =~ ^[0-9]+$ ]] || die "$k must be a whole number, not ${!k}"
     done
   fi
+}
+
+# Validate the next launch without making an already-running rank depend on its startup grace setting.
+serve_check_shutdown_grace() {
+  [ -n "${SHUTDOWN_GRACE_S:-}" ] || return 0
+  [[ $SHUTDOWN_GRACE_S =~ ^[1-9][0-9]?$ ]] && [ "$SHUTDOWN_GRACE_S" -le 35 ] ||
+    die "SHUTDOWN_GRACE_S must be whole seconds from 1 to 35 (unset or empty: server default)"
+  [ "${STOP_TIMEOUT_S:-}" -gt "$SHUTDOWN_GRACE_S" ] 2>/dev/null ||
+    die "STOP_TIMEOUT_S must be greater than SHUTDOWN_GRACE_S"
 }
 
 # serve_disk_on: true when the configuration turns sf-disk on (PROMPT_DISK_GIB > 0).

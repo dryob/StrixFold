@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds fake_serve and an engine-less tensorfold-native into zig-out/server/ (ZIG overrides the compiler, OPT the mode).
+# Builds CPU-only shutdown test binaries into zig-out/server/ (ZIG overrides the compiler, OPT the mode).
 set -euo pipefail
 zig="${ZIG:-zig}"
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -19,3 +19,6 @@ core=(--dep lanes "-Mengine_api=$root/zig/src/core/engine_api.zig" "-Mlanes=$roo
   --dep checkpoint_cli "-Mroot=$root/zig/src/server/main.zig" --dep engine_api "-Mnative_engines=$root/zig/src/native/none.zig" \
   --dep native_engines "-Mcheckpoint_cli=$root/zig/src/cli/cli.zig" "${core[@]}" \
   "-Mbuild_options=$options" --name tensorfold-native -femit-bin="$out/tensorfold-native"
+"$zig" build-exe -lc -O "${OPT:-ReleaseSafe}" --dep link --dep follower_stop \
+  "-Mroot=$root/zig/tests/server/follower_stop_fixture.zig" "-Mlink=$root/zig/src/families/dsv41/link.zig" \
+  "-Mfollower_stop=$root/zig/src/families/dsv41/follower_stop.zig" -femit-bin="$out/follower_stop_fixture"

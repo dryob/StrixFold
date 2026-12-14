@@ -19,6 +19,7 @@
 set -euo pipefail
 source "$(dirname "$0")/serve_lib.sh"
 serve_load 0
+case ${1:-} in start|check) serve_check_shutdown_grace;; esac
 RUN_ID=${RUN_ID:-$(serve_latest)}
 RUN=$RUN_ROOT/${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}
 URL=http://$SERVE_HOST:$SERVE_PORT
