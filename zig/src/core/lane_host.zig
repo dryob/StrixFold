@@ -145,6 +145,7 @@ pub const LaneHost = struct {
     pub fn init(gpa: Allocator, io: std.Io, core: *lanes.Engine, info_: Info) LaneHost {
         var enforced = info_;
         enforced.loop_guard = true;
+        enforced.recurrent_loop = core.cfg.recurrent_loop;
         return .{ .gpa = gpa, .io = io, .core = core, .info_ = enforced };
     }
 
@@ -672,6 +673,7 @@ pub const LaneHost = struct {
             .think_close = r.think_close,
             .think_end = if (r.think_end) |t| t else -1,
             .loop_guard = r.loop_guard,
+            .loop_policy = if (h.core.cfg.recurrent_loop) r.loop_policy else .always,
             .chunks = r.chunks,
             .reuse = reuse,
             .images = r.images,

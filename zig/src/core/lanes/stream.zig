@@ -23,6 +23,9 @@ pub const Reason = enum {
 
 pub const Mode = enum { pipe, drain, verify, exit };
 
+/// Per-request recurrent-depth policy, independent of the thinking cycle guard.
+pub const LoopPolicy = enum { always, off, think_only };
+
 // the longest exact cycle the thinking loop guard looks for
 pub const loop_max_period: usize = 64;
 pub const loop_min_run: usize = 256;
@@ -167,8 +170,9 @@ pub const Spec = struct {
     think_budget: u32 = 0,
     think_close: []const u32 = &.{},
     think_end: i64 = -1,
-    think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+    think_open: ?bool = null, // null: infer from the budget or tracking a known close marker
     loop_guard: bool = false,
+    loop_policy: LoopPolicy = .always,
     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
     reuse: Reuse = .{},
     images: []const Image = &.{}, // in prompt order; the caller's until the stream is released
@@ -192,6 +196,7 @@ pub const Stream = struct {
     think_end: i64,
     think_open: bool,
     loop_guard: bool,
+    loop_policy: LoopPolicy = .always,
     loop_period: ?u32 = null,
     chunks: []const u32,
     reuse: Reuse = .{},
@@ -250,8 +255,9 @@ pub const Stream = struct {
             .think_budget = spec.think_budget,
             .think_close = spec.think_close,
             .think_end = spec.think_end,
-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.loop_guard or spec.loop_policy == .think_only) and spec.think_end >= 0)),
             .loop_guard = spec.loop_guard,
+            .loop_policy = spec.loop_policy,
             .chunks = spec.chunks,
             .reuse = spec.reuse,
             .images = spec.images,
@@ -261,6 +267,15 @@ pub const Stream = struct {
         };
         try s.context.appendSlice(gpa, spec.prompt);
         return s;
+    }
+
+    /// Whether this stream asks the backend to run recurrent passes, if available.
+    pub fn wantsLoop(s: *const Stream) bool {
+        return switch (s.loop_policy) {
+            .always => true,
+            .off => false,
+            .think_only => s.think_open,
+        };
     }
 
     pub fn deinit(s: *Stream, gpa: Allocator) void {

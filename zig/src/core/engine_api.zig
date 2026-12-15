@@ -8,6 +8,7 @@ pub const Id = u64;
 
 /// One request's sampling (Python's exact_sampling.Sampling); a request without one decodes greedily.
 pub const Sampling = lanes.Sampling;
+pub const LoopPolicy = lanes.stream.LoopPolicy;
 
 /// A prompt's reproducible seed (``seed_for``), for requests that name none.
 pub const seedFor = lanes.sampling.seedFor;
@@ -74,6 +75,8 @@ pub const Request = struct {
     structure: ?Structure = null,
     /// Stop a short exact cycle while the think block is open.
     loop_guard: bool = false,
+    /// Recurrent-depth policy on an engine that has loaded the extra passes.
+    loop_policy: LoopPolicy = .always,
 };
 
 pub const Reason = enum { stop, length, cancelled, failed };
@@ -124,6 +127,8 @@ pub const Info = struct {
     call_gates: bool = false,
     /// The engine observes loop_guard requests in its lane stream.
     loop_guard: bool = false,
+    /// T >= 2 is loaded and the engine observes the per-request recurrent-depth policy.
+    recurrent_loop: bool = false,
     structures: bool = false,
     /// The largest top_k the engine's sampler draws (0: no limit), and whether a sampled request must set one (its
     /// sampler has no top_k-off path, the nucleus over the whole vocabulary): the server refuses requests past either.

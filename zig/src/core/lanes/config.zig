@@ -31,6 +31,7 @@ pub const Model = struct {
     shared_costs: []const Cost = &.{}, // shared forwards' ms by total rows (timed at load)
     draft_probabilities: bool = false, // the head gives each drafted node's chance of landing
     draft_streams: bool = false, // the head drafts every stream of a shared round in one batch
+    recurrent_loop: bool = false, // T >= 2 is loaded; a forward can run only one recurrent depth
     head_trees: bool = false, // the head drafts trees of lanes (DraftRequest.lanes) and holds them
     lane_costs: []const Cost = &.{}, // a lone stream's window ms by rows, up to its widest tree (timed at load)
 };
@@ -54,6 +55,7 @@ pub const Config = struct {
     fill_match: u32 = 8, // context tokens a suffix-match branch must match (shorter ones are coincidental phrases)
     fill_floor: f64 = 0.35, // the share of grafted rows a stream must keep to go on reading its chain back every round
     draft_streams: bool,
+    recurrent_loop: bool = false,
     draft_bypass_at: u32 = 0, // experiment: skip next head pass at this many unfinished selected streams; 0 off
     head_trees: bool,
     head_lanes: u32 = 0, // a lone stream's lanes at most, the planner picking each round's (0: the depth rule's chain)
@@ -123,6 +125,7 @@ pub const Config = struct {
             .batch_streams = if (streams) (if (m.max_streams != 0) m.max_streams else 32) else 1,
             .node_probabilities = m.draft_probabilities,
             .draft_streams = m.draft_streams,
+            .recurrent_loop = m.recurrent_loop,
             .head_trees = m.head_trees,
             .depth_prior = depth_prior,
             .family_costs = family_costs,

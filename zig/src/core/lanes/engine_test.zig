@@ -34,6 +34,76 @@ fn servedModel() !Config {
     return Config.init(gpa, .{ .exact_width = 6, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 5, .window_costs = costs[0..6], .shared_costs = &costs, .mtp_step_ms = 0, .hidden_rows = true, .batch_rows = 16, .max_streams = 8, .draft_probabilities = true, .draft_streams = true }, 6, 5);
 }
 
+test "recurrent loop gates share a turn only at the same depth and each group gets served" {
+    try checkLoopBatches(false);
+    try checkLoopBatches(true);
+}
+
+fn checkLoopBatches(recurrent_loop: bool) !void {
+    var cfg = try model();
+    defer cfg.deinit(gpa);
+    cfg.pipelined = false; // dsv41 lands each token in verify, not a queued one-token round
+    cfg.recurrent_loop = recurrent_loop;
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var backend = target.backend();
+    var vtable = backend.vtable.*;
+    vtable.prefill_pair = struct {
+        fn prefill(ptr: *anyopaque, a: *sm.Stream, b: *sm.Stream) anyerror!bool {
+            const fake_target: *fake.Fake = @ptrCast(@alignCast(ptr));
+            try fake_target.backend().prefill(a);
+            try fake_target.backend().prefill(b);
+            return true;
+        }
+    }.prefill;
+    backend.vtable = &vtable;
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, backend, clock.clock());
+    defer engine.deinit();
+
+    var fast = try sm.Stream.init(gpa, .{ .id = "fast", .prompt = &.{1}, .max_new = 10, .drafts = false, .loop_policy = .off });
+    defer fast.deinit(gpa);
+    // Fake's second token for prompt {2} is 42, the close marker in this test.
+    var think = try sm.Stream.init(gpa, .{ .id = "think", .prompt = &.{2}, .max_new = 10, .drafts = false, .think_end = 42, .loop_policy = .think_only });
+    defer think.deinit(gpa);
+    var always = try sm.Stream.init(gpa, .{ .id = "always", .prompt = &.{3}, .max_new = 10, .drafts = false });
+    defer always.deinit(gpa);
+    const paired = try engine.fillPair(&fast, &think);
+    if (recurrent_loop) {
+        try std.testing.expect(paired == null);
+        try std.testing.expectEqual(@as(usize, 0), target.prefill_count);
+        try engine.addStream(&fast);
+        try engine.addStream(&think);
+    } else {
+        try std.testing.expectEqual([2]?anyerror{ null, null }, paired.?);
+    }
+    try engine.addStream(&always);
+
+    try engine.step();
+    try std.testing.expectEqual(@as(?u64, 1), fast.served);
+    if (!recurrent_loop) {
+        try std.testing.expectEqual(@as(?u64, 1), think.served);
+        try std.testing.expectEqual(@as(?u64, 1), always.served);
+        try std.testing.expectEqual(@as(usize, 3), target.max_verify_streams);
+        return;
+    }
+    try std.testing.expectEqual(@as(?u64, null), think.served);
+    try std.testing.expectEqual(@as(?u64, null), always.served);
+
+    try engine.step();
+    try std.testing.expectEqual(@as(?u64, 1), fast.served);
+    try std.testing.expectEqual(@as(?u64, 2), think.served);
+    try std.testing.expectEqual(@as(?u64, 2), always.served);
+
+    // The real verify/commit landed the close; the next turn groups this stream with fast.
+    try std.testing.expectEqual(@as(u32, 42), think.emitted()[1]);
+    try std.testing.expect(!think.wantsLoop());
+    try engine.step();
+    try std.testing.expectEqual(@as(?u64, 3), fast.served);
+    try std.testing.expectEqual(@as(?u64, 3), think.served);
+    try std.testing.expectEqual(@as(?u64, 2), always.served);
+}
+
 /// Every case's emitted tokens, the cases admitted together and stepped until done.
 fn run(cases: []const Case) ![][]u32 {
     return runWithBypass(cases, null);

@@ -99,6 +99,7 @@ pub const Engine = struct {
     /// A declined pair leaves both untouched. Once prefilled, each stream enters independently (including cancellation).
     pub fn fillPair(e: *Engine, a: *Stream, b: *Stream) !?[2]?anyerror {
         if (a.isCancelled() or b.isCancelled()) return null;
+        if (e.cfg.recurrent_loop and a.wantsLoop() != b.wantsLoop()) return null;
         _ = e.arena.reset(.retain_capacity);
         for ([_]*Stream{ a, b }) |s| try trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) });
         if (!try e.backend.vtable.prefill_pair.?(e.backend.ptr, a, b)) return null;
@@ -240,8 +241,11 @@ pub const Engine = struct {
         std.mem.sort(usize, order, Ctx{ .live = live }, Ctx.less);
         var chosen: std.ArrayList(usize) = .empty;
         var rows: u64 = 0;
+        // Anchor the depth to the least recently served stream, so neither depth can starve the other.
+        const loop = e.cfg.recurrent_loop and live[order[0]].wantsLoop();
         for (order) |i| {
             const s = live[i];
+            if (e.cfg.recurrent_loop and s.wantsLoop() != loop) continue;
             const need: u64 = if (s.drafts) @min(@min(e.cfg.base_width, e.cfg.batch_rows), 1 + s.force.items.len) else 1;
             if (chosen.items.len == e.cfg.batch_streams or (chosen.items.len > 0 and rows + need > e.cfg.batch_rows)) break;
             try chosen.append(a, i);
