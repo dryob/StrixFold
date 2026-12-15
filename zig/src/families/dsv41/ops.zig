@@ -4,8 +4,10 @@
 //! copies, row gathers and scatters by index (`t[idx]`, `t[idx] = rows`), and the integer selections of the indexer
 //! (torch's top-k of int64 keys, kernels.topk_indices). Their bytes are the same as torch's by construction; the layer
 //! gate checks them.
+// Loop launchers derived from Mikehutu's Apache-2.0 patches 0069, 0074, 0075; see loop.hip for provenance.
 const std = @import("std");
 const gpu = @import("gpu");
+const loop_kernels = @import("loop_kernels.zig");
 
 /// launch_shape.h's tf_launch_blocks: a block a `threads` elements, at most 65535.
 fn blocks(count: usize, threads: usize) u32 {
@@ -45,6 +47,7 @@ pub const Ops = struct {
     clock_ns_q32: u64 = 0,
     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
     kit_owned: bool = false,
+    loop_module: if (gpu.backend == .hip) ?loop_kernels.Module else void = if (gpu.backend == .hip) null else {},
 
     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
     pub fn load(d: *const gpu.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
@@ -90,6 +93,171 @@ pub const Ops = struct {
 
     fn go(f: gpu.Function, s: gpu.Stream, grid: usize, block: u32, args: *gpu.Args) !void {
         try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = block } }, s, args);
+    }
+
+    /// Startup only, with the model's HIP context current. Call only when the loop is enabled.
+    pub fn loadLoop(o: *Ops, a: std.mem.Allocator, io: std.Io, d: *const gpu.Driver, arch: []const u8, path: []const u8) !void {
+        if (gpu.backend != .hip) return error.UnsupportedBackend;
+        if (o.loop_module != null) return error.LoopModuleAlreadyLoaded;
+        o.loop_module = try loop_kernels.Module.load(a, io, d, arch, path);
+    }
+
+    /// Also valid on startup rollback before any launch. On close call only after graphs are destroyed
+    /// and the stream is successfully drained; on a failed drain leave the code resident.
+    pub fn unloadLoop(o: *Ops) void {
+        if (gpu.backend == .hip) {
+            if (o.loop_module) |*m| m.unload();
+            o.loop_module = null;
+        }
+    }
+
+    fn submitLoop(o: *const Ops, entry: loop_kernels.Entry, s: gpu.Stream, grid: usize, args: *gpu.Args) !void {
+        if (gpu.backend != .hip) return error.UnsupportedBackend;
+        const m = if (o.loop_module) |*m| m else return error.LoopModuleNotLoaded;
+        try m.submit(entry, s, @intCast(grid), args);
+    }
+
+    pub fn workspaceEntryPrep(o: *const Ops, s: gpu.Stream, anchor: u64, state: u64, pair: u64, s_hat: u64, n_rows: usize, dim: usize, eps: f32) !void {
+        if (n_rows == 0) return;
+        var a: gpu.Args = .{};
+        a.add(anchor);
+        a.add(state);
+        a.add(pair);
+        a.add(s_hat);
+        a.add(@as(c_int, @intCast(dim)));
+        a.add(eps);
+        try o.submitLoop(.workspace_entry_prep, s, n_rows, &a);
+    }
+
+    pub fn workspaceEntryMix(o: *const Ops, s: gpu.Stream, anchor: u64, s_hat: u64, delta: u64, gs: u64, gm: u64, out: u64, rows: usize, hc: usize, dim: usize) !void {
+        const total = rows * hc * dim;
+        if (total == 0) return;
+        const hcD = hc * dim;
+        const vec2 = (hcD & 1) == 0 and ((anchor | out) & 3) == 0 and ((s_hat | delta | gs | gm) & 7) == 0;
+        const elems = if (vec2) total / 2 else total;
+        var a: gpu.Args = .{};
+        a.add(anchor);
+        a.add(s_hat);
+        a.add(delta);
+        a.add(gs);
+        a.add(gm);
+        a.add(out);
+        a.add(@as(c_longlong, @intCast(rows)));
+        a.add(@as(c_int, @intCast(hc)));
+        a.add(@as(c_int, @intCast(dim)));
+        try o.submitLoop(.workspace_entry_mix, s, blocks(elems, 256), &a);
+    }
+
+    pub fn loopCd(o: *const Ops, s: gpu.Stream, final_s: u64, ref_s: u64, out: u64, n_rows: usize, dim: usize, omega: f32, eps: f32) !void {
+        if (n_rows == 0) return;
+        var a: gpu.Args = .{};
+        a.add(final_s);
+        a.add(ref_s);
+        a.add(out);
+        a.add(@as(c_int, @intCast(dim)));
+        a.add(omega);
+        a.add(eps);
+        try o.submitLoop(.cd, s, n_rows, &a);
+    }
+
+    pub fn bf16ToF32Strided(o: *const Ops, s: gpu.Stream, src: u64, src_ld: usize, dst: u64, rows: usize, cols: usize) !void {
+        const total = rows * cols;
+        if (total == 0) return;
+        var a: gpu.Args = .{};
+        a.add(src);
+        a.add(@as(c_longlong, @intCast(src_ld)));
+        a.add(dst);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(cols)));
+        try o.submitLoop(.bf16_to_f32_strided, s, blocks(total, 256), &a);
+    }
+
+    pub fn loraAddBf16(o: *const Ops, s: gpu.Stream, dst: u64, dst_ld: usize, delta: u64, rows: usize, cols: usize) !void {
+        const total = rows * cols;
+        if (total == 0) return;
+        var a: gpu.Args = .{};
+        a.add(dst);
+        a.add(@as(c_longlong, @intCast(dst_ld)));
+        a.add(delta);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(cols)));
+        try o.submitLoop(.lora_add_bf16, s, blocks(total, 256), &a);
+    }
+
+    pub fn addF32(o: *const Ops, s: gpu.Stream, dst: u64, src: u64, count: usize) !void {
+        if (count == 0) return;
+        const vec4 = (count & 3) == 0 and ((dst | src) & 15) == 0;
+        const elems = if (vec4) count / 4 else count;
+        var a: gpu.Args = .{};
+        a.add(dst);
+        a.add(src);
+        a.add(@as(u64, count));
+        try o.submitLoop(.add_f32, s, blocks(elems, 256), &a);
+    }
+
+    pub fn swigluLimit(o: *const Ops, s: gpu.Stream, gate: u64, up: u64, out: u64, count: usize, limit: f32) !void {
+        if (count == 0) return;
+        const vec2 = (count & 1) == 0 and ((gate | up | out) & 3) == 0;
+        const elems = if (vec2) count / 2 else count;
+        var a: gpu.Args = .{};
+        a.add(gate);
+        a.add(up);
+        a.add(out);
+        a.add(@as(u64, count));
+        a.add(limit);
+        try o.submitLoop(.swiglu_limit, s, blocks(elems, 256), &a);
+    }
+
+    pub fn zeroSlotWt(o: *const Ops, s: gpu.Stream, wts: u64, rows: usize, slots: usize, slot_idx: usize) !void {
+        if (rows == 0) return;
+        var a: gpu.Args = .{};
+        a.add(wts);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(slots)));
+        a.add(@as(c_int, @intCast(slot_idx)));
+        try o.submitLoop(.zero_slot_wt, s, blocks(rows, 256), &a);
+    }
+
+    pub fn dropSlot(o: *const Ops, s: gpu.Stream, pick: u64, wts: u64, rows: usize, slots: usize, slot_idx: usize) !void {
+        if (rows == 0) return;
+        var a: gpu.Args = .{};
+        a.add(pick);
+        a.add(wts);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(slots)));
+        a.add(@as(c_int, @intCast(slot_idx)));
+        try o.submitLoop(.drop_slot, s, blocks(rows, 256), &a);
+    }
+
+    pub fn loraR16Add2F32(o: *const Ops, s: gpu.Stream, mid: u64, b: u64, src: u64, dst: u64, rows: usize, cols: usize) !void {
+        if (rows == 0 or cols == 0) return;
+        if (rows > 64) return error.LoopLaunchTooManyRows;
+        var a: gpu.Args = .{};
+        a.add(mid);
+        a.add(b);
+        a.add(src);
+        a.add(dst);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(cols)));
+        try o.submitLoop(.lora_r16_add2_f32, s, blocks(cols, 128), &a);
+    }
+
+    pub fn loraR16DualBf16(o: *const Ops, s: gpu.Stream, mid: u64, b0: u64, out0: u64, cols0: usize, b1: u64, out1: u64, cols1: usize, rows: usize) !void {
+        if (rows == 0 or (cols0 == 0 and cols1 == 0)) return;
+        if (rows > 64) return error.LoopLaunchTooManyRows;
+        const n_blk0 = blocks(cols0, 128);
+        const n_blk1 = blocks(cols1, 128);
+        var a: gpu.Args = .{};
+        a.add(mid);
+        a.add(b0);
+        a.add(out0);
+        a.add(@as(c_int, @intCast(cols0)));
+        a.add(b1);
+        a.add(out1);
+        a.add(@as(c_int, @intCast(cols1)));
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(n_blk0)));
+        try o.submitLoop(.lora_r16_dual_bf16, s, n_blk0 + n_blk1, &a);
     }
 
     /// `.float()` of `count` bf16 values (exact).
@@ -360,4 +528,55 @@ test "launch geometry of the development launchers" {
     try std.testing.expectEqual(@as(u32, 1), blocks(1, 256));
     try std.testing.expectEqual(@as(u32, 2), blocks(257, 256));
     try std.testing.expectEqual(@as(u32, 65535), blocks(1 << 40, 256));
+}
+
+test "loop launches use the separate module without bypassing the stock kit hook" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const fake = struct {
+        fn reject(_: gpu.Function, _: gpu.Config, _: *const gpu.Args) gpu.Error!void {
+            return error.Unsupported;
+        }
+
+        fn get(comptime T: type, p: ?*anyopaque) T {
+            return @as(*const T, @ptrCast(@alignCast(p.?))).*;
+        }
+
+        fn submit(f: gpu.abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, lds: c_uint, s: gpu.abi.Stream, args: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            const a = args.?;
+            std.debug.assert(gy == 1 and gz == 1 and by == 1 and bz == 1 and lds == 0 and @intFromPtr(s) == 0x100);
+            if (@intFromPtr(f) == 0x10) {
+                std.debug.assert(gx == 2 and bx == 256 and get(u64, a[0]) == 16 and get(u64, a[1]) == 32 and get(u64, a[2]) == 2048);
+            } else {
+                std.debug.assert(@intFromPtr(f) == 0x20 and gx == 5 and bx == 128);
+                std.debug.assert(get(u64, a[0]) == 16 and get(u64, a[1]) == 32 and get(u64, a[2]) == 48 and get(c_int, a[3]) == 129);
+                std.debug.assert(get(u64, a[4]) == 64 and get(u64, a[5]) == 80 and get(c_int, a[6]) == 257 and get(c_int, a[7]) == 64 and get(c_int, a[8]) == 2);
+            }
+            return gpu.abi.success;
+        }
+    };
+    var d: gpu.Driver = undefined;
+    d.api.hipModuleLaunchKernel = fake.submit;
+    const s: gpu.Stream = .{ .d = &d, .handle = @ptrFromInt(0x100) };
+    const add: gpu.Function = .{ .d = &d, .handle = @ptrFromInt(0x10) };
+    const dual: gpu.Function = .{ .d = &d, .handle = @ptrFromInt(0x20) };
+    var o: Ops = undefined;
+    o.loop_module = null;
+    try std.testing.expectError(error.UnsupportedArch, o.loadLoop(std.testing.allocator, std.testing.io, &d, "gfx1201", "loop.hsaco"));
+    try std.testing.expectError(error.ModuleNeedsAbsolutePath, o.loadLoop(std.testing.allocator, std.testing.io, &d, "gfx1151", "loop.hsaco"));
+    try std.testing.expectError(error.LoopModuleNotLoaded, o.addF32(s, 16, 32, 2048));
+    o.loop_module = .{ .module = undefined, .functions = undefined };
+    o.loop_module.?.functions.set(.add_f32, add);
+    o.loop_module.?.functions.set(.lora_r16_dual_bf16, dual);
+    const hook = gpu.launch.before;
+    defer gpu.launch.before = hook;
+    gpu.launch.before = fake.reject;
+    var args: gpu.Args = .{};
+    try std.testing.expectError(error.Unsupported, Ops.go(add, s, 2, 256, &args));
+    const count = gpu.launch.count;
+    try o.addF32(s, 16, 32, 2048);
+    try o.loraR16DualBf16(s, 16, 32, 48, 129, 64, 80, 257, 64);
+    try std.testing.expectError(error.LoopLaunchTooManyRows, o.loraR16DualBf16(s, 16, 32, 48, 129, 64, 80, 257, 65));
+    try std.testing.expectEqual(count + 2, gpu.launch.count);
+    o.loop_module = null;
+    o.unloadLoop();
 }
