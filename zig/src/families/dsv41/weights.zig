@@ -96,16 +96,25 @@ pub const Layer = struct {
     // as in a block that is not edited) and a decode round runs it there, its edit after; `shared` stays for the
     // prompt chunks
     shared_fused: bool = false,
-    // TF_DS_DRAFT_EXPERTS=r9700 on a drafter block: its expert tables are not on this rank (`experts` holds their shape
+    // Loop-only EXL3 strips for a shared expert that remains in the stock expert table.
+    loop_shared: ?SharedFfn = null,
+    // TF_DS_DRAFT_EXPERTS=r9700 (a drafter block): its expert tables are not on this rank (`experts` holds their shape
     // alone, every pointer 0, `shared` null): the R9700 helper runs the block's MoE (draft.zig moeRemote)
     no_experts: bool = false,
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
+
+    pub fn sharedForLoop(lay: Layer) ?SharedFfn {
+        return lay.shared orelse lay.loop_shared;
+    }
 };
 
 /// TF_DS_SHARED_FUSE=1 (every rank alike; model.zig sets it before the weights load): an edited block's shared expert
 /// is loaded into the routed experts' table as well (Layer.shared_fused).
 pub var fuse_shared: bool = false;
+/// Target layers that need separate shared-expert strips when Loop LoRA is active.
+/// Set before weights.load; does not change the stock experts table or drafter.
+pub var loop_shared_layers: u64 = 0;
 
 /// TF_DS_EMBED_LINK=1 (every rank alike; model.zig sets it before the weights load): only rank 0 loads the token
 /// embedding table (embed.weight, [V, d] bf16); the other rank's `embed` stays 0 and each launch's rows reach it over
@@ -630,9 +639,10 @@ const Loader = struct {
             try L.expertsLeftOut(p, n_experts, xp, c.hidden)
         else
             try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone and !lay.shared_fused);
-        if (shared_alone) {
+        const loop_shared = !L.skip_experts and i < c.layers and plan.Dense.has(loop_shared_layers, i);
+        if (shared_alone or loop_shared) {
             var pb: [256]u8 = undefined;
-            lay.shared = .{
+            const sh: SharedFfn = .{
                 .w1 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w1", .{p}), xp.gu, null),
                 .w3 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w3", .{p}), xp.gu, null),
                 .w2 = if (dense_w2)
@@ -641,6 +651,7 @@ const Loader = struct {
                     try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half),
                 .edit = w2_edit,
             };
+            if (shared_alone) lay.shared = sh else lay.loop_shared = sh;
         }
         if (c.engram_layers.has(i)) {
             lay.engram_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
