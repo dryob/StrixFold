@@ -35,6 +35,7 @@ const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
+const loop_mod = @import("loop.zig");
 
 /// The four-node 2D split (prompt2d.zig) and the verbs RDMA ring (rdma.zig) exist in CUDA builds only
 /// (gpu.features): on HIP their types are empty and two2d() is null at compile time, so none of their code is built.
@@ -169,6 +170,7 @@ pub const Engine = struct {
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     two: ?*const Two = null, // a node of the four-node 2D split (prompt2d.zig, CUDA only); `world` stays TP2's
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
+    loop: ?*loop_mod.State = null, // loaded recurrence and LoRA state; null is stock
     staging: ?*gpu.Staging = null, // host bytes to the device (upload); required on HIP, where pageable copies are not staged
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
     r9: ?*const @import("r9700.zig").R9700 = null, // rank 0 with TF_DS_R9700=shared: the shared expert's offload
@@ -1074,6 +1076,16 @@ fn uploadModuloIndices(comptime capacity: usize, e: *const Engine, dst: u64, slo
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
 /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
 pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
+    return attentionImpl(e, ch, cs, sh, li, ring, floor, kv_done, null, replay_floor);
+}
+
+/// The caller supplies the active pass's window ring and enables LoRA only on adapted layers.
+pub fn attentionLoop(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, lora_on: bool) !void {
+    // Bounded replay leaves no pass-local history below the cut, including the first pass and frozen coda.
+    return attentionImpl(e, ch, cs, sh, li, ring, floor, kv_done, layerAdapter(e, li, lora_on), replay_floor or e.loop != null);
+}
+
+fn attentionImpl(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, lp: ?*const loop_mod.State, respect_floor: bool) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1085,10 +1097,10 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const rope = if (lay.ratio != 0) e.compressed else e.plain;
     const ring_rows = c.window + ring_extra;
     // ring mode (a chunk of RING_EXTRA rows or fewer): the rows' keys into the ring first, the attention reads the ring.
-    // With replay_floor, not when the window reaches below `floor` (the replay's cut: below it the ring holds the slot's
+    // With respect_floor, not when the window reaches below `floor` (the replay's cut: below it the ring holds the slot's
     // previous request's keys): such a chunk reads by the gather path from the floor, as one large chunk's rows would
     const below = floor > start -| (c.window - 1);
-    const ring_mode = n <= ring_extra and !(replay_floor and below);
+    const ring_mode = n <= ring_extra and !(respect_floor and below);
     const one_split = !ring_mode and n <= tri.decode_rows;
     const batch = n > 128 and e.pf.rot_in_batch != null;
     const batch_comp = batch and lay.comp_wkv != null and lay.comp_wgate != null and !kv_done and lay.ratio == 2 and start % 2 == 0;
@@ -1102,12 +1114,14 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
+    if (lp) |l| try l.applyWqAWkvLora(e, li, ch.x, ch.qa, ch.y, n);
     try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
     const iq_done = batch and lay.ratio != 0 and lay.idx_wq_b != null and (start + n) / lay.ratio <= ch.max_comp;
     if (iq_done) {
         const wqb = lay.idx_wq_b.?;
         try mmBatch(e, ch, &.{ lay.wq_b, wqb }, &.{ ch.qr, ch.qr }, &.{ lay.wq_a.n, lay.wq_a.n }, &.{ ch.q, ch.iq }, &.{ .bf16, .bf16 }, &.{ hl * hd, c.index_heads * c.index_head_dim });
     } else try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
+    if (lp) |l| try l.applyWqBLora(e, li, ch.qr, ch.q, n);
     try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
     const lo = @max(floor, start -| (c.window - 1));
@@ -1221,9 +1235,11 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
             try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
         }
     }
+    if (lp) |l| try l.applyWoALora(e, li, ch.o, ch.u, n);
     if (two2d(e)) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
-    // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
+    if (lp) |l| try l.applyWoBLora(e, li, ch.u, ch.attnOut(e), n);
+    // As in decode, edit the rank's complete partial (including LoRA) before the gather.
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), c.hidden, ch.attnOut(e), c.hidden, c.hidden, ch.n, false);
 }
 
@@ -1418,6 +1434,17 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// issues it, or aux.gate_logits from the fp16 weight as stored), the routing (the shared expert in every row's last
 /// slot) and the routed experts: the partial pm [n, D].
 pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+    return moeLoop(e, ch, li, false);
+}
+
+fn layerAdapter(e: *const Engine, li: usize, lora_on: bool) ?*const loop_mod.State {
+    if (!lora_on) return null;
+    const lp = e.loop orelse return null;
+    return if (lp.hasLayerLora(li)) lp else null;
+}
+
+pub fn moeLoop(e: *const Engine, ch: *Chunk, li: usize, lora_on: bool) !void {
+    const lp = layerAdapter(e, li, lora_on);
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1460,13 +1487,23 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         xs.slots = sl - 1;
     }
     // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch
-    if (n < exl3_experts.exact_rows) {
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+    const win_path = n < exl3_experts.exact_rows;
+    const out = ch.moeOut(e);
+    const suppress_shared = lp != null and lay.shared == null;
+    if (win_path) {
+        if (suppress_shared) {
+            try e.ops.dropSlot(e.s, pick, wts, n, sl, c.top_k);
+            try exl3_experts.decodeWithSweepOpt(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, out, n, c.swiglu_limit, null, false);
+        } else try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, out, n, c.swiglu_limit);
     } else {
-        try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+        // Grouped prefill still requires a valid expert ID in every slot.
+        if (suppress_shared) try e.ops.zeroSlotWt(e.s, wts, n, sl, c.top_k);
+        try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, out, n, c.swiglu_limit);
         if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
     }
-    if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+    if (lp) |l| {
+        try l.applySharedExpert(e, ch, lay, li, ch.x, out, n, false);
+    } else if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, out, false);
 }
 
 /// TF_DS_PF_HIST=1 (debug: synchronizes after every prompt MoE, so never in a timed run): each prompt chunk's routed
