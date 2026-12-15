@@ -85,13 +85,15 @@ pub var shared: bool = false;
 /// in rank 0's redo frame), so every later round runs as without TF_DS_R9700, the shared expert on both ranks again.
 pub var tripped: bool = false;
 /// Rank 0, after a trip: when it happened (Model.now's ns) and how often; the offload is tried again TF_DS_R9700_REARM_S
-/// (default 30; 0: never) after a trip, at most TF_DS_R9700_REARM_MAX (20) times in the pair's life. (Seen in the
+/// (default 30; 0: never) after a trip, at most TF_DS_R9700_REARM_MAX (20) times in the pair's life by default. (Seen in the
 /// soak of 10 Dec: memory reclaim evicted the GPUs' queues for 7.5 ms, one round missed its 5 ms deadline, and the
 /// offload would have stayed off for good.)
 pub var tripped_at: u64 = 0;
 pub var trips: u32 = 0;
 pub var rearm_ns: u64 = 30 * std.time.ns_per_s;
 pub var rearm_max: u32 = 20;
+/// When nonzero, budget successful re-arms in a rolling window instead of lifetime trips.
+pub var rearm_window_ns: u64 = 0;
 pub var fast_draft_rearm: bool = false;
 pub const Trip = enum { normal, drafter_deadline };
 pub const Rearm = enum { normal, fast_draft };
@@ -100,6 +102,34 @@ const deadline_reason = 3; // r9700.hip's sticky State.reason for an await timeo
 const fast_draft_rearm_ns = std.time.ns_per_s;
 var trip_kind: Trip = .normal;
 var rearm_retry_at: u64 = 0;
+var rearm_successes: std.Deque(u64) = .empty;
+
+/// Rank 0 configuration, after setting rearm_max. Starts a fresh budget; zero restores legacy mode.
+pub fn configureWindow(seconds: u64) void {
+    rearm_successes.deinit(std.heap.page_allocator);
+    rearm_successes = .empty;
+    rearm_window_ns = seconds *| std.time.ns_per_s;
+}
+
+fn expireRearmSuccesses(now_ns: u64) void {
+    while (rearm_successes.len != 0 and now_ns -| rearm_successes.at(0) >= rearm_window_ns) {
+        _ = rearm_successes.popFront();
+    }
+}
+
+/// Rank 0: record a successful ready check, using monotonic ns. The caller clears tripped.
+pub fn rearmSucceeded(now_ns: u64) void {
+    if (rearm_window_ns == 0) return;
+    expireRearmSuccesses(now_ns);
+    rearm_successes.pushBack(std.heap.page_allocator, now_ns) catch {
+        std.log.warn("r9700: could not record a successful re-arm in the rolling budget (out of memory)", .{});
+    };
+}
+
+/// Log count as of the latest budget check or success, or the legacy lifetime trip count.
+pub fn rearmUsage() u32 {
+    return if (rearm_window_ns == 0) trips else @intCast(@min(rearm_successes.len, std.math.maxInt(u32)));
+}
 
 /// Rank 0: the breaker trips.
 pub fn trip(now_ns: u64, kind: Trip) void {
@@ -107,12 +137,16 @@ pub fn trip(now_ns: u64, kind: Trip) void {
     tripped_at = now_ns;
     trip_kind = kind;
     rearm_retry_at = now_ns;
-    trips += 1;
+    if (rearm_window_ns == 0) trips += 1 else trips +|= 1;
 }
 
 /// Rank 0: whether a re-arm is due.
 pub fn rearmDue(now_ns: u64) ?Rearm {
-    if (!shared or !tripped or rearm_ns == 0 or trips > rearm_max or now_ns < rearm_retry_at) return null;
+    if (rearm_window_ns != 0) expireRearmSuccesses(now_ns);
+    if (!shared or !tripped or rearm_ns == 0 or now_ns < rearm_retry_at) return null;
+    if (rearm_window_ns == 0) {
+        if (trips > rearm_max) return null;
+    } else if (rearm_successes.len >= rearm_max) return null;
     const elapsed = now_ns -| tripped_at;
     if (elapsed >= rearm_ns) return .normal;
     if (fast_draft_rearm and trip_kind == .drafter_deadline and elapsed >= fast_draft_rearm_ns) return .fast_draft;
@@ -908,4 +942,103 @@ test "fast drafter re-arm waits for the timed-out reply and keeps the breaker bu
     rearm_ns = 0;
     trip(later, failure.trip);
     try std.testing.expectEqual(null, rearmDue(later + 30 * sec));
+}
+
+test "rolling re-arm budget counts successes, not refusals or yielded checks, and expires them separately" {
+    const saved = .{ shared, tripped, tripped_at, trips, rearm_ns, rearm_max, rearm_retry_ns, fast_draft_rearm, trip_kind, rearm_retry_at };
+    defer {
+        configureWindow(0);
+        shared, tripped, tripped_at, trips, rearm_ns, rearm_max, rearm_retry_ns, fast_draft_rearm, trip_kind, rearm_retry_at = saved;
+    }
+    const sec = std.time.ns_per_s;
+    shared = true;
+    trips = 0;
+    rearm_ns = 4 * sec;
+    rearm_max = 2;
+    rearm_retry_ns = sec;
+    fast_draft_rearm = true;
+    configureWindow(10);
+
+    trip(10 * sec, .drafter_deadline);
+    try std.testing.expectEqual(null, rearmDue(11 * sec - 1));
+    try std.testing.expectEqual(@as(?Rearm, .fast_draft), rearmDue(11 * sec)); // no ready check on this round
+    try std.testing.expectEqual(@as(?Rearm, .fast_draft), rearmDue(12 * sec));
+    rearmRefused(12 * sec, .fast_draft);
+    try std.testing.expectEqual(null, rearmDue(13 * sec - 1));
+    try std.testing.expectEqual(@as(u32, 0), rearmUsage());
+    try std.testing.expectEqual(@as(?Rearm, .fast_draft), rearmDue(13 * sec));
+    rearmSucceeded(13 * sec);
+    try std.testing.expect(tripped); // the caller owns the breaker
+    tripped = false;
+    try std.testing.expectEqual(@as(u32, 1), rearmUsage());
+
+    trip(14 * sec, .normal);
+    try std.testing.expectEqual(null, rearmDue(18 * sec - 1));
+    try std.testing.expectEqual(@as(?Rearm, .normal), rearmDue(18 * sec));
+    rearmSucceeded(18 * sec);
+    tripped = false;
+    try std.testing.expectEqual(@as(u32, 2), rearmUsage());
+
+    // The lifetime trip count already exceeds the configured maximum.
+    trip(21 * sec, .drafter_deadline);
+    try std.testing.expectEqual(null, rearmDue(23 * sec - 1));
+    try std.testing.expectEqual(@as(?Rearm, .fast_draft), rearmDue(23 * sec));
+    try std.testing.expectEqual(@as(u32, 1), rearmUsage());
+    rearmSucceeded(23 * sec);
+    tripped = false;
+
+    trip(24 * sec, .normal);
+    try std.testing.expectEqual(@as(?Rearm, .normal), rearmDue(28 * sec));
+    try std.testing.expectEqual(@as(u32, 1), rearmUsage());
+}
+
+test "rolling re-arm budget honors a large maximum and preserves zero settings" {
+    const saved = .{ shared, tripped, tripped_at, trips, rearm_ns, rearm_max, fast_draft_rearm, trip_kind, rearm_retry_at };
+    defer {
+        configureWindow(0);
+        shared, tripped, tripped_at, trips, rearm_ns, rearm_max, fast_draft_rearm, trip_kind, rearm_retry_at = saved;
+    }
+    const sec = std.time.ns_per_s;
+    shared = true;
+    trips = 0;
+    rearm_ns = sec;
+    fast_draft_rearm = true;
+    rearm_max = 4097;
+    configureWindow(10000);
+    for (0..rearm_max) |i| {
+        const now: u64 = 2 * @as(u64, i) * sec;
+        trip(now, .normal);
+        try std.testing.expectEqual(@as(?Rearm, .normal), rearmDue(now + sec));
+        rearmSucceeded(now + sec);
+        tripped = false;
+    }
+    try std.testing.expectEqual(rearm_max, rearmUsage());
+    trip(9000 * sec, .normal);
+    try std.testing.expectEqual(null, rearmDue(9001 * sec));
+
+    // In rolling mode the lifetime trip count is only diagnostic and must not overflow.
+    trips = std.math.maxInt(u32);
+    trip(9002 * sec, .normal);
+    try std.testing.expectEqual(null, rearmDue(9003 * sec));
+    try std.testing.expectEqual(std.math.maxInt(u32), trips);
+
+    rearm_max = 0;
+    configureWindow(10);
+    try std.testing.expectEqual(null, rearmDue(10000 * sec));
+    rearm_max = 1;
+    rearm_ns = 0;
+    trip(10000 * sec, .drafter_deadline);
+    try std.testing.expectEqual(null, rearmDue(10001 * sec));
+
+    configureWindow(0);
+    rearm_ns = sec;
+    rearm_max = 0;
+    try std.testing.expectEqual(null, rearmDue(10001 * sec));
+    try std.testing.expectEqual(trips, rearmUsage());
+
+    rearm_max = std.math.maxInt(u32);
+    configureWindow(10);
+    try std.testing.expectEqual(@as(?Rearm, .normal), rearmDue(10001 * sec));
+    rearmSucceeded(10001 * sec);
+    try std.testing.expectEqual(@as(u32, 1), rearmUsage());
 }
