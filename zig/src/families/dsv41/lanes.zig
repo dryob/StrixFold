@@ -759,6 +759,7 @@ pub const Snap = struct {
     buf: gpu.DeviceBuffer,
     stale: bool = false,
     wanted: u64 = 0, // when a request first waited for the live stream that holds these rows (placeKept; 0: none)
+    seen: u64 = 0, // with preservation on, the last time a request waited for these rows
     end: usize = 0, // the extent end of the stream that kept it (placement holds [base, end) back while room allows)
     path: u64 = 0, // its key ids [0, at) hashed (pathKey): keptOver tells this prompt's own longer states from others'
 };
@@ -949,6 +950,7 @@ pub const Lanes = struct {
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, least recently used first (made, or last resumed)
+    preserve_held_resume: bool = false, // TF_DS_PRESERVE_HELD_RESUME=1, non-RDMA only; rank-local placement policy
     next_snap: u64 = 1,
     next_seq: u64 = 0, // the requests whose prompt logits were read (round_sha's keys)
     /// The tokenizer's bytes for structured output (native.zig loads it); null: requests with a structure refused.
@@ -962,6 +964,11 @@ pub const Lanes = struct {
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        if (std.c.getenv("TF_DS_PRESERVE_HELD_RESUME")) |v| {
+            // The HIP collective selects RDMA by kind; CUDA's RDMA rings are attached to the model.
+            ln.preserve_held_resume = std.mem.eql(u8, std.mem.span(v), "1") and m.ring == null and m.rdma_rings == null and
+                (gpu.backend != .hip or !std.mem.eql(u8, std.mem.span(std.c.getenv("TF_COLL_KIND") orelse "host"), "rdma"));
+        }
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
@@ -1974,8 +1981,14 @@ pub const Lanes = struct {
     /// the copy needs another state's room or would leave none for another request of its size: a copy that fills the
     /// pool makes the next prompt evict a kept state (the 5 x 500K check with the duplicate admitted fourth). Kept
     /// states hold their stream's whole extent back while a placement still fits so (placeSoft): its tail stays free
-    /// for the resume in place, which then stales nothing.
+    /// for the resume in place, which then stales nothing. With preservation on, an impossible placement waits
+    /// without staling anything.
     fn placeKept(self: *Lanes, live: []const [2]usize, size: usize, source: ?*Snap) !usize {
+        if (self.preserve_held_resume and !try self.roomBeside(live, size, null)) return error.ContextFull;
+        return self.placeEvicting(live, size, source);
+    }
+
+    fn placeEvicting(self: *Lanes, live: []const [2]usize, size: usize, source: ?*Snap) !usize {
         const gpa = self.gpa;
         var kept: std.ArrayList([3]usize) = .empty;
         defer kept.deinit(gpa);
@@ -2004,6 +2017,15 @@ pub const Lanes = struct {
         }
     }
 
+    /// Whether the request fits after every idle kept state (and `gone`, if any) gives its room.
+    fn roomBeside(self: *const Lanes, live: []const [2]usize, size: usize, gone: ?*Snap) !bool {
+        var rows: std.ArrayList([2]usize) = .empty;
+        defer rows.deinit(self.gpa);
+        try rows.appendSlice(self.gpa, live);
+        for (self.snaps.items) |sn| if (sn != gone and !sn.stale and clashes(live, sn.base, sn.base + sn.at)) try rows.append(self.gpa, .{ sn.base, sn.base + sn.at });
+        return place(rows.items, size, self.m.pool_cap) != null;
+    }
+
     /// Where a prompt that resumes the kept state `sn` goes, decided before anything goes stale.
     fn placeResume(self: *Lanes, live: []const [2]usize, size: usize, sn: *Snap, key: []const u32, spans: []const image_key.KeySpan) !Resume {
         const gpa = self.gpa;
@@ -2026,15 +2048,16 @@ pub const Lanes = struct {
         }
         if (moved and !movable) {
             if (self.held != null) return error.KeptStateLost; // a cut-in waits for the paused pass: nothing goes stale
-            // the extent leaves the pool, or the wait ran out: the source goes stale first (before 0.1: it last)
+            if (self.preserve_held_resume and !try self.roomBeside(live, size, sn)) return error.ContextFull;
+            // The extent leaves the pool or the wait ran out: the source goes stale before fallback placement.
             noteStale(sn, "its prompt's extent fits neither in place nor beside it; the prompt runs from 0 or from a state on disk");
             sn.stale = true;
             sn.wanted = 0;
-            const base = try self.placeKept(live, size, null);
+            const base = try self.placeEvicting(live, size, null); // already checked above when preservation is on
             self.staleOver(base, base + size, null);
             return .{ .base = base, .kept = null, .why = "its extent fits neither in place nor beside its kept rows" };
         }
-        const base = if (!moved) sn.base else try self.placeKept(live, size, sn); // (a move: others give room, LRU first)
+        const base = if (!moved) sn.base else try self.placeEvicting(live, size, sn); // movable already checked; others give room, LRU first
         if (sn.stale) { // (not reached: a move that fits beside the source's rows never takes them)
             self.staleOver(base, base + size, null);
             return .{ .base = base, .kept = null, .why = "its kept rows went to this placement" };
@@ -2068,10 +2091,12 @@ pub const Lanes = struct {
         return false;
     }
 
-    /// Whether a request still waits for the live stream that holds `sn` (held_wait_ns from its first wait).
+    /// Whether a request still waits for the live stream that holds `sn`. With preservation on, a gap of
+    /// held_wait_ns between waiters starts a new wait.
     fn patient(self: *const Lanes, sn: *Snap) bool {
         const t = self.m.now();
-        if (sn.wanted == 0) sn.wanted = t;
+        if (sn.wanted == 0 or (self.preserve_held_resume and t - sn.seen >= held_wait_ns)) sn.wanted = t;
+        if (self.preserve_held_resume) sn.seen = t;
         return t - sn.wanted < held_wait_ns;
     }
 
@@ -3676,13 +3701,13 @@ test "a cut-in whose kept state is refused, or lost at its placement, is refused
     try std.testing.expectEqual(@as(usize, 0), ln.streams.count()); // nothing of it placed
 }
 
-test "a resume whose extent a live stream holds waits for it (ContextFull), then its source goes stale and it runs as new" {
+test "held resume preservation: a held extent waits, then runs as new when there is room" {
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
     var m: Model = undefined;
     m.pool_cap = 14 * c;
     m.io = std.testing.io;
-    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .preserve_held_resume = true };
     defer ln.snaps.deinit(gpa);
     const key = try gpa.alloc(u32, 4 * c);
     defer gpa.free(key);
@@ -3696,9 +3721,138 @@ test "a resume whose extent a live stream holds waits for it (ContextFull), then
     try std.testing.expect(!source.stale and source.wanted != 0);
     // the wait ran out: the source goes stale, the request is placed as a new one
     source.wanted = m.now() - held_wait_ns - 1;
+    source.seen = m.now();
     const r = try ln.placeResume(&live, 6 * c, &source, key, &.{});
     try std.testing.expect(r.kept == null and source.stale);
     try std.testing.expectEqual(@as(usize, 0), r.base);
+}
+
+test "held resume preservation: an expired and then abandoned wait preserves states and starts afresh" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 14 * c;
+    m.io = std.testing.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .preserve_held_resume = true };
+    defer ln.snaps.deinit(gpa);
+    const key = try gpa.alloc(u32, 4 * c);
+    defer gpa.free(key);
+    for (key, 0..) |*t, i| t.* = @intCast(i % 1000);
+    // Source rows [2c, 4c), extent [2c, 8c) held by [6c, 9c); y is idle in [9c, 10c).
+    var source: Snap = .{ .id = 1, .at = 2 * c, .base = 2 * c, .end = 8 * c, .path = pathKey(key[0 .. 2 * c], &.{}), .buf = undefined };
+    var y: Snap = .{ .id = 2, .at = c, .base = 9 * c, .end = 10 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &source);
+    try ln.snaps.append(gpa, &y);
+    const live = [_][2]usize{ .{ 0, 2 * c }, .{ 6 * c, 9 * c }, .{ 10 * c, 14 * c } };
+    const expired = m.now() - held_wait_ns - 1;
+    source.wanted = expired;
+    source.seen = m.now();
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and !y.stale);
+    try std.testing.expectEqual(expired, source.wanted);
+    // No request asked for a full wait window; the next one gets a new window.
+    source.seen = expired;
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and !y.stale and source.wanted > expired);
+    try std.testing.expectEqual(source.wanted, source.seen);
+    const r = try ln.placeResume(&.{}, 6 * c, &source, key, &.{});
+    try std.testing.expect(r.kept == &source and !r.moved and !source.stale and !y.stale and source.wanted == 0);
+    try std.testing.expectEqual(@as(usize, 2 * c), r.base);
+}
+
+test "held resume preservation: an out-of-pool resume that cannot run as new leaves its source kept" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 10 * c;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .preserve_held_resume = true };
+    defer ln.snaps.deinit(gpa);
+    const key = try gpa.alloc(u32, 4 * c);
+    defer gpa.free(key);
+    for (key, 0..) |*t, i| t.* = @intCast(i % 1000);
+    // Source rows [7c, 9c); its 4c extent leaves the pool. The live stream leaves only 3c even as new.
+    var source: Snap = .{ .id = 1, .at = 2 * c, .base = 7 * c, .end = 9 * c, .path = pathKey(key[0 .. 2 * c], &.{}), .buf = undefined };
+    try ln.snaps.append(gpa, &source);
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&.{.{ 0, 7 * c }}, 4 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and source.wanted == 0);
+    // With room as new it runs as one, its source stale first.
+    const r = try ln.placeResume(&.{.{ 0, 6 * c }}, 4 * c, &source, key, &.{});
+    try std.testing.expect(r.kept == null and source.stale);
+    try std.testing.expectEqual(@as(usize, 6 * c), r.base);
+}
+
+test "held resume preservation: an expired wait with a sibling and no room as new stales neither" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 14 * c;
+    m.io = std.testing.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .preserve_held_resume = true };
+    defer ln.snaps.deinit(gpa);
+    const key = try gpa.alloc(u32, 4 * c);
+    defer gpa.free(key);
+    for (key, 0..) |*t, i| t.* = @intCast(i % 1000);
+    // Source extent [2c, 8c) held by [6c, 9c); another prompt's state z is in [5c, 6c).
+    var source: Snap = .{ .id = 1, .at = 2 * c, .base = 2 * c, .end = 8 * c, .path = pathKey(key[0 .. 2 * c], &.{}), .buf = undefined };
+    var z: Snap = .{ .id = 2, .at = c, .base = 5 * c, .end = 6 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &source);
+    try ln.snaps.append(gpa, &z);
+    const live = [_][2]usize{ .{ 0, 2 * c }, .{ 6 * c, 9 * c }, .{ 10 * c, 14 * c } };
+    try std.testing.expect(ln.keptOver(4 * c, 8 * c, &source, key, &.{}));
+    source.wanted = m.now() - held_wait_ns - 1;
+    source.seen = m.now();
+    ln.held = @as(Fill, undefined); // a cut-in still waits for the paused pass with its original error
+    try std.testing.expectError(error.KeptStateLost, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and !z.stale);
+    ln.held = null;
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and !z.stale);
+}
+
+test "held resume preservation: an impossible new placement stales none; a possible one stales only what it needs" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 14 * c;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.snaps.deinit(gpa);
+    // Live streams [0, 5c) and [7c, 12c); idle kept states in the two gaps.
+    var a: Snap = .{ .id = 1, .at = c, .base = 5 * c, .end = 6 * c, .path = 1, .buf = undefined };
+    var b: Snap = .{ .id = 2, .at = c, .base = 12 * c, .end = 13 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &a);
+    try ln.snaps.append(gpa, &b);
+    const live = [_][2]usize{ .{ 0, 5 * c }, .{ 7 * c, 12 * c } };
+    // Default-off keeps legacy eviction on an impossible placement.
+    try std.testing.expectError(error.ContextFull, ln.placeKept(&live, 4 * c, null));
+    try std.testing.expect(a.stale and b.stale);
+    a.stale = false;
+    b.stale = false;
+    ln.preserve_held_resume = true;
+    try std.testing.expectError(error.ContextFull, ln.placeKept(&live, 4 * c, null)); // gaps are 2c each
+    try std.testing.expect(!a.stale and !b.stale);
+    try std.testing.expectEqual(@as(usize, 5 * c), try ln.placeKept(&live, 2 * c, null));
+    try std.testing.expect(a.stale and !b.stale);
+    b.stale = true;
+    a.stale = false;
+    try std.testing.expectEqual(@as(usize, 12 * c), try ln.placeKept(&live, 2 * c, null));
+    try std.testing.expect(!a.stale);
+}
+
+test "held resume preservation: a kept state projecting from a live extent still blocks the gap" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 12 * c;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .preserve_held_resume = true };
+    defer ln.snaps.deinit(gpa);
+    // Live [0, 5c) and [7c, 12c); x's rows [4c, 6c) clash the first; y is idle in [6c, 7c).
+    var x: Snap = .{ .id = 1, .at = 2 * c, .base = 4 * c, .end = 6 * c, .path = 1, .buf = undefined };
+    var y: Snap = .{ .id = 2, .at = c, .base = 6 * c, .end = 7 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &x);
+    try ln.snaps.append(gpa, &y);
+    const live = [_][2]usize{ .{ 0, 5 * c }, .{ 7 * c, 12 * c } };
+    try std.testing.expectError(error.ContextFull, ln.placeKept(&live, 2 * c, null));
+    try std.testing.expect(!x.stale and !y.stale);
 }
 
 test "kept states give their room least recently used first: a resumed one goes last" {
