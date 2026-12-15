@@ -1182,6 +1182,8 @@ pub const Lanes = struct {
         const m = self.m;
         const gpa = self.gpa;
         const n = a.prompt_len;
+        // The merged path has only one set of layer views per segment.
+        if (m.loop != null and (a.wantsLoop() or b.wantsLoop())) return false;
         if (!m.prompt_batch or n == 0 or n > @min(8, m.cfg.window) or b.prompt_len != n or n * 2 > m.ch.cap or self.held != null) return false;
         if (self.fill) |f| if (!f.paused) return false;
         const jobs = [_]*lanes.Stream{ a, b };
@@ -1685,8 +1687,10 @@ pub const Lanes = struct {
         if (f.away) try self.fillResume();
         const n = model.chunkLen(f.start, f.len, f.replay);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
+        self.m.fill_loop = self.m.loop != null and f.s.wantsLoop();
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
+            if (self.m.loop != null) try self.wire.int(self.gpa, u8, @intFromBool(self.m.fill_loop));
             try self.flush();
         }
         f.paused = false;
@@ -1836,13 +1840,24 @@ pub const Lanes = struct {
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
         defer r9700.plain_round = false;
-        if (!try self.yieldRound()) try self.prepareOffload(wins[0..windows.len]);
+        // A stock shared-expert helper has no LoRA weights. Run the whole
+        // looping target on TP2, without tripping or disabling the drafter.
+        m.rd.loop_on = m.loop != null and windows[0].stream.wantsLoop();
+        if (!try self.yieldRound()) {
+            if (m.rd.loop_on and r9700.shared) {
+                if (!r9700.tripped) {
+                    try self.send(.plain);
+                    r9700.plain_round = true;
+                }
+            } else try self.prepareOffload(wins[0..windows.len]);
+        }
         const traced_source = tracedSource(greedy);
         const head = model.decodeHead(m.head_argmax, greedy, constrained, logits_sha or traced_source != .none);
         const t0 = m.now();
         const verify_step = self.step;
         if (try self.begin(.verify)) {
             try writeVerifyHead(&self.wire, gpa, windows.len, m.head_argmax, head);
+            if (m.loop != null) try self.wire.int(gpa, u8, @intFromBool(m.rd.loop_on));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -3125,6 +3140,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             },
             .fill_chunk => {
                 const f = try ChunkFrame.read(&r);
+                m.fill_loop = m.loop != null and (try r.int(u8)) != 0;
                 try r.end();
                 passes.paused = false;
                 if (m.tail.cursor.active and m.tail.cursor.committed != m.tail.cursor.produced) return error.OutOfStep;
@@ -3138,6 +3154,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             },
             .verify => {
                 const head = try readVerifyHead(&r, m.head_argmax);
+                m.rd.loop_on = m.loop != null and (try r.int(u8)) != 0;
                 const nw = head.count;
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
@@ -4153,6 +4170,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.ring_view = ring_view;
     m.spans = .empty;
     m.fill_seq = &.{};
+    m.loop = null;
     m.fill_slot = 0;
     m.ahead = null;
     m.ahead_planned = false;

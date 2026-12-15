@@ -11,6 +11,8 @@ const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
+const loop_mod = @import("loop.zig");
+const tri_basic = @import("tri_basic.zig");
 const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
@@ -321,6 +323,8 @@ pub const Model = struct {
     rope_buf: gpu.DeviceBuffer,
     arena: prompt.Arena,
     eng: prompt.Engine,
+    loop: ?*loop_mod.State = null,
+    fill_loop: bool = false,
     ch: prompt.Chunk,
     prompt_batch: bool = false,
     pair_gather: u64 = 0, // [rank, batch_max_rows, D] fp32, one segment at a time
@@ -426,6 +430,8 @@ pub const Model = struct {
         errdefer gpa.destroy(m);
         m.* = undefined;
         m.gpa = gpa;
+        m.loop = null;
+        m.fill_loop = false;
         m.aux_which = tri_aux.Which.triton;
         m.aux = .{};
         m.dk = null;
@@ -634,7 +640,7 @@ pub const Model = struct {
         m.fan = try fan_mod.Fan.open(io, o.master, o.port, o.rank, o.world);
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
-            var plan: [512]u8 = undefined;
+            var plan: [768]u8 = undefined;
             var id = try m.identity(o, &plan);
             // Never seed the ordinary disk namespace with experimental tail state.
             m.plan_text = if (m.tail.enabled) try std.fmt.allocPrint(a, "{s} r9_tail_v2=1", .{id.plan}) else try a.dupe(u8, id.plan);
@@ -846,6 +852,13 @@ pub const Model = struct {
             r.* = try m.arena.take(m.streams * m.eng.ringBytes());
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
+        if (gpu.backend == .hip) {
+            // replayCut at L20 precedes the recurrent core. Only the final
+            // sliding window reaches L24, even on wide, split or P14 fills.
+            m.loop = try loop_mod.State.open(gpa, io, d, &m.eng, &m.arena, m.rings, m.streams, sp, c.window);
+            m.eng.loop = m.loop;
+        }
+        errdefer if (m.loop) |lp| lp.deinit();
         if (inline_keep) m.bindCuts(try m.arena.take(2 * m.snapBytes()));
         if (m.tail.enabled) try m.tail.reserve(m, a);
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
@@ -1049,6 +1062,7 @@ pub const Model = struct {
         if (m.epool) |p| p.deinit(m.gpa);
         if (m.tables) |*t| t.close();
         if (gpu.features.world4 and gpu.features.verbs_rdma) if (m.rdma_rings) |*r| r.close(m.gpa);
+        if (m.loop) |lp| lp.deinit();
         m.blas.close();
         m.arena.deinit();
         m.rope_buf.free();
@@ -1099,7 +1113,9 @@ pub const Model = struct {
         // rank caches) and serve.conf's hash, each a 16-hex prefix; the KV caches' formats; strict mode
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [128]u8 = undefined;
+        var loop_buf: [144]u8 = undefined;
         id.plan = try planText(buf, .{
+            .loop_key = if (gpu.backend == .hip) try loopIdentity(m.gpa, m.io, &loop_buf) else "",
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
             .graphs = o.graphs,
@@ -1135,7 +1151,42 @@ pub const Model = struct {
         return tri_hc.inline_mix;
     }
 
+    // Hash the contents, not the local name: the two ranks can stage the
+    // same export in different paths. OFF never opens an adapter file.
+    fn loopIdentity(a: std.mem.Allocator, io: std.Io, buf: []u8) ![]const u8 {
+        const cfg = loop_mod.EnvConfig.fromEnv();
+        if (!cfg.enabled()) return "";
+        const dir = cfg.dir orelse return error.MissingLoopDir;
+        const mode = if (std.c.getenv("LOOP_MODE")) |v| std.mem.span(v) else "think";
+        if (!std.mem.eql(u8, mode, "think") and !std.mem.eql(u8, mode, "effort_think")) return error.BadLoopMode;
+        if (cfg.depth != 2 or !std.math.isFinite(cfg.omega)) return error.BadLoopConfig;
+        const Sha = std.crypto.hash.sha2.Sha256;
+        var digest = Sha.init(.{});
+        for ([_][]const u8{ "loop.json", "entry.safetensors", "core/adapter_config.json", "core/adapter.safetensors", "coda/adapter_config.json", "coda/adapter.safetensors" }) |leaf| {
+            const path = try std.fs.path.join(a, &.{ dir, leaf });
+            defer a.free(path);
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            var buffer: [16384]u8 = undefined;
+            var reader = file.readerStreaming(io, &buffer);
+            var chunk: [32768]u8 = undefined;
+            var h = Sha.init(.{});
+            while (true) {
+                const n = try reader.interface.readSliceShort(&chunk);
+                h.update(chunk[0..n]);
+                if (n != chunk.len) break;
+            }
+            digest.update(&h.finalResult());
+        }
+        return loopKey(buf, mode, cfg.omega, digest.finalResult());
+    }
+
+    fn loopKey(buf: []u8, mode: []const u8, omega: f32, digest: [32]u8) ![]const u8 {
+        return std.fmt.bufPrint(buf, " loop=2:{s}:{x}:{s}", .{ mode, @as(u32, @bitCast(omega)), std.fmt.bytesToHex(digest, .lower) });
+    }
+
     pub const PlanParts = struct {
+        loop_key: []const u8 = "",
         drafts: bool,
         engram: bool,
         graphs: bool,
@@ -1176,7 +1227,7 @@ pub const Model = struct {
             .on => " head_argmax=1",
             .check => " head_argmax=check head_ack=1",
         };
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -1188,6 +1239,7 @@ pub const Model = struct {
             if (p.draft_experts) " draft_experts=r9700" else "",
             grain,
             ha,
+            p.loop_key,
         });
     }
 
@@ -1430,6 +1482,7 @@ pub const Model = struct {
         m.ch.spans = &.{};
         m.view = try m.caches.view(&m.eng, slot, base);
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
+        if (m.loop) |lp| lp.setFillSlot(slot, m.rings, m.eng.ringBytes());
         m.fill_slot = slot;
         m.tail.cursor = .{};
         m.tail_next = if (m.tail_dump != null) 0 else null;
@@ -1561,6 +1614,62 @@ pub const Model = struct {
     }
 
     /// fillChunk on one Chunk (m.ch), every gather in place.
+    // P14 and the inline disk cuts end at the L20 replay boundary. Nothing
+    // past that cut can appear in a reusable prefix. Both the split and whole
+    // final chunk rebuild all recurrent rings from the same bounded suffix.
+    fn fillRecurrent(m: *Model, lp: *loop_mod.State, ch: *prompt.Chunk, shared: *prompt.Shared, floor: usize) !void {
+        const e = &m.eng;
+        const c = e.c;
+        const n = ch.n;
+        if (n > lp.ch_cap) return error.ChunkTooLong;
+        const row_h = c.hc * c.hidden * 2;
+        const row_p = c.hc * 4;
+        try postBoundary(e, ch);
+        try e.ops.copyRows(e.s, ch.h, row_h, lp.ch_anchor_h, row_h, row_h, n);
+        try e.ops.copyRows(e.s, ch.pre, row_p, lp.ch_anchor_pre, row_p, row_p, n);
+        for (0..lp.cfg.depth) |pass_index| {
+            if (pass_index != 0) {
+                try lp.applyWorkspaceEntry(e, pass_index, lp.ch_anchor_h, ch.h, ch.h_alt, n);
+                std.mem.swap(u64, &ch.h, &ch.h_alt);
+                try e.ops.copyRows(e.s, lp.ch_anchor_pre, row_p, ch.pre, row_p, row_p, n);
+            }
+            const rings = lp.ringViewForPass(m.ring_view, pass_index);
+            for (lp.core_start..lp.core_end) |li| {
+                try m.loopLayer(ch, shared, floor, li, rings[li], lp.coreLoraActive(pass_index));
+            }
+            try postBoundary(e, ch);
+            if (pass_index == 0 and lp.cfg.omega != 0) {
+                try e.ops.copyRows(e.s, ch.h, row_h, lp.ch_s_prev, row_h, row_h, n);
+            }
+        }
+        if (lp.cfg.omega != 0) {
+            try lp.applyLoopCd(e, ch.h, lp.ch_s_prev, ch.h_alt, n);
+            std.mem.swap(u64, &ch.h, &ch.h_alt);
+        }
+        for (lp.core_end..c.layers) |li| {
+            try m.loopLayer(ch, shared, floor, li, m.ring_view[li], lp.codaLoraActiveForLayer(li));
+        }
+    }
+
+    fn postBoundary(e: *const prompt.Engine, ch: *prompt.Chunk) !void {
+        if (!ch.pending) return;
+        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, e.c.hidden);
+        ch.pending = false;
+    }
+
+    fn loopLayer(m: *Model, ch: *prompt.Chunk, shared: *prompt.Shared, floor: usize, li: usize, ring_ptr: u64, lora: bool) !void {
+        const e = &m.eng;
+        try prompt.attnMixes(e, ch, li);
+        // U52: taps see the same fused post as stock, not a separately rounded post.
+        if (m.dr != null) if (std.mem.indexOfScalar(u16, e.c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+        try prompt.attentionLoop(e, ch, &m.view, shared, li, ring_ptr, floor, false, lora);
+        try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+        try prompt.ffnMixes(e, ch, li);
+        try prompt.moeLoop(e, ch, li, lora);
+        try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+        prompt.endLayer(ch);
+    }
+
     fn fillWhole(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
         const e = &m.eng;
         const c = e.c;
@@ -1601,6 +1710,10 @@ pub const Model = struct {
             }
         };
         for (0..c.layers) |li| {
+            if (m.fill_loop and li == m.loop.?.core_start) {
+                try m.fillRecurrent(m.loop.?, ch, &shared, floor);
+                break;
+            }
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
@@ -1882,6 +1995,10 @@ pub const Model = struct {
         }
         if (!past) return false;
         for (cut..c.layers) |li| {
+            if (m.fill_loop and li == m.loop.?.core_start) {
+                try m.fillRecurrent(m.loop.?, ch, &sh[1], replay);
+                break;
+            }
             try prompt.attnMixes(e, ch, li);
             if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
             try prompt.attention(e, ch, &m.view, &sh[1], li, m.ring_view[li], replay, li == cut);
@@ -2631,6 +2748,29 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     try std.testing.expectEqualStrings(stock ++ " image_tokens=32768 draft_experts=r9700", try Model.planText(&buf, p));
     p.draft_experts = false;
     try std.testing.expect(!@hasField(Options, "disk") or (Options{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = .{ 0, 0, 0, 0 }, .port = 0 }).disk == false);
+}
+
+test "loop plan separates the sf-disk namespace and chain by actual adapter, omega and mode" {
+    const di = @import("disk_identity.zig");
+    var host = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer host.deinit();
+    const a = host.allocator();
+    var plan_buf: [768]u8 = undefined;
+    var key: [144]u8 = undefined;
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 524288, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = "prefill_zip=true", .engram_rows = true, .deploy = "a", .bundle = "b", .conf = "c", .strict = true, .disk = true, .edit = "xyz" };
+    var parts: di.Parts = .{ .rank = 0, .world = 2, .deploy = "a", .bundle = "b", .kit_sha256 = "k", .hip_runtime = 1, .arch = "gfx1151", .plan = "", .engram = "e", .token_map = "t", .ds_kit = "d", .window = 128, .snap_bytes = 1, .planes = "" };
+    var ids: [5][]const u8 = undefined;
+    var seeds: [5][]const u8 = undefined;
+    for (0..5) |i| {
+        if (i != 0) p.loop_key = try Model.loopKey(&key, if (i == 3) "effort_think" else "think", if (i == 2) 0.15 else 0, @splat(if (i == 4) 1 else 0));
+        parts.plan = try Model.planText(&plan_buf, p);
+        ids[i] = try di.identityText(a, parts);
+        seeds[i] = try di.seedText(a, parts);
+        for (0..i) |j| {
+            try std.testing.expect(!std.mem.eql(u8, ids[i], ids[j]));
+            try std.testing.expect(!std.mem.eql(u8, seeds[i], seeds[j]));
+        }
+    }
 }
 
 test "TF_DS_DRAFT_EXPERTS=r9700 is in the handshake's plan and in neither sf-disk's namespace nor its chain seed" {
