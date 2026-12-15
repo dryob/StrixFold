@@ -422,19 +422,23 @@ pub const Drafter = struct {
     pub fn absorb(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *Pool, slot: usize, taps: u64, n: usize, start: usize) !void {
         if (n == 0 or slot >= pool.slots) return error.BadAbsorb;
         const keep = @min(n, pool.ring);
-        if (keep > 128) return notPorted(@src()); // main_proj's prompt GEMM (the served lane's replay keeps 128 rows)
         const first = start + n - keep;
         var pos: [max_absorb * 9]i64 = undefined;
         var rows: [max_absorb * 9]i64 = undefined;
+        if (keep > pos.len) return notPorted(@src());
         for (0..keep) |r| {
             pos[r] = @intCast(first + r);
             rows[r] = @intCast((first + r) % pool.ring);
         }
         try prompt.upload(e, dr.apos, &pos, keep * 8);
         try prompt.upload(e, dr.arows, &rows, keep * 8);
-        try dr.mainKeys(e, ch, taps + (n - keep) * dr.taps_w * 2, keep);
-        for (dr.ds.blocks, 0..) |lay, j| {
-            try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.view(j, slot), pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, keep, e.c.head_dim);
+        var off: usize = 0;
+        while (off < keep) : (off += 128) {
+            const m = @min(128, keep - off);
+            try dr.mainKeys(e, ch, taps + (n - keep + off) * dr.taps_w * 2, m);
+            for (dr.ds.blocks, 0..) |lay, j| {
+                try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos + off * 8, pool.view(j, slot), pool.ring, dr.arows + off * 8, e.c.eps, true, e.c.rope_dim, dr.ao, m, e.c.head_dim);
+            }
         }
         pool.absorbed[slot] = start + n;
     }

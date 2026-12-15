@@ -506,10 +506,16 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeS
 
 /// Only the target round supplies a plugin; prefill tails and the drafter use decode().
 pub fn decodeWithSweep(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, plugin: ?*sweep_mod.Plugin) !void {
-    var ls = try decodeLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
+    return decodeWithSweepOpt(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit, plugin, true);
+}
+
+/// With store_y=false, dropped picks (< 0) do not contribute stale scratch outputs.
+pub fn decodeWithSweepOpt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, plugin: ?*sweep_mod.Plugin, store_y: bool) !void {
+    var ls = try decodeLaunchesOpt(ex, sc, x, x_stride, pick, wts, out, r, limit, store_y);
     const gu = k.cp[ls[1].range][0] orelse return error.MissingKernel;
     const down = k.cp[ls[2].range][1] orelse return error.MissingKernel;
-    const selected = if (plugin) |p| p.select(s, ls[1].cfg, ex.k2_gu, ex.dims, ex.width, ex.count, r, sc.slots) else null;
+    // The optional sweep kernel is only audited for the stock (all slots routed) path.
+    const selected = if (store_y and plugin != null) plugin.?.select(s, ls[1].cfg, ex.k2_gu, ex.dims, ex.width, ex.count, r, sc.slots) else null;
     try gpu.launch.launch(k.decode_prep, ls[0].cfg, s, &ls[0].args);
     if (selected) |f| {
         try plugin.?.submit(f, s, ls[1].cfg, .{
@@ -542,6 +548,10 @@ pub fn decodeWithSweep(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc
 /// decode's three launches in order: experts.py _routed_fused, experts.cu exl3x_decode_prep_cuda and
 /// exl3x_grouped_decode_cuda, experts_grouped.cuh grouped_cp_launch.
 pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) ![3]DecodeLaunch {
+    return decodeLaunchesOpt(ex, sc, x, x_stride, pick, wts, out, r, limit, true);
+}
+
+pub fn decodeLaunchesOpt(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, store_y: bool) ![3]DecodeLaunch {
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = ex.count;
@@ -567,7 +577,7 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
     for ([_]u64{ sc.ids, sc.count, sc.members }) |v| prep.add(v);
     i32a(&prep, r); // maxm: the member lists' stride
     for ([_]u64{ wts, sc.y, 0, out }) |v| prep.add(v); // no add
-    for ([_]usize{ d, 1 }) |v| i32a(&prep, v); // store_y: a slot that is not routed adds the y it finds
+    for ([_]usize{ d, @intFromBool(store_y) }) |v| i32a(&prep, v);
     prep.add(sc.epoch);
     const prep_warps = prep_threads / 32;
     const blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
@@ -588,7 +598,7 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
     var dn: gpu.Args = .{};
     for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| dn.add(v);
     for ([_]usize{ i, d, p, 1, r, slots }) |v| i32a(&dn, v);
-    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
+    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .store_y = @intFromBool(store_y), .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
 
     return .{
         .{ .kernel = .prep, .cfg = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = prep_threads }, .shared = @intCast(2 * p * 4) }, .args = prep },
