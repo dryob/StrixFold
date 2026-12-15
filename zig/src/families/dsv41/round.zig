@@ -308,6 +308,7 @@ pub const Round = struct {
         const l0 = w.layers[0];
         const nb_max = bucketFor(context_cap, context_cap); // (a stream reaches context_cap positions at most)
         var rd: Round = undefined;
+        rd.loop_on = false;
         rd.r = 0;
         // the profile's clocks off until Model.useClock (rd starts undefined: a field default does not apply)
         rd.launches = @splat(0);

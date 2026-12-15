@@ -614,6 +614,9 @@ pub const Model = struct {
             try edits.?.check(c.layers, c.hidden);
             m.edit_id = try a.dupe(u8, edits.?.sha256[0..16]);
         };
+        const loop_cfg = if (gpu.backend == .hip) loop_mod.EnvConfig.fromEnv() else loop_mod.EnvConfig{};
+        weights.loop_shared_layers = try loop_mod.sharedLayerMask(gpa, io, c.layers, loop_cfg);
+        defer weights.loop_shared_layers = 0;
         m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
         errdefer m.w.deinit();
         var r9_edit: r9700.EditIdentity = .{};
@@ -750,6 +753,13 @@ pub const Model = struct {
         if (r9700.shared and (gpu.backend != .hip or sp.world != 2)) return error.NotPortedYet;
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
+        if (gpu.backend == .hip and loop_cfg.enabled()) {
+            var arch_buf: [256]u8 = undefined;
+            const path = std.c.getenv("LOOP_MODULE") orelse return error.MissingLoopModule;
+            const arch = try ctx.arch(&arch_buf);
+            try m.ops.loadLoop(gpa, io, d, std.mem.sliceTo(arch, ':'), std.mem.span(path));
+        }
+        errdefer if (gpu.backend == .hip) m.ops.unloadLoop();
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
         // TF_DS_HEAD_ARGMAX needs the kit's glue.argmax_half and glue.head_merge (a kit without them refuses it here)
         if (m.head_argmax != .off and (m.ops.argmax_half == null or m.ops.head_merge == null)) return error.NoHeadArgmaxKernel;
@@ -1037,6 +1047,7 @@ pub const Model = struct {
         if (m.pgraphs) |*g| g.deinit();
         m.rd.dropSharedSide();
         if (drained) {
+            if (gpu.backend == .hip) m.ops.unloadLoop();
             if (m.r3_aux) |*p| p.module.unload();
             if (m.gu_b2) |*p| p.module.unload();
             if (m.decode_sweep) |*p| p.module.unload();
@@ -1157,9 +1168,7 @@ pub const Model = struct {
         const cfg = loop_mod.EnvConfig.fromEnv();
         if (!cfg.enabled()) return "";
         const dir = cfg.dir orelse return error.MissingLoopDir;
-        const mode = if (std.c.getenv("LOOP_MODE")) |v| std.mem.span(v) else "think";
-        if (!std.mem.eql(u8, mode, "think") and !std.mem.eql(u8, mode, "effort_think")) return error.BadLoopMode;
-        if (cfg.depth != 2 or !std.math.isFinite(cfg.omega)) return error.BadLoopConfig;
+        const mode = @tagName(cfg.mode);
         const Sha = std.crypto.hash.sha2.Sha256;
         var digest = Sha.init(.{});
         for ([_][]const u8{ "loop.json", "entry.safetensors", "core/adapter_config.json", "core/adapter.safetensors", "coda/adapter_config.json", "coda/adapter.safetensors" }) |leaf| {

@@ -264,9 +264,10 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
     };
     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
-    if (srv.info.recurrent_loop) if (std.c.getenv("LOOP_MODE")) |mode| {
-        request.loop_policy = resolveLoopPolicy(std.mem.span(mode), thinking, effort);
-    };
+    if (srv.info.recurrent_loop) {
+        const mode = if (std.c.getenv("LOOP_MODE")) |v| std.mem.span(v) else "think";
+        request.loop_policy = resolveLoopPolicy(mode, thinking, effort);
+    }
     if (thinking) {
         const budget_field = f.get("thinking_budget");
         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;

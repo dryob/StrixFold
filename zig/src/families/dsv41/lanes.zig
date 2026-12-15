@@ -1099,6 +1099,7 @@ pub const Lanes = struct {
         const drafting = self.m.drafting();
         return .{
             .exact_width = window_rows,
+            .recurrent_loop = self.m.loop != null,
             .copy_only_rows = @intCast(self.adaptiveCopyRows()),
             .gpu_tokens = false,
             .mtp = drafting,
