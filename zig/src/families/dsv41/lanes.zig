@@ -1840,17 +1840,10 @@ pub const Lanes = struct {
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
         defer r9700.plain_round = false;
-        // A stock shared-expert helper has no LoRA weights. Run the whole
-        // looping target on TP2, without tripping or disabling the drafter.
+        // Only adapted evaluations need local shared weights. The helper
+        // sequences requests, not layer numbers; round.moe can skip them.
         m.rd.loop_on = m.loop != null and windows[0].stream.wantsLoop();
-        if (!try self.yieldRound()) {
-            if (m.rd.loop_on and r9700.shared) {
-                if (!r9700.tripped) {
-                    try self.send(.plain);
-                    r9700.plain_round = true;
-                }
-            } else try self.prepareOffload(wins[0..windows.len]);
-        }
+        if (!try self.yieldRound()) try self.prepareOffload(wins[0..windows.len]);
         const traced_source = tracedSource(greedy);
         const head = model.decodeHead(m.head_argmax, greedy, constrained, logits_sha or traced_source != .none);
         const t0 = m.now();
