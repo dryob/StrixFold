@@ -21,6 +21,7 @@ const exl3_prefill = @import("exl3_prefill.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const r9700 = @import("r9700.zig");
+const cotenant = @import("cotenant.zig");
 const edit_mod = @import("edit.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const ops_mod = @import("ops.zig");
@@ -430,6 +431,7 @@ pub const Model = struct {
         m.dk = null;
         m.r9 = null;
         m.r9_want = false;
+        cotenant.directory = null;
         round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch return error.BadSetting else 0;
         if (round_twice > 2) return error.BadSetting;
         if (round_twice != 0) std.log.info("dsv41: TF_DS_ROUND_TWICE={d}: every decode round runs twice (a replay test)", .{round_twice});
@@ -706,6 +708,9 @@ pub const Model = struct {
             m.dk = try hip_load.dense(m.kit);
             if (r9700.shared and o.rank == 0) {
                 m.r9_want = true;
+                if (std.c.getenv("TF_DS_R9700_YIELD_DIR")) |path| {
+                    if (path[0] != 0) cotenant.directory = path;
+                }
                 if (std.c.getenv("TF_DS_R9700_ROWS")) |v| {
                     const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting;
                     if (n == 0 or n > r9700.rows_max) return error.BadSetting;
@@ -2128,6 +2133,7 @@ pub const Model = struct {
     /// Model.open then begins the grace deadline (r9700.Grace): what a warm-up cannot reach (the rounds' and passes'
     /// captured graphs, which are made as their shapes come up) gets TF_DS_R9700_GRACE_US for TF_DS_R9700_GRACE_S.
     fn r9Warm(m: *Model) !void {
+        if (cotenant.busy()) return;
         const decision = if (m.r9) |*h| r9700.warmDecision(h.warm_ticks != 0, true, h.alive(r9700.monoNow())) else r9700.warmDecision(true, false, false);
         if (decision == .no_helper) {
             std.log.warn("dsv41: TF_DS_R9700=shared: no warm-up: no helper was opened (the rank serves without the offload{s})", .{if (weights.draft_experts_r9700) " and without drafts" else ""});
@@ -2180,6 +2186,7 @@ pub const Model = struct {
     fn r9WarmPart(m: *Model, r: *r9700.R9700, x: u64, y: u64, rows: usize, layer0: usize, count: usize, w: *Warmed) !bool {
         for (1..rows + 1) |n| {
             for (layer0..layer0 + count) |layer| {
+                if (cotenant.busy()) return false;
                 const q0 = m.now();
                 try r.sendX(m.stream, x, n, layer);
                 try r.awaitAddWithin(m.stream, y, n, r.warm_ticks);

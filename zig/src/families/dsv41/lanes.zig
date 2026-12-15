@@ -25,6 +25,7 @@ const sampling = @import("sampling.zig");
 const link = @import("link.zig");
 const disk_mod = @import("disk.zig");
 const r9700 = @import("r9700.zig");
+const cotenant = @import("cotenant.zig");
 const weights = @import("weights.zig");
 const pair_exit = @import("pair_exit.zig");
 const pd = @import("core").prompt_disk;
@@ -861,11 +862,86 @@ const Fill = struct {
         return idle(hook.ptr);
     }
 
+    // After TP2 takes over, the helper no longer owns a contiguous prefix of
+    // this generation. A later slice must not resume it, even after release.
+    fn yieldTail(f: *Fill) bool {
+        if (!cotenant.busy()) return false;
+        f.tail_generation = null;
+        return true;
+    }
+
     fn onCard(f: *const Fill) bool {
         return (f.start == 0 or f.tail_generation != null) and f.replay >= 2 * tail.batch and
             tail.eligible(f.start, f.replay, tail.batch, f.cut, f.s.images.len != 0);
     }
 };
+
+test "co-tenant lease yields both ranks without touching the breaker or a pending tail" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const lease = try tmp.dir.createFile(io, "arbitrary.lease", .{});
+    defer lease.close(io);
+    try lease.lock(io, .exclusive);
+    var deadline: [8]u8 = undefined;
+    std.mem.writeInt(u64, &deadline, r9700.monoNow() + std.time.ns_per_s * 60, .little);
+    try lease.writeStreamingAll(io, &deadline);
+    const saved = .{ cotenant.directory, r9700.shared, r9700.tripped, r9700.plain_round, weights.draft_experts_r9700 };
+    defer {
+        cotenant.directory, r9700.shared, r9700.tripped, r9700.plain_round, weights.draft_experts_r9700 = saved;
+    }
+    const trips = r9700.trips;
+    r9700.shared = true;
+    r9700.tripped = false;
+    r9700.plain_round = false;
+    weights.draft_experts_r9700 = true;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer {
+        for (sv) |fd| _ = std.c.close(fd);
+    }
+    var m: Model = undefined;
+    m.world = 2;
+    m.fan = .{};
+    m.fan.links[0] = .{ .fd = sv[0] };
+    m.dr = @as(draft.Drafter, undefined);
+    var slab: [std.heap.page_size_min]u8 align(std.heap.page_size_min) = @splat(0);
+    std.mem.writeInt(u64, slab[512..520], r9700.monoNow(), .little);
+    m.r9 = @as(r9700.R9700, undefined);
+    m.r9.?.map = &slab;
+    m.r9.?.stale_ns = std.time.ns_per_s * 60;
+    var ln: Lanes = .{ .gpa = a, .m = &m, .peer = m.peer() };
+    defer ln.wire.deinit(a);
+    var s: lanes.Stream = undefined;
+    s.images = &.{};
+    var f: Fill = .{ .s = &s, .slot = 0, .base = 0, .len = 20000, .start = 4096, .tail_generation = 7, .replay = 19872, .last_end = 0, .keyed = false };
+    cotenant.directory = null;
+    try std.testing.expect(!try ln.yieldRound());
+    try std.testing.expect(!Lanes.noDraftsFn(&ln));
+    cotenant.directory = dir;
+    try std.testing.expect(Lanes.noDraftsFn(&ln));
+    try std.testing.expect(try ln.yieldRound());
+    try std.testing.expect(!r9700.active() and !r9700.tripped);
+    const follower: link.Link = .{ .fd = sv[1] };
+    var buf: [32]u8 = undefined;
+    var frame: Reader = .{ .b = try follower.recvWithin(&buf, 1000) };
+    try std.testing.expectEqual(@backingInt(Kind.plain), try frame.int(u8));
+    try std.testing.expectEqual(@as(u64, 0), try frame.int(u64));
+    try frame.end();
+    r9700.plain_round = false;
+    r9700.tripped = true;
+    try std.testing.expect(try ln.yieldRound());
+    try std.testing.expect(r9700.tripped and ln.step == 1);
+    try std.testing.expect(f.yieldTail());
+    try tmp.dir.deleteFile(io, "arbitrary.lease");
+    try std.testing.expect(!try ln.yieldRound());
+    try std.testing.expect(r9700.tripped and r9700.trips == trips and !f.onCard());
+    f.start = 0;
+    try std.testing.expect(f.onCard());
+}
 
 test "tail live cold pass stays on card across one-batch slices, never admits a cache resume" {
     var s: lanes.Stream = undefined;
@@ -1447,7 +1523,7 @@ pub const Lanes = struct {
         const t0 = m.now();
         // One boot connection, one generation per cold pass. Resume only this
         // pass's acknowledged prefix, never a warm hit at the same position.
-        if (m.tail.enabled and self.peer != null and f.onCard() and m.ptimer == null) {
+        if (m.tail.enabled and self.peer != null and f.onCard() and m.ptimer == null and !f.yieldTail()) {
             if (f.away) try self.fillResume();
             const before = f.start;
             try self.tailPrefix(f, t0, budget_ns);
@@ -1530,7 +1606,7 @@ pub const Lanes = struct {
             const at = t.cursor.produced;
             const cancelled = f.s.isCancelled();
             const more = !cancelled and tail.eligible(at, f.replay, model.chunkLen(at, f.len, f.replay), f.cut, f.s.images.len > 0) and
-                f.canPipeline(at, first, m.now() - t0 >= budget);
+                f.canPipeline(at, first, m.now() - t0 >= budget) and !f.yieldTail();
             const pending = at > t.cursor.committed;
             if (more) {
                 const cf = ChunkFrame{ .start = at, .n = tail.batch, .replay = f.replay, .pre_read = m.preRead(at, tail.batch) };
@@ -1567,6 +1643,9 @@ pub const Lanes = struct {
             }
             if (cancelled) return error.Cancelled;
             if (!more) break;
+            // A lease can arrive during L0–17. The previous reply is already
+            // committed above. Discard only the unsent batch on both peers.
+            if (f.yieldTail()) return self.rewindTail(f);
             ticket.start = at;
             ticket.request_id = at / tail.batch;
             exchange.begin(&t.client, ticket, t.input[(at / tail.batch) % 2], t.result) catch |err| {
@@ -1670,6 +1749,54 @@ pub const Lanes = struct {
         return self.drawn[handle % ring];
     }
 
+    fn prepareOffload(self: *Lanes, wins: []const Win) !void {
+        const m = self.m;
+        // Tier S after a trip: once the cooldown is over the helper is asked again; if it answers, both ranks go back
+        // to the offload from this round on (rank 1 hears it before the round's frame)
+        // (first the grace deadline's end, if it is over: the graphs captured under it go before this round's)
+        if (r9700.shared) _ = try m.r9GraceTick();
+        if (r9700.rearmDue(m.now())) |rearm| {
+            if (m.r9RearmWhy(rearm)) |why| {
+                // not ready: asked again a second later. (Before, a whole cooldown later and without a line: a helper
+                // that was ready a moment after the cooldown, one that had just restarted say, kept the offload, and
+                // with TF_DS_DRAFT_EXPERTS=r9700 drafting, off for another 30 s at each refusal.)
+                r9700.rearmRefused(m.now(), rearm);
+                self.rearm_refused += 1;
+                if (self.rearm_refused == 1) std.log.warn("lanes: step {d} rank 0: the shared-expert offload's re-arm is due, but the helper does not take requests ({s}); it is asked again every {d:.1} s", .{ self.step, why, @as(f64, @floatFromInt(@min(r9700.rearm_retry_ns, r9700.rearm_ns))) / 1e9 });
+            } else {
+                r9700.tripped = false;
+                try self.send(.offload_on);
+                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d}; the helper refused {d} re-arms before it; the grace deadline runs again if one is set){s}", .{ self.step, r9700.trips, r9700.rearm_max, self.rearm_refused, if (rearm == .fast_draft) " [fast drafter re-arm]" else "" });
+                self.rearm_refused = 0;
+            }
+        }
+        // Tier S, before the round's frame: the mode both ranks run it in. An unusable helper (none at start, a stale
+        // heartbeat) ends the offload for good; a round of more rows than the slab holds runs plain, this once
+        if (r9700.shared and !r9700.tripped) {
+            var total: usize = 0;
+            for (wins) |w| total += w.ids.len;
+            if (!m.r9Usable()) {
+                r9700.trip(m.now(), .normal);
+                try self.send(.offload_off);
+                std.log.warn("lanes: step {d} rank 0: the shared-expert helper is not there (none at start, or its heartbeat is stale); the offload is off until the pair restarts", .{self.step});
+            } else if (!r9700.fits(total)) {
+                r9700.plain_round = true;
+                try self.send(.plain);
+            }
+        }
+    }
+
+    /// Reuse the one-round plain frame. A real trip stays latched on both
+    /// ranks; no heartbeat check, re-arm attempt or redo is caused by a lease.
+    fn yieldRound(self: *Lanes) !bool {
+        if (!r9700.shared or !cotenant.busy()) return false;
+        if (!r9700.tripped) {
+            try self.send(.plain);
+            r9700.plain_round = true;
+        }
+        return true;
+    }
+
     /// Every window as one round at its stream's cache length: the pending token, the held drafts (or the host's), each
     /// row drawn at its keyed position.
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
@@ -1707,39 +1834,8 @@ pub const Lanes = struct {
             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
-        // Tier S after a trip: once the cooldown is over the helper is asked again; if it answers, both ranks go back
-        // to the offload from this round on (rank 1 hears it before the round's frame)
-        // (first the grace deadline's end, if it is over: the graphs captured under it go before this round's)
-        if (r9700.shared) _ = try m.r9GraceTick();
-        if (r9700.rearmDue(m.now())) |rearm| {
-            if (m.r9RearmWhy(rearm)) |why| {
-                // not ready: asked again a second later. (Before, a whole cooldown later and without a line: a helper
-                // that was ready a moment after the cooldown, one that had just restarted say, kept the offload, and
-                // with TF_DS_DRAFT_EXPERTS=r9700 drafting, off for another 30 s at each refusal.)
-                r9700.rearmRefused(m.now(), rearm);
-                self.rearm_refused += 1;
-                if (self.rearm_refused == 1) std.log.warn("lanes: step {d} rank 0: the shared-expert offload's re-arm is due, but the helper does not take requests ({s}); it is asked again every {d:.1} s", .{ self.step, why, @as(f64, @floatFromInt(@min(r9700.rearm_retry_ns, r9700.rearm_ns))) / 1e9 });
-            } else {
-                r9700.tripped = false;
-                try self.send(.offload_on);
-                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d}; the helper refused {d} re-arms before it; the grace deadline runs again if one is set){s}", .{ self.step, r9700.trips, r9700.rearm_max, self.rearm_refused, if (rearm == .fast_draft) " [fast drafter re-arm]" else "" });
-                self.rearm_refused = 0;
-            }
-        }
-        // Tier S, before the round's frame: the mode both ranks run it in. An unusable helper (none at start, a stale
-        // heartbeat) ends the offload for good; a round of more rows than the slab holds runs plain, this once
-        if (r9700.shared and !r9700.tripped) {
-            var total: usize = 0;
-            for (wins[0..windows.len]) |w| total += w.ids.len;
-            if (!m.r9Usable()) {
-                r9700.trip(m.now(), .normal);
-                try self.send(.offload_off);
-                std.log.warn("lanes: step {d} rank 0: the shared-expert helper is not there (none at start, or its heartbeat is stale); the offload is off until the pair restarts", .{self.step});
-            } else if (!r9700.fits(total)) {
-                r9700.plain_round = true;
-                try self.send(.plain);
-            }
-        }
+        defer r9700.plain_round = false;
+        if (!try self.yieldRound()) try self.prepareOffload(wins[0..windows.len]);
         const traced_source = tracedSource(greedy);
         const head = model.decodeHead(m.head_argmax, greedy, constrained, logits_sha or traced_source != .none);
         const t0 = m.now();
@@ -1757,7 +1853,6 @@ pub const Lanes = struct {
             try self.flush();
         }
         const t1 = m.now();
-        defer r9700.plain_round = false;
         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len], head);
         verifyOnLeader(m, self.peer, verify_step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms) catch |err| {
             if (err != error.R9700Failed) return err;
@@ -1859,6 +1954,8 @@ pub const Lanes = struct {
         const self = of(ptr);
         const m = self.m;
         if (!weights.draft_experts_r9700 or !m.drafting()) return false;
+        // Zero depth clears held proposals; verify continues absorbing target rows.
+        if (cotenant.busy()) return true;
         const off = !m.draftOffloadUsable();
         if (off != self.drafts_off) {
             self.drafts_off = off;
