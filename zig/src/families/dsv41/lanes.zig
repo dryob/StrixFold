@@ -1761,24 +1761,25 @@ pub const Lanes = struct {
                 // that was ready a moment after the cooldown, one that had just restarted say, kept the offload, and
                 // with TF_DS_DRAFT_EXPERTS=r9700 drafting, off for another 30 s at each refusal.)
                 r9700.rearmRefused(m.now(), rearm);
-                self.rearm_refused += 1;
+                self.rearm_refused +|= 1;
                 if (self.rearm_refused == 1) std.log.warn("lanes: step {d} rank 0: the shared-expert offload's re-arm is due, but the helper does not take requests ({s}); it is asked again every {d:.1} s", .{ self.step, why, @as(f64, @floatFromInt(@min(r9700.rearm_retry_ns, r9700.rearm_ns))) / 1e9 });
             } else {
                 r9700.tripped = false;
                 try self.send(.offload_on);
-                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d}; the helper refused {d} re-arms before it; the grace deadline runs again if one is set){s}", .{ self.step, r9700.trips, r9700.rearm_max, self.rearm_refused, if (rearm == .fast_draft) " [fast drafter re-arm]" else "" });
+                if (r9700.rearm_window_ns != 0) r9700.rearmSucceeded(m.now());
+                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d}{s}; the helper refused {d} re-arms before it; the grace deadline runs again if one is set){s}", .{ self.step, r9700.rearmUsage(), r9700.rearm_max, if (r9700.rearm_window_ns != 0) " in rolling window" else "", self.rearm_refused, if (rearm == .fast_draft) " [fast drafter re-arm]" else "" });
                 self.rearm_refused = 0;
             }
         }
         // Tier S, before the round's frame: the mode both ranks run it in. An unusable helper (none at start, a stale
-        // heartbeat) ends the offload for good; a round of more rows than the slab holds runs plain, this once
+        // heartbeat) trips the breaker; a round of more rows than the slab holds runs plain, this once
         if (r9700.shared and !r9700.tripped) {
             var total: usize = 0;
             for (wins) |w| total += w.ids.len;
             if (!m.r9Usable()) {
                 r9700.trip(m.now(), .normal);
                 try self.send(.offload_off);
-                std.log.warn("lanes: step {d} rank 0: the shared-expert helper is not there (none at start, or its heartbeat is stale); the offload is off until the pair restarts", .{self.step});
+                std.log.warn("lanes: step {d} rank 0: the shared-expert helper is not there (none at start, or its heartbeat is stale); the offload is off until re-arm or pair restart", .{self.step});
             } else if (!r9700.fits(total)) {
                 r9700.plain_round = true;
                 try self.send(.plain);
@@ -3159,7 +3160,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 }
             },
             .plain => {
-                // rank 0: the next round runs as without the offload (its rows are more than the slab holds)
+                // Rank 0 requests one plain round (oversized window or cooperative yield).
                 try r.end();
                 r9700.plain_round = true;
             },

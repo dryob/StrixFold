@@ -718,6 +718,12 @@ pub const Model = struct {
                 }
                 if (std.c.getenv("TF_DS_R9700_REARM_S")) |v| r9700.rearm_ns = (std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting) * std.time.ns_per_s;
                 if (std.c.getenv("TF_DS_R9700_REARM_MAX")) |v| r9700.rearm_max = std.fmt.parseInt(u32, std.mem.span(v), 10) catch return error.BadSetting;
+                const seconds = if (std.c.getenv("TF_DS_R9700_REARM_WINDOW_S")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch blk: {
+                    std.log.warn("r9700: invalid re-arm window; retaining lifetime budget", .{});
+                    break :blk 0;
+                } else 0;
+                r9700.configureWindow(seconds);
+                if (seconds != 0) std.log.info("r9700: budget of {d} successful re-arms per rolling {d} s", .{ r9700.rearm_max, seconds });
                 r9700.fast_draft_rearm = if (std.c.getenv("TF_DS_R9700_FAST_DRAFT_REARM")) |v|
                     std.mem.eql(u8, std.mem.span(v), "1")
                 else
@@ -998,6 +1004,7 @@ pub const Model = struct {
     }
 
     pub fn close(m: *Model) void {
+        if (m.r9_want) r9700.configureWindow(0);
         m.joinAhead();
         m.rd.drainSharedSide() catch |err| {
             // A failed eager join may have left the side stream using the arena independently of the main stream.
