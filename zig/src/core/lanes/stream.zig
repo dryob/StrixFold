@@ -31,6 +31,40 @@ pub const loop_max_period: usize = 64;
 pub const loop_min_run: usize = 256;
 pub const loop_warm_in: usize = 64;
 
+/// Optional novelty check settings, read once by the lane host.
+pub const LoopNovelty = struct {
+    windows: u32 = 10,
+    pct: u8 = 2,
+};
+
+const NoveltyState = struct {
+    const gram_size = 8;
+    const window_size = 64;
+
+    settings: LoopNovelty,
+    seen: std.AutoHashMapUnmanaged(u64, void) = .empty, // 8-gram fingerprints, bounded by the reply length
+    new_grams: u32 = 0,
+    low_windows: u32 = 0,
+
+    /// The lane has no decoded text: each committed reasoning token counts as one word.
+    /// A gram belongs to the window where it ends, including grams that cross a boundary.
+    fn advance(n: *NoveltyState, gpa: Allocator, reasoning: []const u32) !?f64 {
+        if (reasoning.len >= gram_size) {
+            const gram = reasoning[reasoning.len - gram_size ..];
+            const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(gram));
+            const entry = try n.seen.getOrPut(gpa, hash);
+            n.new_grams += @intFromBool(!entry.found_existing);
+        }
+        if (reasoning.len % window_size != 0) return null;
+        const grams: u32 = if (reasoning.len == window_size) window_size - gram_size + 1 else window_size;
+        const scaled = n.new_grams * 100;
+        n.new_grams = 0;
+        n.low_windows = if (scaled < @as(u32, n.settings.pct) * grams) n.low_windows + 1 else 0;
+        if (n.low_windows < n.settings.windows) return null;
+        return @as(f64, @floatFromInt(scaled)) / @as(f64, @floatFromInt(grams));
+    }
+};
+
 /// Return the shortest exact cycle at the end of a combined token prefix.
 fn cycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
     if (n < loop_min_run + 1) return null;
@@ -55,7 +89,7 @@ fn cycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
 
 /// Return the first token index in a candidate batch that would fire the guard.
 pub fn loopCut(s: *const Stream, tokens: []const u32) ?usize {
-    if (!s.loop_guard or !s.think_open or s.think_end < 0 or s.loop_period != null) return null;
+    if (!s.guardsThinking()) return null;
     for (tokens, 0..) |token, i| {
         if (@as(i64, token) == s.think_end) return null;
         if (cycleAt(s.emitted(), tokens, s.emitted().len + i + 1) != null) return i;
@@ -172,6 +206,7 @@ pub const Spec = struct {
     think_end: i64 = -1,
     think_open: ?bool = null, // null: infer from the budget or tracking a known close marker
     loop_guard: bool = false,
+    loop_novelty: ?LoopNovelty = null,
     loop_policy: LoopPolicy = .always,
     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
     reuse: Reuse = .{},
@@ -198,6 +233,8 @@ pub const Stream = struct {
     loop_guard: bool,
     loop_policy: LoopPolicy = .always,
     loop_period: ?u32 = null,
+    loop_novelty_pct: ?f64 = null,
+    novelty: ?NoveltyState = null,
     chunks: []const u32,
     reuse: Reuse = .{},
     images: []const Image = &.{},
@@ -265,6 +302,9 @@ pub const Stream = struct {
             .cache_spans = spec.cache_spans,
             .structure = spec.structure,
         };
+        if (s.guardsThinking()) if (spec.loop_novelty) |settings| {
+            s.novelty = .{ .settings = settings };
+        };
         try s.context.appendSlice(gpa, spec.prompt);
         return s;
     }
@@ -281,6 +321,7 @@ pub const Stream = struct {
     pub fn deinit(s: *Stream, gpa: Allocator) void {
         s.context.deinit(gpa);
         s.force.deinit(gpa);
+        s.dropNovelty(gpa);
         s.dropRoundState(gpa);
     }
 
@@ -367,19 +408,38 @@ pub const Stream = struct {
         return std.mem.indexOfScalar(u32, s.eos, token) != null;
     }
 
-    /// Append tokens until the stream finishes; how many landed (a prefix of `tokens`).
+    fn guardsThinking(s: *const Stream) bool {
+        return s.loop_guard and s.think_open and s.think_end >= 0 and s.loop_period == null;
+    }
+
+    fn dropNovelty(s: *Stream, gpa: Allocator) void {
+        if (s.novelty) |*n| {
+            n.seen.deinit(gpa);
+            s.novelty = null;
+        }
+    }
+
+    fn checkNovelty(s: *Stream, gpa: Allocator) !bool {
+        const novelty = if (s.novelty) |*n| n else return false;
+        s.loop_novelty_pct = try novelty.advance(gpa, s.emitted());
+        return s.loop_novelty_pct != null;
+    }
+
+    /// Append tokens until the stream finishes or forces a think close; how many landed (a prefix of `tokens`).
     pub fn commit(s: *Stream, gpa: Allocator, tokens: []const u32) !usize {
+        defer if (!s.think_open or s.finished) s.dropNovelty(gpa);
         var landed: usize = 0;
         for (tokens) |t| {
             if (s.finished) break;
             try s.context.append(gpa, t);
             landed += 1;
             if (@as(i64, t) == s.think_end) s.think_open = false;
-            const fire = if (s.loop_guard and s.think_open and s.think_end >= 0 and s.loop_period == null) detectLoop(s.emitted()) else null;
+            const guarding = s.guardsThinking();
+            const period = if (guarding) detectLoop(s.emitted()) else null;
             if (s.isEos(t) or s.stopped()) {
                 s.finished = true;
                 s.reason = .stop;
-            } else if (fire) |period| {
+            } else if (period != null or (guarding and try s.checkNovelty(gpa))) {
                 s.loop_period = period;
                 if (s.emitted().len >= s.max_new) {
                     s.finished = true;
@@ -392,6 +452,7 @@ pub const Stream = struct {
                     s.force.clearRetainingCapacity();
                     try s.force.appendSlice(gpa, s.think_close);
                 }
+                if (s.loop_novelty_pct) |pct| std.log.info("think guard stream={s} loop=novelty:{d:.2}%", .{ s.id, pct });
                 break;
             } else if (s.emitted().len >= s.max_new) {
                 s.finished = true;

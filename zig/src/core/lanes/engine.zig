@@ -446,19 +446,28 @@ pub const Engine = struct {
         const budget_cut = s.thinkCut(committed.items);
         const loop_cut = sm.loopCut(s, committed.items);
         const loop_wins = if (loop_cut) |c| budget_cut == null or c < budget_cut.? else false;
-        var cut: ?usize = null;
-        if (loop_wins) {
-            cut = loop_cut;
-            path = path[0 .. loop_cut.? + 1];
-            committed.shrinkRetainingCapacity(loop_cut.? + 1);
-        } else if (budget_cut) |c| {
-            cut = c;
+        var cut = if (loop_wins) loop_cut else budget_cut;
+        if (cut) |c| {
             path = path[0 .. c + 1];
-            committed.shrinkRetainingCapacity(c);
-            try committed.append(a, try s.startClose(e.gpa));
+            committed.shrinkRetainingCapacity(c + 1);
         }
         s.rounds += 1;
-        const landed = try s.commit(e.gpa, committed.items);
+        const novelty_fired = s.loop_novelty_pct != null;
+        const landed = if (!loop_wins and budget_cut != null) blk: {
+            const c = budget_cut.?;
+            // The novelty guard can still close on the reasoning before the budget's replacement token.
+            var reasoning: usize = 0;
+            if (s.novelty != null) {
+                reasoning = try s.commit(e.gpa, committed.items[0..c]);
+                if (reasoning < c or s.finished or s.loop_novelty_pct != null) break :blk reasoning;
+            }
+            committed.items[c] = try s.startClose(e.gpa);
+            break :blk reasoning + try s.commit(e.gpa, committed.items[reasoning..]);
+        } else try s.commit(e.gpa, committed.items);
+        if (!novelty_fired and s.loop_novelty_pct != null) {
+            cut = landed - 1;
+            path = path[0..landed];
+        }
         const got = committed.items[0..landed];
         if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
         if (p.ramp_copy != 0) {

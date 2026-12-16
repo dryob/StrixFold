@@ -25,6 +25,7 @@ pub const LaneHost = struct {
     /// Earlier requests' outputs the copy drafter may continue from (lanes.Corpus; engine thread only); null: none.
     corpus: ?*lanes.Corpus = null,
     copy_proposer_fixes: bool = false,
+    loop_novelty: ?lanes.stream.LoopNovelty = null,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
     queued: std.ArrayList(*Job) = .empty,
@@ -146,7 +147,22 @@ pub const LaneHost = struct {
         var enforced = info_;
         enforced.loop_guard = true;
         enforced.recurrent_loop = core.cfg.recurrent_loop;
-        return .{ .gpa = gpa, .io = io, .core = core, .info_ = enforced };
+        return .{ .gpa = gpa, .io = io, .core = core, .info_ = enforced, .loop_novelty = loopNoveltyFromEnv() };
+    }
+
+    fn loopNoveltyFromEnv() ?lanes.stream.LoopNovelty {
+        const enabled = std.c.getenv("TF_LANES_LOOP_NOVELTY") orelse return null;
+        if (!std.mem.eql(u8, std.mem.span(enabled), "1")) return null;
+        var settings: lanes.stream.LoopNovelty = .{};
+        if (std.c.getenv("TF_LANES_LOOP_NOVELTY_WINDOWS")) |v| {
+            const windows = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+            if (windows > 0) settings.windows = windows;
+        }
+        if (std.c.getenv("TF_LANES_LOOP_NOVELTY_PCT")) |v| {
+            const pct = std.fmt.parseInt(u8, std.mem.span(v), 10) catch 101;
+            if (pct <= 100) settings.pct = pct;
+        }
+        return settings;
     }
 
     pub fn start(h: *LaneHost) !void {
@@ -673,6 +689,7 @@ pub const LaneHost = struct {
             .think_close = r.think_close,
             .think_end = if (r.think_end) |t| t else -1,
             .loop_guard = r.loop_guard,
+            .loop_novelty = h.loop_novelty,
             .loop_policy = if (h.core.cfg.recurrent_loop) r.loop_policy else .always,
             .chunks = r.chunks,
             .reuse = reuse,
