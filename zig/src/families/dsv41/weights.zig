@@ -200,6 +200,52 @@ fn readWhole(f: dio.File, buf: dio.Buffer, base: u64, piece: usize) !void {
     }
 }
 
+const head_row_scale_env = "TF_DS_HEAD_ROW_SCALE";
+const HeadRowScale = struct { token: usize, factor: f64 };
+const HeadRowScaleSpec = struct { text: []const u8, vocab: usize, rank: usize };
+
+fn parseHeadRowScale(pair: []const u8, vocab: usize) ?HeadRowScale {
+    const sep = std.mem.indexOfScalar(u8, pair, ':') orelse return null;
+    const id = std.mem.trim(u8, pair[0..sep], &std.ascii.whitespace);
+    for (id) |ch| if (!std.ascii.isDigit(ch)) return null;
+    const token = std.fmt.parseInt(usize, id, 10) catch return null;
+    if (token >= vocab) return null;
+    const text = std.mem.trim(u8, pair[sep + 1 ..], &std.ascii.whitespace);
+    const factor = std.fmt.parseFloat(f64, text) catch return null;
+    if (!(factor > 0 and factor <= 4)) return null; // also rejects NaN and infinities
+    return .{ .token = token, .factor = factor };
+}
+
+/// Patch the staged, little-endian F16 output scales, never the cache file or checkpoint.
+/// The first valid pair for a token wins so repeated IDs cannot compound at load.
+fn scaleHeadRows(gpa: std.mem.Allocator, svh: []u8, spec: []const u8, vocab: usize, rank: usize, cols: [2]usize) !void {
+    var seen: std.DynamicBitSetUnmanaged = .{};
+    defer seen.deinit(gpa);
+    var pairs = std.mem.splitScalar(u8, spec, ',');
+    while (pairs.next()) |pair| {
+        const scale = parseHeadRowScale(pair, vocab) orelse {
+            std.log.warn("dsv41: " ++ head_row_scale_env ++ ": ignoring invalid pair '{s}'", .{pair});
+            continue;
+        };
+        if (scale.token < cols[0] or scale.token >= cols[1]) continue;
+        const col = scale.token - cols[0];
+        if (seen.bit_length == 0) {
+            if (svh.len != (cols[1] - cols[0]) * @sizeOf(f16)) return error.UnexpectedTensor;
+            seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, cols[1] - cols[0]);
+        }
+        if (seen.isSet(col)) {
+            std.log.warn("dsv41: " ++ head_row_scale_env ++ ": ignoring duplicate token {d}", .{scale.token});
+            continue;
+        }
+        seen.set(col);
+        const entry = svh[col * @sizeOf(f16) ..][0..@sizeOf(f16)];
+        const before: f16 = @bitCast(std.mem.readInt(u16, entry, .little));
+        const after: f16 = @floatCast(@as(f64, before) * scale.factor);
+        std.mem.writeInt(u16, entry, @bitCast(after), .little);
+        std.log.info("dsv41: " ++ head_row_scale_env ++ " token={d} factor={d} rank={d} local_col={d} svh={d}->{d}", .{ scale.token, scale.factor, rank, col, before, after });
+    }
+}
+
 const Loader = struct {
     gpa: std.mem.Allocator,
     d: *const gpu.Driver,
@@ -331,8 +377,12 @@ const Loader = struct {
         return L.upload(tensor, try L.entry(try plan.plainKey(&kb, tensor, dtype)));
     }
 
-    /// linear(prefix, cols, rows): Exl3Linear.from_tensors in strips.
     fn linear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
+        return L.linearWithHeadScale(prefix, cols, rows, null);
+    }
+
+    /// linear(prefix, cols, rows): Exl3Linear.from_tensors in strips.
+    fn linearWithHeadScale(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, head_scale: ?HeadRowScaleSpec) !Linear {
         var kb: [256]u8 = undefined;
         var nb: [256]u8 = undefined;
         const tr = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "tr"));
@@ -345,7 +395,9 @@ const Loader = struct {
         strips(tr, L.aux.items, kt, nt, w16 * 2);
         const words = try L.upload(try std.fmt.bufPrint(&nb, "{s}.words", .{prefix}), L.aux.items);
         const suh = try L.upload(try std.fmt.bufPrint(&nb, "{s}.suh", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "suh")));
-        const svh = try L.upload(try std.fmt.bufPrint(&nb, "{s}.svh", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "svh")));
+        const svh_bytes = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "svh"));
+        if (head_scale) |scale| try scaleHeadRows(L.gpa, svh_bytes, scale.text, scale.vocab, scale.rank, cols.?);
+        const svh = try L.upload(try std.fmt.bufPrint(&nb, "{s}.svh", .{prefix}), svh_bytes);
         return .{ .words = words, .suh = suh, .svh = svh, .k = @intCast(kt * 16), .n = @intCast(nt * 16), .k2 = @intCast(w16 / 8) };
     }
 
@@ -683,7 +735,12 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     if (!(embed_link and s.rank != 0)) w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);
-    w.head = try L.linear("head", vr, null);
+    // The target and DSpark share this head. Scale its staged svh once, before uploading either path's weights.
+    const head_scale: ?HeadRowScaleSpec = if (std.c.getenv(head_row_scale_env)) |text|
+        .{ .text = std.mem.span(text), .vocab = c.vocab, .rank = s.rank }
+    else
+        null;
+    w.head = try L.linearWithHeadScale("head", vr, null, head_scale);
     if (s.pair != null) w.head.plan_n = @intCast(s.vocab(c)); // the vocabulary half's plan
     w.vocab_lo = vr[0];
     w.vocab_hi = vr[1];
@@ -712,6 +769,31 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     }
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
     return w;
+}
+
+test "head row scale parses token and factor and rejects malformed or out-of-range pairs" {
+    const eq = std.testing.expectEqual;
+    try eq(@as(?HeadRowScale, .{ .token = 128822, .factor = 1.05 }), parseHeadRowScale("128822:1.05", 129280));
+    try eq(@as(?HeadRowScale, .{ .token = 0, .factor = 4 }), parseHeadRowScale(" 0 : 4 ", 129280));
+    for ([_][]const u8{ "", "2", "2:", ":2", "2:1:1", "-1:1", "1_2:1", "129280:1", "999999999999999999999:1", "2:0", "2:-0.1", "2:4.00000001", "2:nan", "2:inf", "2:x" }) |pair| {
+        try eq(@as(?HeadRowScale, null), parseHeadRowScale(pair, 129280));
+    }
+}
+
+test "head row scale updates only the owning rank's F16 columns, once per token" {
+    const a = std.testing.allocator;
+    var c: Config = undefined;
+    c.vocab = 4;
+    const s0: plan.Split = .{ .rank = 0, .world = 2 };
+    const s1: plan.Split = .{ .rank = 1, .world = 2 };
+    const before = [_]u8{ 0x00, 0x3c, 0x00, 0x40 }; // little-endian F16: 1, 2
+    var r0 = before;
+    var r1 = before;
+    const spec = "2:1.05,3:0,2:2,3:0.25,4:3";
+    try scaleHeadRows(a, &r0, spec, c.vocab, s0.rank, s0.headCols(c));
+    try scaleHeadRows(a, &r1, spec, c.vocab, s1.rank, s1.headCols(c));
+    try std.testing.expectEqualSlices(u8, &before, &r0);
+    try std.testing.expectEqualSlices(u8, &.{ 0x33, 0x3c, 0x00, 0x38 }, &r1); // 1.05 rounded to F16, 0.5
 }
 
 test "strips: each 128-column block's tiles in k order" {

@@ -280,6 +280,7 @@ serve_env() {
   [ "${COPY_PROPOSER_FIXES:-0}" = 1 ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_COPY_PROPOSER_FIXES=1)
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   case ${HEAD_ARGMAX:-} in 1|check) SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX");; esac
+  [ -n "${TF_DS_HEAD_ROW_SCALE:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ROW_SCALE="$TF_DS_HEAD_ROW_SCALE")
   if [[ ${TF_DS_R3_AUX:-} == 1 ]]; then
     SERVE_ENV+=(TF_DS_R3_AUX=1 "TF_DS_R3_AUX_MODULE=${TF_DS_R3_AUX_MODULE:-}")
   fi
