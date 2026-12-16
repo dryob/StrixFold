@@ -1,6 +1,6 @@
 //! The checkpoint's tensors as the split takes them, by the loader's keys (plan.zig): whole, by input rows or by
 //! output columns, in the dtypes the Python loader keeps, so each entry's bytes equal the lane's rank cache entry.
-//! A dense projection (part "dense": the `.weight` tensor, bf16 [N, K]) is sliced the same way: its input rows are the
+//! A dense projection (part "dense": the `.weight` tensor, bf16 or f16 [N, K]) is sliced the same way: its input rows are the
 //! weight's columns, its output columns the weight's rows.
 const std = @import("std");
 const core = @import("core");
@@ -82,6 +82,19 @@ pub fn denseOf(sh: *const Shards, c: Config, dspark: bool) !plan.Dense {
         const bit = @as(u64, 1) << @intCast(i);
         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.wo_b.weight", .{p})) != null) dn.wo_b |= bit;
         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w2.weight", .{p})) != null) dn.shared_w2 |= bit;
+        inline for (.{
+            .{ "comp_wkv", "attn.compressor.wkv" },
+            .{ "comp_wgate", "attn.compressor.wgate" },
+            .{ "idx_wk", "attn.indexer.wk" },
+            .{ "engram_wkv", "engram.wkv" },
+        }) |proj| {
+            if (sh.get(try std.fmt.bufPrint(&nb, "{s}.{s}.trellis", .{ p, proj[1] })) == null) {
+                if (sh.get(try std.fmt.bufPrint(&nb, "{s}.{s}.weight", .{ p, proj[1] }))) |t| {
+                    if (t.rank != 2 or t.dtype != .f16) return error.UnexpectedTensor;
+                    @field(dn, proj[0]) |= bit;
+                }
+            }
+        }
     }
     return dn;
 }
@@ -143,7 +156,15 @@ fn source(sh: *const Shards, k: Key, buf: []u8) !Source {
         const tail = if (std.mem.eql(u8, k.part, "tr")) "trellis" else if (std.mem.eql(u8, k.part, "suh")) "suh" else if (std.mem.eql(u8, k.part, "svh")) "svh" else if (std.mem.eql(u8, k.part, "dense")) "weight" else return error.BadKey;
         break :blk try std.fmt.bufPrint(buf, "{s}.{s}", .{ k.name, tail });
     };
-    return .{ .t = sh.get(name) orelse return error.MissingTensor, .name = name };
+    if (sh.get(name)) |t| return .{ .t = t, .name = name };
+    // Keep 1017 keys in both plans and caches, but use the physical name for shard spans.
+    const alias = if (std.mem.eql(u8, name, "mtp.2.markov_head.embed.weight"))
+        "mtp.2.markov_head.markov_w1.weight"
+    else if (std.mem.eql(u8, name, "mtp.2.markov_head.head.weight"))
+        "mtp.2.markov_head.markov_w2.weight"
+    else
+        return error.MissingTensor;
+    return .{ .t = sh.get(alias) orelse return error.MissingTensor, .name = alias };
 }
 
 /// The layout `key` reads into.
@@ -157,8 +178,14 @@ pub fn describe(sh: *const Shards, key: []const u8) !Slice {
         if (std.mem.eql(u8, k.part, "dense")) {
             // [N, K]: output columns are the weight's rows, input rows its columns
             if (s.t.rank != 2) return error.UnexpectedTensor;
-            if (k.cols) |c| out.shape[0] = c[1] - c[0];
-            if (k.rows) |r| out.shape[1] = r[1] - r[0];
+            if (k.cols) |c| {
+                if (c[0] == c[1] or c[1] > s.t.dim(0)) return error.BadSlice;
+                out.shape[0] = c[1] - c[0];
+            }
+            if (k.rows) |r| {
+                if (r[0] == r[1] or r[1] > s.t.dim(1)) return error.BadSlice;
+                out.shape[1] = r[1] - r[0];
+            }
         } else if (std.mem.eql(u8, k.part, "tr")) {
             if (k.rows) |r| out.shape[0] = (r[1] - r[0]) / 16;
             if (k.cols) |c| out.shape[1] = (c[1] - c[0]) / 16;
@@ -205,6 +232,16 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
         const from = try dtypeOf(t.dtype);
         if (k.dtype == null or k.dtype.? == from) return @memcpy(out, t.bytes);
         if (from == .f16 and k.dtype.? == .f32) return widenHalf(t.bytes, out);
+        if (from == .bf16 and k.dtype.? == .f32 and
+            (std.mem.endsWith(u8, k.name, ".engram.q_weight") or std.mem.endsWith(u8, k.name, ".engram.k_weight")))
+        {
+            // BF16 is the high half of F32; preserve signed zero and NaN payloads.
+            for (0..t.bytes.len / 2) |i| {
+                const bits = std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little);
+                std.mem.writeInt(u32, out[4 * i ..][0..4], @as(u32, bits) << 16, .little);
+            }
+            return;
+        }
         return error.UnsupportedConversion;
     }
     const es = (try dtypeOf(t.dtype)).size();
@@ -354,4 +391,53 @@ test "a dense weight's slices: input rows are its columns, output columns its ro
     var whole: [64]u8 = undefined;
     try read(&sh, "w|None|None|dense", &whole);
     try std.testing.expectEqualSlices(u8, &body, &whole);
+}
+test "Mia: detect F16 projections, slice Engram and keep canonical Markov cache keys" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const json =
+        \\{"layers.1.engram.wkv.weight":{"dtype":"F16","shape":[2,4],"data_offsets":[0,16]},
+        \\ "layers.1.engram.q_weight":{"dtype":"BF16","shape":[2],"data_offsets":[16,20]},
+        \\ "layers.1.engram.k_weight":{"dtype":"BF16","shape":[1],"data_offsets":[20,22]},
+        \\ "mtp.2.markov_head.markov_w1.weight":{"dtype":"F16","shape":[1],"data_offsets":[22,24]},
+        \\ "mtp.2.markov_head.markov_w2.weight":{"dtype":"F16","shape":[1],"data_offsets":[24,26]}}
+    ;
+    var file: [8 + json.len + 26]u8 = undefined;
+    std.mem.writeInt(u64, file[0..8], json.len, .little);
+    @memcpy(file[8..][0..json.len], json);
+    const body = file[8 + json.len ..];
+    for (body, 0..) |*v, i| v.* = @intCast(i);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &file });
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    var sh = try Shards.open(a, io, dir);
+    defer sh.close(io);
+    var why: @import("config.zig").Why = .{};
+    const c = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
+    const dn = try denseOf(&sh, c, true);
+    const w = try plan.wants(a, c, .{ .rank = 1, .world = 2 }, true, dn);
+    for (w) |x| {
+        if (std.mem.eql(u8, x.key, "layers.1.engram.wkv|None|(3072, 6144)|dense")) {
+            try std.testing.expectEqual(DType.f16, x.dtype.?);
+            break;
+        }
+    } else return error.MissingDenseProjection;
+    var out: [8]u8 = undefined;
+    try read(&sh, "layers.1.engram.wkv|None|(2, 4)|dense", &out);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 5, 6, 7, 12, 13, 14, 15 }, &out);
+    try std.testing.expectError(error.BadSlice, describe(&sh, "layers.1.engram.wkv|None|(2, 5)|dense"));
+    try read(&sh, "layers.1.engram.q_weight|torch.float32", &out);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 16, 17, 0, 0, 18, 19 }, &out);
+    try readFrom(&sh, "layers.1.engram.k_weight|torch.float32", body[20..22], out[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 20, 21 }, out[0..4]);
+    for ([_][]const u8{ "mtp.2.markov_head.embed.weight|None", "mtp.2.markov_head.head.weight|None" }, 0..) |key, i| {
+        const sp = try span(&sh, key);
+        const bytes = sp.file.map.memory[sp.offset..][0..sp.len];
+        try readFrom(&sh, key, bytes, out[0..2]);
+        try std.testing.expectEqualSlices(u8, body[22 + 2 * i ..][0..2], out[0..2]);
+    }
+    try std.testing.expectError(error.MissingTensor, describe(&sh, "mtp.1.markov_head.head.weight|None"));
 }

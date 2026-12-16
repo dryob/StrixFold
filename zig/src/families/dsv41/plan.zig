@@ -92,12 +92,15 @@ pub const Split = struct {
 
 pub const ExpertParts = struct { half: [2]usize, gu: [2]usize, dcols: ?[2]usize };
 
-/// The blocks whose attn.wo_b and ffn.shared_experts.w2 the checkpoint stores dense (a `.weight` tensor, bf16 [N, K],
-/// in place of the EXL3 parts: a dense pack's layers 10-36): bit i for block i (a DSpark stage j is
-/// block layers + j). checkpoint.denseOf reads it off the shards; the EXL3 pack has none.
+/// One bit per block (DSpark stage j is layers + j) with a dense [N, K] weight instead of EXL3.
+/// wo_b and shared_w2 are BF16; Mia compressor, indexer and Engram projections are F16.
 pub const Dense = struct {
     wo_b: u64 = 0,
     shared_w2: u64 = 0,
+    comp_wkv: u64 = 0,
+    comp_wgate: u64 = 0,
+    idx_wk: u64 = 0,
+    engram_wkv: u64 = 0,
 
     pub fn has(set: u64, i: usize) bool {
         return i < 64 and (set >> @intCast(i)) & 1 != 0;
@@ -152,10 +155,15 @@ const Builder = struct {
         }
     }
 
-    /// A dense projection's slice: `prefix|cols|rows|dense`, bf16 [N, K] of its output columns (N) and input rows (K).
-    fn dense(b: *Builder, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !void {
+    /// A dense projection's slice: `prefix|cols|rows|dense`, [N, K] of its output columns (N) and input rows (K).
+    fn dense(b: *Builder, dtype: DType, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !void {
         var buf: [256]u8 = undefined;
-        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "dense")), .dtype = .bf16 });
+        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "dense")), .dtype = dtype });
+    }
+
+    fn projection(b: *Builder, fp16: bool, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, k: ?usize, n: ?usize) !void {
+        if (fp16) return b.dense(.f16, prefix, cols, rows);
+        return b.exl3(prefix, cols, rows, k, n);
     }
 
     fn fmt(b: *Builder, comptime f: []const u8, args: anytype) ![]const u8 {
@@ -184,18 +192,18 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
         try b.exl3(try b.fmt("{s}.attn.wo_a.slice.{d}", .{ p, g }), null, null, c.heads / c.o_groups * c.head_dim, c.o_lora);
     }
     if (Dense.has(dn.wo_b, i)) {
-        try b.dense(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
+        try b.dense(.bf16, try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
     } else try b.exl3(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora), null, d);
     if (c.kv_sources.has(i)) {
-        try b.exl3(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
+        try b.projection(Dense.has(dn.comp_wkv, i), try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
         try b.plain(try b.fmt("{s}.attn.compressor.norm.weight", .{p}), null);
-        if (c.ratios[i] > 1) try b.exl3(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
+        if (c.ratios[i] > 1) try b.projection(Dense.has(dn.comp_wgate, i), try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
     }
     if (c.index_sources.has(i)) {
         try b.exl3(try b.fmt("{s}.attn.indexer.wq_b", .{p}), null, null, c.q_lora, null);
         try b.plain(try b.fmt("{s}.attn.indexer.weights_proj.weight", .{p}), .f32);
         if (c.kv_sources.has(i)) {
-            try b.exl3(try b.fmt("{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
+            try b.projection(Dense.has(dn.idx_wk, i), try b.fmt("{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
             try b.plain(try b.fmt("{s}.attn.indexer.k_norm.weight", .{p}), null);
         }
     }
@@ -208,11 +216,11 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
         try b.exl3(try b.fmt("{s}.w1", .{ep}), xp.gu, null, d, null);
         try b.exl3(try b.fmt("{s}.w3", .{ep}), xp.gu, null, d, null);
         if (e == experts and Dense.has(dn.shared_w2, i)) {
-            try b.dense(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half);
+            try b.dense(.bf16, try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half);
         } else try b.exl3(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half, null, d);
     }
     if (c.engram_layers.has(i)) {
-        try b.exl3(try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), null, null);
+        try b.projection(Dense.has(dn.engram_wkv, i), try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), null, null);
         try b.plain(try b.fmt("{s}.engram.q_weight", .{p}), .f32);
         try b.plain(try b.fmt("{s}.engram.k_weight", .{p}), .f32);
     }

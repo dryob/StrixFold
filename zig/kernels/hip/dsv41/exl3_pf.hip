@@ -10,7 +10,7 @@
  * * svh_d); combine sums each row's slots in slot order as an fma chain of wts * z from 0. No split K, no atomics in
  * the sums: deterministic. Numerics: exl3.experts_grouped.
  *
- * Changes against pf_moe.hip: the engine form only (no TfDsExl3MoeArgs entries, no host launchers: the engine launches
+ * Changes against pf_moe.hip: half-bit K2 templates and the engine form (no TfDsExl3MoeArgs entries, no host launchers: the engine launches
  * the symbols with pf_abi.h's grids); abi.h's struct in place of TfDsExl3PfMoeArgs (same layout, lower-case names);
  * w_core.cuh's helpers inlined. Compiled with the kit's flags (-ffp-contract=off, IEEE denormals), not w-pf's. */
 #include <hip/hip_runtime.h>
@@ -157,7 +157,7 @@ __device__ __forceinline__ uint32_t mul1_prod(uint32_t w)
 #endif
 }
 
-// r = the 32 stream bits starting at the first value's state: w0 = r[31:16], w1 = r[31-K:16-K]. PF_PK16: each product
+// r = the 32 stream bits starting at the first value's state: w0 = r[31:16], w1 = r[31-D:16-D]. PF_PK16: each product
 // w * 0x83DCD12D mod 2^32 as w * 0xD12D + ((w * 0x83DC) mod 2^16) << 16 with full-rate 16-bit multiplies (v_mul_lo_u32
 // is quarter rate): v_pk_mul_lo_u16 by 0x83DC0000 gives the second term (low lane times 0), v_mad_u32_u16 adds the
 // first; w0 read as r's high half (op_sel), so no shift. The same 32-bit products, so the same bits.
@@ -179,15 +179,17 @@ __device__ __forceinline__ uint32_t mul1_lo(uint32_t w)    // (w[15:0] * 0x83DCD
     return p;
 }
 
-template <int K>
+template <int K2>
 __device__ __forceinline__ uint32_t dec_pair(uint32_t r)
 {
+    // Even p ends at floor((p+1)*K2/2); the next state is ceil(K2/2) bits later.
+    constexpr int D = (K2 + 1) / 2;
 #if PF_PK16
     const uint32_t s0 = __builtin_amdgcn_sad_u8(mul1_hi(r), 0u, 0x64006400u);
-    const uint32_t s = __builtin_amdgcn_sad_hi_u8(mul1_lo(__builtin_amdgcn_alignbit(r, r, 16 - K)), 0u, s0);
+    const uint32_t s = __builtin_amdgcn_sad_hi_u8(mul1_lo(__builtin_amdgcn_alignbit(r, r, 16 - D)), 0u, s0);
 #else
     const uint32_t s0 = __builtin_amdgcn_sad_u8(mul1_prod(r >> 16), 0u, 0x64006400u);
-    const uint32_t s = __builtin_amdgcn_sad_hi_u8(mul1_prod(__builtin_amdgcn_ubfe(r, 16 - K, 16)), 0u, s0);
+    const uint32_t s = __builtin_amdgcn_sad_hi_u8(mul1_prod(__builtin_amdgcn_ubfe(r, 16 - D, 16)), 0u, s0);
 #endif
     h2 hv = __builtin_bit_cast(h2, s);   // bitcast-ok: u32 to the whole fp16x2, no lane taken
     hv = __builtin_elementwise_fma(hv, __builtin_bit_cast(h2, 0x1eee1eeeu), __builtin_bit_cast(h2, 0xc931c931u));   // bitcast-ok: constants to the whole fp16x2
@@ -195,21 +197,21 @@ __device__ __forceinline__ uint32_t dec_pair(uint32_t r)
 }
 
 // Per lane (column c = lane & 15, k half h = lane >> 4): the 4 pairs p0 = 32(c%8) + 8q + 4(c/8) + 2h
-// (rows 8h + 2q, +1 of column c). Window of pair q starts at stream bit b (mod 256K); with the tile
+// (rows 8h + 2q, +1 of column c). Window of pair q starts at stream bit b (mod 128*K2); with the tile
 // staged as S[0..TW-1] = words, S[TW] = word 0 (tail-biting), r = alignbit(S[j], S[j+1], sh).
-template <int K>
+template <int K2>
 struct LaneDec
 {
     int j[4], sh[4];
     __device__ __forceinline__ explicit LaneDec(int lane)
     {
-        constexpr int TB = 256 * K;
+        constexpr int TB = 128 * K2;
         const int col = lane & 15, h = lane >> 4;
         #pragma unroll
         for (int q = 0; q < 4; ++q)
         {
             const int p0 = 32 * (col & 7) + 8 * q + 4 * (col >> 3) + 2 * h;
-            int b = ((p0 + 1) * K - 16 + TB) % TB;
+            int b = ((p0 + 1) * K2 / 2 - 16 + TB) % TB;
             if (b == 0) b = TB;
             j[q] = (b - 1) >> 5;
             sh[q] = 32 - (b - 32 * j[q]);
@@ -223,10 +225,10 @@ struct LaneDec
 typedef _Float16 BSlot[2][2][16][8];
 
 // Raw words of two adjacent tiles (2 TW contiguous words), lane-strided registers
-template <int K>
+template <int K2>
 struct Raw2
 {
-    static constexpr int TW = 8 * K, NW = 2 * TW, NL = (NW + 31) / 32;
+    static constexpr int TW = 4 * K2, NW = 2 * TW, NL = (NW + 31) / 32;
     uint32_t w[NL];
     __device__ __forceinline__ void load(const AS1 uint32_t* p, int lane)
     {
@@ -256,26 +258,26 @@ struct Raw2
 
 // Decode, split so the LDS reads can be issued before the WMMAs of the previous k-tile and the
 // arithmetic done after them
-template <int K>
+template <int K2>
 struct Words
 {
     uint32_t w[2][4][2];
-    __device__ __forceinline__ void read(const uint32_t* st, const LaneDec<K>& d)
+    __device__ __forceinline__ void read(const uint32_t* st, const LaneDec<K2>& d)
     {
-        constexpr int TW = 8 * K;
+        constexpr int TW = 4 * K2;
         #pragma unroll
         for (int t = 0; t < 2; ++t)
             #pragma unroll
             for (int q = 0; q < 4; ++q) { w[t][q][0] = st[t * (TW + 1) + d.j[q]]; w[t][q][1] = st[t * (TW + 1) + d.j[q] + 1]; }
     }
-    __device__ __forceinline__ void decode_store(const LaneDec<K>& d, BSlot& bd, int lane) const
+    __device__ __forceinline__ void decode_store(const LaneDec<K2>& d, BSlot& bd, int lane) const
     {
         #pragma unroll
         for (int t = 0; t < 2; ++t)
         {
             uint32_t v[4];
             #pragma unroll
-            for (int q = 0; q < 4; ++q) v[q] = dec_pair<K>(__builtin_amdgcn_alignbit(w[t][q][0], w[t][q][1], d.sh[q]));
+            for (int q = 0; q < 4; ++q) v[q] = dec_pair<K2>(__builtin_amdgcn_alignbit(w[t][q][0], w[t][q][1], d.sh[q]));
             *reinterpret_cast<u32x4*>(&bd[t][lane >> 4][lane & 15][0]) = (u32x4) {v[0], v[1], v[2], v[3]};
         }
     }
@@ -329,7 +331,7 @@ struct AChunk
 // the end are clamped (re-read the last k-tile / chunk) and their decodes land unused, so the
 // steady-state loop has no branches. as: [2][NP][NMAX][AW]; aproj: the projection this wave
 // multiplies; RB live row blocks. KT % 4 == 0, KC in {2, 4}.
-template <int K, int NP, int RB, int NM>
+template <int K2, int NP, int RB, int NM>
 __device__ __forceinline__ void kloop(const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* abase, const AS1 _Float16* abase1, int ald, int n,
                                       _Float16* as, int aproj, uint32_t* st, BSlot& bd, f32x8 (&acc)[2][NM / 16], int tid)
 {
@@ -337,10 +339,10 @@ __device__ __forceinline__ void kloop(const AS1 uint32_t* wbase, size_t kstride,
     constexpr int KC = kc_of<NM>(), AW = aw_of<NM>();
     static_assert(KC == 2 || KC == 4, "the 4-k-tile unrolled loop needs KC to divide 4");
     const int lane = tid & 31, col = lane & 15;
-    const LaneDec<K> ld(lane);
+    const LaneDec<K2> ld(lane);
     const int NCH = KT / KC;
     constexpr size_t BUF = (size_t) NP * NMAX * AW;
-    Raw2<K> R[4];
+    Raw2<K2> R[4];
     AChunk<NP, NM, (RB * 16 < NM ? RB * 16 : NM)> A;
     #pragma unroll
     for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lane);
@@ -349,7 +351,7 @@ __device__ __forceinline__ void kloop(const AS1 uint32_t* wbase, size_t kstride,
         R[0].stage(st, lane);
         R[0].load(wbase + (size_t) min(4, KT - 1) * kstride, lane);
         __builtin_amdgcn_wave_barrier();
-        Words<K> w0;
+        Words<K2> w0;
         w0.read(st, ld);
         w0.decode_store(ld, bd, lane);
     }
@@ -366,7 +368,7 @@ __device__ __forceinline__ void kloop(const AS1 uint32_t* wbase, size_t kstride,
             R[(v + 1) & 3].load(wbase + (size_t) min(kt + 5, KT - 1) * kstride, lane);
             const f16x16 b0 = load_b(bd, 0, col), b1 = load_b(bd, 1, col);
             const _Float16* arow = as + (c & 1) * BUF + ((size_t) aproj * NMAX + col) * AW + (v % KC) * 16;
-            Words<K> wn;
+            Words<K2> wn;
             if constexpr (RB <= 4)
             {
                 f16x16 af[RB];
@@ -411,13 +413,13 @@ __device__ __forceinline__ void kloop(const AS1 uint32_t* wbase, size_t kstride,
     }
 }
 
-template <int K, int NP, int NM>
+template <int K2, int NP, int NM>
 __device__ __forceinline__ void kloop_rb(int RB, const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* abase, const AS1 _Float16* abase1, int ald, int n,
                                          _Float16* as, int aproj, uint32_t* st, BSlot& bd, f32x8 (&acc)[2][NM / 16], int tid)
 {
-#define KL(R_) case R_: kloop<K, NP, R_, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); break;
-    if constexpr (NM == 64) { switch (RB) { KL(1) KL(2) KL(3) default: kloop<K, NP, 4, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); } }
-    else { switch (RB) { KL(1) KL(2) KL(3) KL(4) KL(5) KL(6) KL(7) default: kloop<K, NP, 8, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); } }
+#define KL(R_) case R_: kloop<K2, NP, R_, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); break;
+    if constexpr (NM == 64) { switch (RB) { KL(1) KL(2) KL(3) default: kloop<K2, NP, 4, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); } }
+    else { switch (RB) { KL(1) KL(2) KL(3) KL(4) KL(5) KL(6) KL(7) default: kloop<K2, NP, 8, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); } }
 #undef KL
 }
 
@@ -446,17 +448,17 @@ __device__ __forceinline__ f16x16 load_afrag_g(const AS1 _Float16* p)   // 16 ha
     return a;
 }
 
-template <int K, int RB, int NM>
+template <int K2, int RB, int NM>
 __device__ __forceinline__ void kloop_g(const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* arows, int ald, int n,
                                         uint32_t* st, BSlot& bd, f32x8 (&acc)[2][NM / 16], int lane)
 {
     constexpr int D = PF_GAD;
     const int col = lane & 15;
-    const LaneDec<K> ld(lane);
+    const LaneDec<K2> ld(lane);
     uint32_t ao[RB];   // this lane's row of each row block (rows past n repeat row n - 1: their outputs are dropped)
     #pragma unroll
     for (int rb = 0; rb < RB; ++rb) { const int r = rb * 16 + col; ao[rb] = (uint32_t) ((r < n ? r : n - 1) * ald); }
-    Raw2<K> R[4];
+    Raw2<K2> R[4];
     #pragma unroll
     for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lane);
     f16x16 af[D + 1][RB];
@@ -468,7 +470,7 @@ __device__ __forceinline__ void kloop_g(const AS1 uint32_t* wbase, size_t kstrid
         R[0].stage(st, lane);
         R[0].load(wbase + (size_t) min(4, KT - 1) * kstride, lane);
         __builtin_amdgcn_wave_barrier();
-        Words<K> w0;
+        Words<K2> w0;
         w0.read(st, ld);
         w0.decode_store(ld, bd, lane);
     }
@@ -484,7 +486,7 @@ __device__ __forceinline__ void kloop_g(const AS1 uint32_t* wbase, size_t kstrid
             #pragma unroll
             for (int rb = 0; rb < RB; ++rb) af[(v + D) % (D + 1)][rb] = load_afrag_g(arows + ao[rb] + min(kt + D, KT - 1) * 16);
             __builtin_amdgcn_wave_barrier();
-            Words<K> wn;
+            Words<K2> wn;
             wn.read(st, ld);
             #pragma unroll
             for (int rb = 0; rb < RB; ++rb)
@@ -498,17 +500,17 @@ __device__ __forceinline__ void kloop_g(const AS1 uint32_t* wbase, size_t kstrid
     }
 }
 
-template <int K, int NM>
+template <int K2, int NM>
 __device__ __forceinline__ void kloop_grb(int RB, const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* arows, int ald, int n,
                                           uint32_t* st, BSlot& bd, f32x8 (&acc)[2][NM / 16], int lane)
 {
-#define KL(R_) case R_: kloop_g<K, R_, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); break;
-    if constexpr (NM == 64) { switch (RB) { KL(1) KL(2) KL(3) default: kloop_g<K, 4, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); } }
-    else { switch (RB) { KL(1) KL(2) KL(3) KL(4) KL(5) KL(6) KL(7) default: kloop_g<K, 8, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); } }
+#define KL(R_) case R_: kloop_g<K2, R_, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); break;
+    if constexpr (NM == 64) { switch (RB) { KL(1) KL(2) KL(3) default: kloop_g<K2, 4, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); } }
+    else { switch (RB) { KL(1) KL(2) KL(3) KL(4) KL(5) KL(6) KL(7) default: kloop_g<K2, 8, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); } }
 #undef KL
 }
 
-// PF_RAWREG (default on, K <= 5): each lane decodes the 8 consecutive stream values 8 l .. 8 l + 7 of a tile (four
+// PF_RAWREG (default on, K2 <= 10): each lane decodes the 8 consecutive stream values 8 l .. 8 l + 7 of a tile (four
 // pairs: tile format value p at row 2 (l % 4) + (j & 1) + 8 ((j >> 1) & 1), column l / 4 + 8 (j >> 2), l = p / 8,
 // j = p % 8) from the 3 words holding their windows, loaded straight into registers a few k tiles ahead (wave-uniform
 // base + per-lane word offset): no raw-word staging in LDS. The pairs are stored as 4-byte halves into the same B slot
@@ -521,7 +523,7 @@ __device__ __forceinline__ void kloop_grb(int RB, const AS1 uint32_t* wbase, siz
 #endif
 #include "pf_b_words.h"
 
-template <int K, int NP, int RB, int NM, bool JM, bool TwoWords>
+template <int K2, int NP, int RB, int NM, bool JM, bool TwoWords>
 __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* abase, const AS1 _Float16* abase1, int ald, int n,
                                        _Float16* as, int aproj, BSlot& bd, f32x8 (&acc)[2][NM / 16], int tid)
 {
@@ -530,10 +532,10 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
     static_assert(KC == 2 || KC == 4, "the 4-k-tile unrolled loop needs KC to divide 4");
     static_assert(RB <= 4, "kloop3: up to 4 row blocks");
     const int lane = tid & 31, col = lane & 15;
-    const LaneRaw<K> lr(lane);
+    const LaneRaw<K2> lr(lane);
     const int NCH = KT / KC;
     constexpr size_t BUF = (size_t) NP * NMAX * AW;
-    RawReg<K, TwoWords && JM && NP == 2 && NM == 64 && RB >= 3 && K <= 4> R[4];
+    RawReg<K2, TwoWords && (JM ? NP == 2 && NM == 64 && RB >= 3 && K2 <= 8 : K2 == 6)> R[4];
     AChunk<NP, NM, (RB * 16 < NM ? RB * 16 : NM), KC> A;
     #pragma unroll
     for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lr);
@@ -589,17 +591,17 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
     }
 }
 
-template <int K, int RB, int NM>
+template <int K2, int RB, int NM>
 __device__ __forceinline__ void kloop_g3(const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* arows, int ald, int n,
                                          BSlot& bd, f32x8 (&acc)[2][NM / 16], int lane)
 {
     constexpr int D = PF_GAD;
     const int col = lane & 15;
-    const LaneRaw<K> lr(lane);
+    const LaneRaw<K2> lr(lane);
     uint32_t ao[RB];
     #pragma unroll
     for (int rb = 0; rb < RB; ++rb) { const int r = rb * 16 + col; ao[rb] = (uint32_t) ((r < n ? r : n - 1) * ald); }
-    RawReg<K> R[4];
+    RawReg<K2> R[4];
     #pragma unroll
     for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lr);
     f16x16 af[D + 1][RB];
@@ -635,14 +637,14 @@ __device__ __forceinline__ void kloop_g3(const AS1 uint32_t* wbase, size_t kstri
 // 2(w&3), 2(w&3)+1 of the strip for every row of the job. Epilogue per row block: H128 * svh on
 // gate and up, DeepSeek SwiGLU with clamps, routing weight (table form only), down's suh, down's
 // input H128 -> act.
-template <int K, int NM, bool JM = false, bool TwoWords = false>
+template <int K2, int NM, bool JM = false, bool TwoWords = false>
 __device__ void gu_body(const MoeView& a)
 {
-    constexpr int TW = 8 * K, NMAX = NM, RBM = NM / 16;
+    constexpr int TW = 4 * K2, NMAX = NM, RBM = NM / 16;
     constexpr int AS_B = PF_GA_GU ? 0 : 2 * 2 * NMAX * (JM ? 40 : aw_of<NM>()) * 2, CZ_B = 2 * 16 * CZW * 4;
     __shared__ __attribute__((aligned(16))) unsigned char smem[AS_B > CZ_B ? AS_B : CZ_B];
     __shared__ __attribute__((aligned(16))) BSlot bds[8];
-    __shared__ __attribute__((aligned(16))) uint32_t sts[JM && PF_RAWREG ? 1 : 8][JM && PF_RAWREG ? 1 : Raw2<K>::ST_W];
+    __shared__ __attribute__((aligned(16))) uint32_t sts[JM && PF_RAWREG ? 1 : 8][JM && PF_RAWREG ? 1 : Raw2<K2>::ST_W];
     __shared__ int s_asg[NMAX];
     float (*cz)[16][CZW] = reinterpret_cast<float (*)[16][CZW]>(smem);   // [proj][row][col]
 
@@ -651,7 +653,7 @@ __device__ void gu_body(const MoeView& a)
     const int job = (int) blockIdx.x / strips, strip = (int) blockIdx.x % strips;
     const Job jb = load_job(a, job);
     if (jb.n == 0) return;
-    if (a.k2g && gp<const int>(a.k2g)[jb.e] != 2 * K) return;   // another launch's bits
+    if (a.k2g && gp<const int>(a.k2g)[jb.e] != K2) return;   // another launch's bits
     const int n = jb.n, RB = (n + 15) >> 4;
     const Ex ep = expert(a, jb.e);
     if (tid < NMAX) s_asg[tid] = tid < n ? gp<const int>(a.order)[jb.first + tid] : -1;
@@ -666,20 +668,20 @@ __device__ void gu_body(const MoeView& a)
     for (int t = 0; t < 2; ++t)
         #pragma unroll
         for (int rb = 0; rb < RBM; ++rb) acc[t][rb] = (f32x8) {0, 0, 0, 0, 0, 0, 0, 0};
-    if constexpr (PF_RAWREG && K <= 5 && NM == 64 && !PF_GA_GU)
+    if constexpr (PF_RAWREG && K2 <= 10 && NM == 64 && !PF_GA_GU)
     {
         switch (RB)
         {
-            case 1: kloop3<K, 2, 1, NM, JM, TwoWords>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
-            case 2: kloop3<K, 2, 2, NM, JM, TwoWords>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
-            case 3: kloop3<K, 2, 3, NM, JM, TwoWords>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
-            default: kloop3<K, 2, 4, NM, JM, TwoWords>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid);
+            case 1: kloop3<K2, 2, 1, NM, JM, TwoWords>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+            case 2: kloop3<K2, 2, 2, NM, JM, TwoWords>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+            case 3: kloop3<K2, 2, 3, NM, JM, TwoWords>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+            default: kloop3<K2, 2, 4, NM, JM, TwoWords>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid);
         }
     }
     else if constexpr (PF_GA_GU)
-        kloop_grb<K, NM>(RB, wbase, (size_t) NT * TW, KT, m ? xu : xg, (int) a.xld, n, sts[wave], bds[wave], acc, lane);
+        kloop_grb<K2, NM>(RB, wbase, (size_t) NT * TW, KT, m ? xu : xg, (int) a.xld, n, sts[wave], bds[wave], acc, lane);
     else
-        kloop_rb<K, 2, NM>(RB, wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, sts[wave], bds[wave], acc, tid);
+        kloop_rb<K2, 2, NM>(RB, wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, sts[wave], bds[wave], acc, tid);
     if constexpr (PF_GA_GU) lds_barrier();   // the epilogue's first LDS writes follow every wave's s_asg read
 
     // Epilogue, one row block at a time through LDS (aliases the A buffers; kloop ends on a barrier)
@@ -728,15 +730,15 @@ __device__ void gu_body(const MoeView& a)
 // Down: block = (job, pair of 128-column strips of H). Wave w owns column tiles 2w, 2w+1 of the
 // pair (strip pair*2 + w/4). A = act rows of the job (sorted positions). Epilogue: H128 * svh into
 // ypart[assignment] (fp32).
-template <int K, int NM, bool JM = false>
+template <int K2, int NM, bool JM = false>
 __device__ void down_body(const MoeView& a)
 {
-    constexpr int TW = 8 * K, NMAX = NM, RBM = NM / 16;
+    constexpr int TW = 4 * K2, NMAX = NM, RBM = NM / 16;
     constexpr bool GA = PF_GA_DOWN && NM == 64;   // 128-row jobs keep the LDS staging (global A spills there)
     constexpr int AS_B = GA ? 0 : 2 * NMAX * aw_of<NM>() * 2, CZ_B = 16 * 2 * CZW * 4;
     __shared__ __attribute__((aligned(16))) unsigned char smem[AS_B > CZ_B ? AS_B : CZ_B];
     __shared__ __attribute__((aligned(16))) BSlot bds[8];
-    __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K>::ST_W];
+    __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K2>::ST_W];
     __shared__ int s_asg[NMAX];
     float (*cz)[2][CZW] = reinterpret_cast<float (*)[2][CZW]>(smem);   // [row][strip][col]
 
@@ -745,7 +747,7 @@ __device__ void down_body(const MoeView& a)
     const int job = (int) blockIdx.x / pairs, sp = (int) blockIdx.x % pairs;
     const Job jb = load_job(a, job);
     if (jb.n == 0) return;
-    if (a.k2d && gp<const int>(a.k2d)[jb.e] != 2 * K) return;   // another launch's bits
+    if (a.k2d && gp<const int>(a.k2d)[jb.e] != K2) return;   // another launch's bits
     const int n = jb.n, RB = (n + 15) >> 4;
     const Ex ep = expert(a, jb.e);
     if (tid < NMAX) s_asg[tid] = tid < n ? gp<const int>(a.order)[jb.first + tid] : -1;
@@ -758,20 +760,20 @@ __device__ void down_body(const MoeView& a)
     for (int t = 0; t < 2; ++t)
         #pragma unroll
         for (int rb = 0; rb < RBM; ++rb) acc[t][rb] = (f32x8) {0, 0, 0, 0, 0, 0, 0, 0};
-    if constexpr (GA && PF_RAWREG_DOWN && K <= 5)
+    if constexpr (GA && PF_RAWREG_DOWN && K2 <= 10)
     {
         switch (RB)
         {
-            case 1: kloop_g3<K, 1, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
-            case 2: kloop_g3<K, 2, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
-            case 3: kloop_g3<K, 3, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
-            default: kloop_g3<K, 4, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane);
+            case 1: kloop_g3<K2, 1, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
+            case 2: kloop_g3<K2, 2, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
+            case 3: kloop_g3<K2, 3, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
+            default: kloop_g3<K2, 4, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane);
         }
     }
     else if constexpr (GA)
-        kloop_grb<K, NM>(RB, wbase, (size_t) NT * TW, KT, act, (int) a.I, n, sts[wave], bds[wave], acc, lane);
+        kloop_grb<K2, NM>(RB, wbase, (size_t) NT * TW, KT, act, (int) a.I, n, sts[wave], bds[wave], acc, lane);
     else
-        kloop_rb<K, 1, NM>(RB, wbase, (size_t) NT * TW, KT, act, act, (int) a.I, n, reinterpret_cast<_Float16*>(smem), 0, sts[wave], bds[wave], acc, tid);
+        kloop_rb<K2, 1, NM>(RB, wbase, (size_t) NT * TW, KT, act, act, (int) a.I, n, reinterpret_cast<_Float16*>(smem), 0, sts[wave], bds[wave], acc, tid);
     if constexpr (GA) lds_barrier();
 
     const AS1 _Float16* dsv = gp<const _Float16>(ep.dv) + sp * 256;
@@ -1014,35 +1016,37 @@ __device__ void combine_body(const MoeView& a)
 
 #ifdef TF_JM_GU_B2
 // Alternative object only; no registration or kit identity changes at runtime.
-#define GU_B2(K, K2) \
-    extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_jm_gu_b2_v1_k##K2(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K, 64, true, true>(view_of(a)); }
-GU_B2(2, 4)
-GU_B2(3, 6)
-GU_B2(4, 8)
+#define GU_B2(K2) \
+    extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_jm_gu_b2_v1_k##K2(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K2, 64, true, true>(view_of(a)); }
+GU_B2(4)
+GU_B2(6)
+GU_B2(8)
 #else
 // ---- the kit's entries (abi.h tf_ds_exl3_pf_args; registry.json exl3.pf_experts.*: gu / down by {k2, cb, nm}) ----
 extern "C" __global__ __launch_bounds__(1024) void tf_ds_exl3_pf_experts_count(tf_ds_exl3_pf_args a) { pfmoe::count_body(view_of(a), (int) a.nmax); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_place(tf_ds_exl3_pf_args a) { pfmoe::place_body(view_of(a), (int) a.nmax); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot(tf_ds_exl3_pf_args a) { pfmoe::rot_body(view_of(a)); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine(tf_ds_exl3_pf_args a) { pfmoe::combine_body(view_of(a)); }
-#define PF_EXPERTS_ENTRY(KB, K2B) \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 64>(view_of(a)); } \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64>(view_of(a)); } \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 128>(view_of(a)); } \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128>(view_of(a)); }
-PF_EXPERTS_ENTRY(2, 4)
-PF_EXPERTS_ENTRY(3, 6)
-PF_EXPERTS_ENTRY(4, 8)
-PF_EXPERTS_ENTRY(5, 10)
-PF_EXPERTS_ENTRY(6, 12)
+#define PF_EXPERTS_ENTRY(K2B) \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K2B, 64>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 64>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K2B, 128>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 128>(view_of(a)); }
+PF_EXPERTS_ENTRY(4)
+PF_EXPERTS_ENTRY(5)
+PF_EXPERTS_ENTRY(6)
+PF_EXPERTS_ENTRY(8)
+PF_EXPERTS_ENTRY(10)
+PF_EXPERTS_ENTRY(12)
+extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu64_k6_tw(tf_ds_exl3_pf_args a) { pfmoe::gu_body<6, 64, false, true>(view_of(a)); }
 
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot_jobs(tf_ds_exl3_pf_args a) { pfmoe::rot_jobs_body(view_of(a)); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_jm_combine(tf_ds_exl3_pf_args a) { pfmoe::combine_body<true>(view_of(a)); }
-#define PF_EXPERTS_ENTRY_OCC2(KB, K2B) \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_jm_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 64, true>(view_of(a)); } \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_jm_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, true>(view_of(a)); }
-PF_EXPERTS_ENTRY_OCC2(2, 4)
-PF_EXPERTS_ENTRY_OCC2(3, 6)
-PF_EXPERTS_ENTRY_OCC2(4, 8)
-PF_EXPERTS_ENTRY_OCC2(5, 10)
+#define PF_EXPERTS_ENTRY_OCC2(K2B) \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_jm_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K2B, 64, true>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_jm_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 64, true>(view_of(a)); }
+PF_EXPERTS_ENTRY_OCC2(4)
+PF_EXPERTS_ENTRY_OCC2(6)
+PF_EXPERTS_ENTRY_OCC2(8)
+PF_EXPERTS_ENTRY_OCC2(10)
 #endif

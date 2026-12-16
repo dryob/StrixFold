@@ -19,9 +19,9 @@ const span_piece = 64 << 20;
 /// An EXL3 linear in the strips layout: words int32 [N/128, K/16, 8, 8 * bits], fp16 suh [K] and svh [N].
 /// plan_n: the N its decode plan is made for, when not n: a 2D node's column part of a TP2 slice keeps that slice's
 /// plan (linear.py pinned plans), so its columns sum in the slice's K order.
-/// dense: a projection the checkpoint stores as a bf16 weight [N, K] (a fine-tuned pack's wo_b and shared
-/// w2; checkpoint.zig part "dense"): its rows on the device, words / suh / svh / k2 zero; dense.zig runs it.
-pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0 };
+/// dense: a projection the checkpoint stores as a BF16 or native F16 (fp16 = true) weight [N, K] (see
+/// checkpoint.zig part "dense"): its rows on the device, words / suh / svh / k2 zero; dense.zig runs it.
+pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0, fp16: bool = false };
 
 /// A block's shared expert run alone (its w2 dense, or EXL3 with an edit of its output: not in the grouped experts'
 /// table): gate and up EXL3 by output columns as the table's entries are split, down by input rows.
@@ -357,25 +357,43 @@ const Loader = struct {
         };
     }
 
-    /// A dense projection's slice (plan.zig Builder.dense: `prefix|cols|rows|dense`, bf16 [N, K]) as it is.
-    fn dense(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
+    // Mia retains EXL3 on some blocks; prefer it when both representations exist, as denseOf does.
+    fn projection(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, k: usize, n: usize) !Linear {
         var kb: [256]u8 = undefined;
-        var nb: [256]u8 = undefined;
+        if (L.has(try plan.partKey(&kb, prefix, cols, rows, "tr"))) return L.linear(prefix, cols, rows);
         const key = try plan.partKey(&kb, prefix, cols, rows, "dense");
+        const layout = try L.denseLayout(key, .f16);
+        if (layout.k != k or layout.n != n) return error.UnexpectedTensor;
+        return L.uploadDense(prefix, key, layout);
+    }
+
+    fn denseLayout(L: *const Loader, key: []const u8, dtype: rank_cache.DType) !Linear {
         const nk: [2]usize = switch (L.src) {
             .cache => |c| blk: {
                 const e = c.index.get(key) orelse return error.MissingEntry;
-                if (e.rank != 2 or e.dtype != .bf16) return error.UnexpectedTensor;
+                if (e.rank != 2 or e.dtype != dtype) return error.UnexpectedTensor;
                 break :blk .{ e.shape[0], e.shape[1] };
             },
             .shards => |sh| blk: {
-                const d = try checkpoint.describe(sh, key);
-                if (d.rank != 2 or d.dtype != .bf16) return error.UnexpectedTensor;
-                break :blk .{ d.shape[0], d.shape[1] };
+                const e = try checkpoint.describe(sh, key);
+                if (e.rank != 2 or e.dtype != dtype) return error.UnexpectedTensor;
+                break :blk .{ e.shape[0], e.shape[1] };
             },
         };
-        const ptr = try L.upload(try std.fmt.bufPrint(&nb, "{s}.dense", .{prefix}), try L.entry(key));
-        return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .dense = ptr };
+        return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .fp16 = dtype == .f16 };
+    }
+
+    fn dense(L: *Loader, dtype: rank_cache.DType, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
+        var kb: [256]u8 = undefined;
+        const key = try plan.partKey(&kb, prefix, cols, rows, "dense");
+        return L.uploadDense(prefix, key, try L.denseLayout(key, dtype));
+    }
+
+    fn uploadDense(L: *Loader, prefix: []const u8, key: []const u8, layout: Linear) !Linear {
+        var nb: [256]u8 = undefined;
+        var result = layout;
+        result.dense = try L.upload(try std.fmt.bufPrint(&nb, "{s}.dense", .{prefix}), try L.entry(key));
+        return result;
     }
 
     /// A trellis entry's [kt, nt, w16].
@@ -588,7 +606,7 @@ const Loader = struct {
             const wp = try std.fmt.bufPrint(&nb, "{s}.attn.wo_b", .{p});
             var kb: [256]u8 = undefined;
             lay.wo_b = if (L.has(try plan.partKey(&kb, wp, s.woBCols(c), s.range(gl * c.o_lora), "dense")))
-                try L.dense(wp, s.woBCols(c), s.range(gl * c.o_lora))
+                try L.dense(.bf16, wp, s.woBCols(c), s.range(gl * c.o_lora))
             else
                 try L.linear(wp, s.woBCols(c), s.range(gl * c.o_lora));
             // an edit applies to the EXL3 weights it was made from, never to a dense pack's
@@ -601,9 +619,9 @@ const Loader = struct {
             lay.wo_b.plan_n = @intCast(c.hidden);
         }
         if (c.kv_sources.has(i)) {
-            lay.comp_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null);
+            lay.comp_wkv = try L.projection(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null, c.hidden, c.head_dim);
             lay.comp_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.norm.weight", .{p}), null);
-            if (c.ratios[i] > 1) lay.comp_wgate = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p}), null, null);
+            if (c.ratios[i] > 1) lay.comp_wgate = try L.projection(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p}), null, null, c.hidden, c.head_dim);
         }
         if (c.index_sources.has(i)) {
             lay.idx_wq_b = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wq_b", .{p}), null, null);
@@ -619,7 +637,7 @@ const Loader = struct {
             }
             lay.idx_proj_h = try L.upload(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.weights_proj_h", .{p}), L.aux.items);
             if (c.kv_sources.has(i)) {
-                lay.idx_wk = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk", .{p}), null, null);
+                lay.idx_wk = try L.projection(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
                 lay.idx_k_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.k_norm.weight", .{p}), null);
             }
         }
@@ -646,7 +664,7 @@ const Loader = struct {
                 .w1 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w1", .{p}), xp.gu, null),
                 .w3 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w3", .{p}), xp.gu, null),
                 .w2 = if (dense_w2)
-                    try L.dense(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half)
+                    try L.dense(.bf16, try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half)
                 else
                     try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half),
                 .edit = w2_edit,
@@ -654,7 +672,7 @@ const Loader = struct {
             if (shared_alone) lay.shared = sh else lay.loop_shared = sh;
         }
         if (c.engram_layers.has(i)) {
-            lay.engram_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
+            lay.engram_wkv = try L.projection(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), s.engramRows(c), if (s.engramCols(c)) |r| r[1] - r[0] else (c.hc + 1) * c.hidden);
             if (s.pair != null) lay.engram_wkv.?.plan_n = @intCast((c.hc + 1) * c.hidden);
             var kb: [256]u8 = undefined;
             const q = try L.gpa.dupe(u8, try L.entry(try plan.plainKey(&kb, try std.fmt.bufPrint(&nb, "{s}.engram.q_weight", .{p}), .f32)));
@@ -740,6 +758,8 @@ test "rank cache span: entries read whole come back byte for byte, the rest one 
         .{ .key = "middle", .dtype = "uint8", .shape = &.{70001}, .fill = 3 },
         .{ .key = "last", .dtype = "uint8", .shape = &.{4096}, .fill = 4 },
         .{ .key = "after", .dtype = "uint8", .shape = &.{9000}, .fill = 5 },
+        .{ .key = "mia", .dtype = "float16", .shape = &.{ 2, 4 }, .fill = 6 },
+        .{ .key = "legacy", .dtype = "bfloat16", .shape = &.{ 2, 4 }, .fill = 7 },
     });
     var ix = try rank_cache.open(std.testing.allocator, io, tmp.dir, name);
     defer ix.deinit();
@@ -748,6 +768,11 @@ test "rank cache span: entries read whole come back byte for byte, the rest one 
     var L: Loader = .{ .gpa = std.testing.allocator, .d = undefined, .src = .{ .cache = .{ .file = file, .index = &ix, .io = io } }, .w = undefined };
     defer L.deinit();
 
+    const mia = try L.denseLayout("mia", .f16);
+    try std.testing.expect(mia.fp16 and mia.k == 4 and mia.n == 2 and mia.k2 == 0);
+    try std.testing.expect(!(try L.denseLayout("legacy", .bf16)).fp16);
+    try std.testing.expectError(error.UnexpectedTensor, L.denseLayout("legacy", .f16));
+    try std.testing.expectError(error.UnexpectedTensor, L.denseLayout("first", .f16));
     const first = ix.get("first").?;
     const last = ix.get("last").?;
     L.beginSpan(first.offset, last.offset + last.bytes);

@@ -177,13 +177,17 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
 
     def plain(name, dtype=None):
         nonlocal offset
-        t = tensors.get(name)
+        # 1214 layout study only; no effect on checkpoint authentication.
+        alias = {'mtp.2.markov_head.embed.weight': 'mtp.2.markov_head.markov_w1.weight',
+                 'mtp.2.markov_head.head.weight': 'mtp.2.markov_head.markov_w2.weight'}
+        t = tensors.get(name, tensors.get(alias.get(name)))
         if t is None:
             raise InputError(f"rank {rank} needs missing tensor {name}")
         out_dtype = dtype or t["dtype"]
         if out_dtype not in RANK_DTYPES:
             raise InputError(f"unsupported rank dtype {out_dtype}: {name}")
-        if out_dtype != t["dtype"] and (t["dtype"], out_dtype) != ("F16", "F32"):
+        widen = name.endswith((".engram.k_weight", ".engram.q_weight")) and t["dtype"] == "BF16" and out_dtype == "F32"
+        if not widen and out_dtype != t["dtype"] and (t["dtype"], out_dtype) != ("F16", "F32"):
             raise InputError(f"pinned loader does not support {t['dtype']} -> {out_dtype}: {name}")
         key = name + "|" + ("torch." + RANK_DTYPES[dtype] if dtype else "None")
         size = math.prod(t["shape"]) * DTYPE_BYTES[out_dtype]
@@ -193,6 +197,18 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
     def exl3(prefix, cols=None, rows=None, k=None, n=None):
         nonlocal offset
         source = tensors.get(prefix + ".trellis")
+        if source is None and prefix.endswith((".engram.wkv", ".attn.compressor.wkv", ".attn.compressor.wgate", ".attn.indexer.wk")):
+            t = tensors.get(prefix + ".weight")
+            if not t or t["dtype"] != "F16" or len(t["shape"]) != 2 or cols is not None:
+                raise InputError(f"bad dense projection {prefix}")
+            height, width = t["shape"]
+            lo, hi = rows or (0, width)
+            if not 0 <= lo < hi <= width or (k and k != hi-lo) or (n and n != height):
+                raise InputError(f"dense slice mismatch {prefix}")
+            size = height * (hi-lo) * 2
+            entries.append([f"{prefix}|None|{rows}|dense", "float16", [height, hi-lo], offset, size])
+            offset += size
+            return
         if source is None:
             raise InputError(f"rank {rank} needs missing trellis {prefix}")
         shape = source["shape"]

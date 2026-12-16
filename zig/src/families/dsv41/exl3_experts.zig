@@ -204,6 +204,10 @@ pub const PfPlan = struct {
 /// weights.Experts.k2_masks) or the shapes are not (a 2D node's halves stay on exl3_experts2d).
 pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) ?PfPlan {
     const masks = ex.k2_masks orelse return null;
+    // Only widths instantiated by exl3_pf.hip. The loader gates K2=5;
+    // prompt checks the actual bindings before launching any part of the plan.
+    const fixed: u32 = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12);
+    if ((masks[0] | masks[1]) & (1 << 5) != 0 and (masks[0] | masks[1]) & ~fixed != 0) return null;
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = ex.count;
@@ -239,13 +243,18 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
     return plan;
 }
 
+fn pfSupports(pf: *const Pf, plan: PfPlan) bool {
+    for (plan.k2_gu[0..plan.n_gu]) |k2| if (pf.gu[plan.nm][k2] == null) return false;
+    for (plan.k2_d[0..plan.n_d]) |k2| if (pf.down[plan.nm][k2] == null) return false;
+    return true;
+}
+
 /// pfPlan's launches on `s` (blocks of 1,024 threads for count, 256 for the others).
 pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     const i: usize = plan.args.i;
     const d: usize = plan.args.d;
     const mj: usize = plan.args.maxjobs;
-    for (plan.k2_gu[0..plan.n_gu]) |k2| _ = pf.gu[plan.nm][k2] orelse return error.MissingKernel;
-    for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down[plan.nm][k2] orelse return error.MissingKernel;
+    if (!pfSupports(pf, plan)) return error.MissingKernel;
     try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
     try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
     if (pf.rot_jobs) |rj| {
@@ -342,7 +351,10 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch
     const e: usize = ex.count;
     const slots = sc.slots;
     if (r < exact_rows or r > sc.rows) return error.NotAPromptChunk;
-    if (k.pf) |*pf| if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
+    if (k.pf) |*pf| if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| {
+        const mia_k5 = (ex.k2_masks.?[0] | ex.k2_masks.?[1]) & (1 << 5) != 0;
+        if (!mia_k5 or pfSupports(pf, plan)) return promptPf(pf, s, plan);
+    };
     if (slots > 32 or i % 128 != 0 or d % 128 != 0) return error.UnsupportedShape;
     const cgu = try config(d, i, true);
     const cd = try config(i, d, false);
@@ -657,6 +669,24 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
     const sz = Scratch.sizes(2048, 7, 5120, 1152, 385);
     try std.testing.expect(sz[12] >= 12 * plan.args.maxjobs and sz[13] == 8 * 1025 and sz[11] == 4 * 14336);
     try std.testing.expect(sz[3] >= 4 * 2048 * 7 * 5120);
+    // Mia 1214: mixed 2.5-bit routed and integer shared experts.
+    ex.k2_masks = .{ 1 << 5 | 1 << 8, 1 << 5 | 1 << 10 };
+    for ([_]usize{ 2048, 4096 }) |rows| {
+        const mixed = pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, rows, 10) orelse return error.TestUnexpectedResult;
+        var kit: Pf = .{ .count = undefined, .place = undefined, .rot = undefined, .combine = undefined };
+        kit.gu[mixed.nm][8] = @as(gpu.Function, undefined);
+        kit.down[mixed.nm][10] = @as(gpu.Function, undefined);
+        try std.testing.expect(!pfSupports(&kit, mixed));
+        kit.gu[mixed.nm][5] = @as(gpu.Function, undefined);
+        try std.testing.expect(!pfSupports(&kit, mixed));
+        kit.down[mixed.nm][5] = @as(gpu.Function, undefined);
+        try std.testing.expect(pfSupports(&kit, mixed));
+        try std.testing.expectEqualSlices(u32, &.{ 5, 8 }, mixed.k2_gu[0..mixed.n_gu]);
+        try std.testing.expectEqualSlices(u32, &.{ 5, 10 }, mixed.k2_d[0..mixed.n_d]);
+    }
+    ex.k2_masks = .{ 1 << 5, 1 << 7 };
+    try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);
+    ex.k2_masks = .{ 1 << 6 | 1 << 8, 1 << 6 | 1 << 10 };
     // a 2D node's halves stay on exl3_experts2d
     ex.width = 640;
     try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);

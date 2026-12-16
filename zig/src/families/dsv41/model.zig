@@ -67,6 +67,10 @@ pub var inline_keep = false;
 // allocation unit remain 2048 rows; preRead and both peers use chunkLen.
 var exec_rows: usize = chunk_rows;
 
+pub fn hasWideExecution() bool {
+    return exec_rows != chunk_rows;
+}
+
 test "wide ZIP preserves grid and fine saves with off-grid starts" {
     const old = inline_keep;
     const saved = keep_grain;
@@ -778,12 +782,18 @@ pub const Model = struct {
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
         // TF_DS_HEAD_ARGMAX needs the kit's glue.argmax_half and glue.head_merge (a kit without them refuses it here)
         if (m.head_argmax != .off and (m.ops.argmax_half == null or m.ops.head_merge == null)) return error.NoHeadArgmaxKernel;
-        // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2) needs dense.hip's kernels: refused
+        // A checkpoint with any dense projection needs dense.hip's kernels: refused
         // here, not at its first round (a CUDA build has none)
-        for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0)) and m.dk == null) {
-            std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
-            return error.MissingKernel;
-        };
+        for (m.w.layers) |lay| {
+            if (dense.required(&lay) and m.dk == null) {
+                std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
+                return error.MissingKernel;
+            }
+            if (dense.requiresFp16(&lay) and m.dk.?.gemv_fp16 == null) {
+                std.log.err("layer {d} has an FP16 projection and the kit has no dense.gemv_fp16", .{lay.idx});
+                return error.MissingKernel;
+            }
+        }
         // an edited projection (TF_DS_EDIT) needs dense.hip's edit too (a kit built before it has none)
         var n_edits: usize = 0;
         for (m.w.layers) |lay| {

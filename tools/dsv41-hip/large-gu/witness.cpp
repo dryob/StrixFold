@@ -33,15 +33,15 @@ static inline uint32_t __builtin_nontemporal_load(const uint32_t* p){return *p;}
 static inline uint32_t __builtin_amdgcn_alignbit(uint32_t a,uint32_t b,int shift){return uint32_t(((uint64_t(a)<<32)|b)>>(shift&31));}
 // Expose the two pre-MUL1 states instead of their half values. Equality here
 // is stronger than equality after a non-injective codebook lookup.
-template<int K> inline uint32_t dec_pair(uint32_t r){return (r>>16) | ((r<<K)&0xffff0000u);}
+template<int K2> inline uint32_t dec_pair(uint32_t r){return (r>>16) | ((r<<((K2+1)/2))&0xffff0000u);}
 #include "pf_b_words.h"
 constexpr int D=5120,I=1152;
-static_assert(window_end<2>()==48 && window_end<3>()==64 && window_end<4>()==64 && window_end<5>()==80);
+static_assert(window_end<4>()==48 && window_end<6>()==64 && window_end<8>()==64 && window_end<10>()==80);
 
 template<int K,bool Pair>
 static inline void tile(const uint32_t *src,BSlot &out){
     for(int lane=0;lane<32;lane++){
-        LaneRaw<K> lr(lane);RawReg<K,Pair> r;
+        LaneRaw<2*K> lr(lane);RawReg<2*K,Pair> r;
         r.load(src,lr);r.decode_store(lr,out);
     }
 }

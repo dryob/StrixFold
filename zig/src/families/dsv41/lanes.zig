@@ -13,6 +13,7 @@
 //! 1 the primitive's inputs over the ranks' link, and rank 1 (follow) runs the same primitive: both ranks issue the
 //! same kernels and collectives in the same order. The drafted reply is the serial one: every row is drawn with its
 //! stream's key at its own position, whatever the round's composition.
+const tail_step = @import("tail_step.zig");
 const std = @import("std");
 const lanes = @import("lanes");
 const model = @import("model.zig");
@@ -843,6 +844,7 @@ const Fill = struct {
     len: usize,
     replay: usize,
     last_end: usize,
+    local_tail: bool = false,
     keep: usize = 0, // TF_DS_KEEP_GRAIN: the pass's finer keep point (model.keepEnd; the chunk end last_end by default)
     start: usize,
     keyed: bool, // its states are kept: a text prompt, or one with images and the host's key for them
@@ -854,6 +856,10 @@ const Fill = struct {
     away: bool = false, // a cut-in ran since its last chunk: rank 1 hears fill_resume before its next
     gone: bool = false, // released while a cut-in read: it ends when that pass does
     spans: []Span = &.{}, // its image spans past the resume (gpa's; closeFill frees them), set again after a cut-in
+
+    fn rowsAt(f: *const Fill, start: usize) usize {
+        return if (f.local_tail) tail_step.rows(start, f.len, f.last_end) else model.chunkLen(start, f.len, f.replay);
+    }
 
     fn canPipeline(f: *const Fill, at: usize, first: usize, expired: bool) bool {
         if (!expired or at == first) return true;
@@ -875,6 +881,19 @@ const Fill = struct {
             tail.eligible(f.start, f.replay, tail.batch, f.cut, f.s.images.len != 0);
     }
 };
+
+test "LOCAL_SF_TAIL cuts the final full chunk only for a selected fill" {
+    const saved = model.keep_grain;
+    defer model.keep_grain = saved;
+    model.keep_grain = model.chunk_rows;
+    var s: lanes.Stream = undefined;
+    var f: Fill = .{ .s = &s, .slot = 0, .base = 0, .len = 32535, .replay = 32407, .last_end = 32256, .start = 0, .keyed = true };
+    try std.testing.expectEqual(model.chunkLen(30720, f.len, f.replay), f.rowsAt(30720));
+    f.local_tail = true;
+    try std.testing.expectEqual(2048, f.rowsAt(28672));
+    try std.testing.expectEqual(1536, f.rowsAt(30720));
+    try std.testing.expectEqual(279, f.rowsAt(f.last_end));
+}
 
 test "co-tenant lease yields both ranks without touching the breaker or a pending tail" {
     const io = std.testing.io;
@@ -1459,12 +1478,13 @@ pub const Lanes = struct {
         }
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
-        const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
+        const stride = if (keyed and s.reuse.hook != null and spans.items.len == 0) self.tailStride() else model.chunk_rows;
+        const last_end = tail_step.end(@min(replay, len - 1), stride);
         // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream)
         if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
-        self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .keep = model.keepEnd(len, replay), .start = start, .keyed = keyed, .cut = cut, .spans = own };
+        self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .local_tail = stride < model.chunk_rows, .keep = model.keepEnd(len, replay), .start = start, .keyed = keyed, .cut = cut, .spans = own };
     }
 
     /// A reply with a structure draws within its grammar.
@@ -1686,7 +1706,7 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = model.chunkLen(f.start, f.len, f.replay);
+        const n = f.rowsAt(f.start);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         self.m.fill_loop = self.m.loop != null and f.s.wantsLoop();
         if (try self.begin(.fill_chunk)) {
@@ -2068,12 +2088,24 @@ pub const Lanes = struct {
         return true;
     }
 
+    fn tailStride(self: *const Lanes) usize {
+        const opt = std.mem.span(std.c.getenv("LOCAL_SF_TAIL") orelse return model.chunk_rows);
+        // Preserve the separate P14, wide-execution, fine-keep and disk grids.
+        if (self.disk != null or self.m.tail.enabled or model.hasWideExecution() or
+            model.keep_grain != model.chunk_rows or model.chunk_rows != 2048) return model.chunk_rows;
+        return tail_step.parse(opt);
+    }
+
+    fn snapshotGrain(self: *const Lanes) usize {
+        return @min(model.keep_grain, self.tailStride());
+    }
+
     /// Why a kept state does not restore for `len` tokens (null: live, not stale, at a chunk end before the replay).
     fn refusal(self: *const Lanes, sn: *const Snap, len: usize) ?Refusal {
         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return .dropped;
         if (sn.stale) return .stale;
         if (sn.at == 0 or sn.at >= len) return .short;
-        if (sn.at % model.keep_grain != 0) return .off_chunk;
+        if (sn.at % self.snapshotGrain() != 0) return .off_chunk;
         if (sn.at > len -| self.m.cfg.window) return .near_end;
         return null;
     }
@@ -2233,7 +2265,7 @@ pub const Lanes = struct {
         const self = of(ptr);
         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
-        if (at == 0 or at % model.keep_grain != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+        if (at == 0 or at % self.snapshotGrain() != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);

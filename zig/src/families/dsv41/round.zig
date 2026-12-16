@@ -677,7 +677,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const ring = rings[li];
     const ring_rows = c.window + ring_extra;
     const pos = rd.pos;
-    // attn_in: wq_a, wkv and (a kv source of a compressed layer) the compressor's, one group
+    // attn_in: grouped runs native compressor weights separately, keeping the EXL3 linears together
     const has_comp = ratio != 0 and lay.comp_wkv != null;
     const ck_dt: exl3_linear.DType = if (ratio == 1) .bf16 else .f32;
     {
@@ -899,7 +899,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         try rd.mark(e, .a_woa);
         try rd.mark(e, .a_x);
         if (lay.wo_b.dense != 0) {
-            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, .f32);
         } else {
             var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = rd.u, .ldx = @intCast(uw), .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
             try exl3_linear.rotMany(e.lin, e.s, &cb_call, R, true);
@@ -924,7 +924,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
         try rd.mark(e, .a_x);
         if (dense_wo_b) {
-            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, .f32);
         } else {
             var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
             try prompt.groupedRotatedVerify(e, ch, R, &cb_call);
@@ -1033,7 +1033,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize
     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
 }
 
-/// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 weight.
+/// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 or fp16 weight.
 fn linearBytes(l: weights.Linear) [2]u64 {
     if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * 2 };
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };

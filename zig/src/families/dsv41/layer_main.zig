@@ -638,6 +638,7 @@ pub fn main(init: std.process.Init) !u8 {
     const aux_which: dsv41.tri_aux.Which = if (gpu.backend == .hip) try dsv41.tri_aux.Which.fromEnv() else .triton;
     var aux_name: [32]u8 = undefined;
     var aux: dsv41.tri_aux.Aux = .{};
+    var dk: ?dsv41.dense.Kernels = null;
     // the rounds' mixes without the side work (TF_DS_HC_INLINE or --hc-inline, as the server: Round.useSide refuses it)
     dsv41.tri_hc.inline_mix = try dsv41.tri_hc.inlineSetting(hc_inline);
 
@@ -715,6 +716,11 @@ pub fn main(init: std.process.Init) !u8 {
         lg = try dsv41.hip_load.exl3Linear(kit);
         exk = try dsv41.hip_load.exl3Experts(kit);
         try dsv41.hip_load.coverage(&w, &pf, &lg, &exk);
+        dk = try dsv41.hip_load.dense(kit);
+        for (w.layers) |*lay| {
+            if (dsv41.dense.required(lay) and dk == null) return error.MissingKernel;
+            if (dsv41.dense.requiresFp16(lay) and dk.?.gemv_fp16 == null) return error.MissingKernel;
+        }
         aux = try dsv41.hip_load.aux(kit, aux_which);
         try w_out.print("{{\"rank\": {d}, \"aux\": \"{s}\"}}\n", .{ rank, aux_which.name(&aux_name) });
         try w_out.flush();
@@ -790,7 +796,7 @@ pub fn main(init: std.process.Init) !u8 {
     // HIP: host bytes reach the device through a pinned staging ring (prompt.upload)
     var staging: ?gpu.Staging = if (gpu.backend == .hip) try gpu.Staging.init(&driver, 4 << 20) else null;
     defer if (staging) |*x| x.deinit();
-    var eng: prompt.Engine = .{ .d = &driver, .s = stream, .t = .{ .set = &set, .stream = stream, .aux = if (gpu.backend == .hip) &aux else null }, .blas = undefined, .comm = &coll_, .pf = &pf, .lin = &lg, .ex = &exk, .ops = &ops, .exact = &ex, .c = &cfg, .w = &w, .world = sp.world, .plain = rope, .compressed = rope_c, .two = if (gpu.features.world4) (if (two) |*t| t else null) else null, .staging = if (staging) |*x| x else null };
+    var eng: prompt.Engine = .{ .d = &driver, .s = stream, .t = .{ .set = &set, .stream = stream, .aux = if (gpu.backend == .hip) &aux else null }, .blas = undefined, .comm = &coll_, .pf = &pf, .lin = &lg, .dk = if (dk) |*k| k else null, .ex = &exk, .ops = &ops, .exact = &ex, .c = &cfg, .w = &w, .world = sp.world, .plain = rope, .compressed = rope_c, .two = if (gpu.features.world4) (if (two) |*t| t else null) else null, .staging = if (staging) |*x| x else null };
     // TP2 with --rdma: the decode gathers over the RDMA ring (the served lane's), their bytes checked as NCCL's were
     var tp2_mod: ?gpu.Module = null;
     defer if (tp2_mod) |*mm| mm.unload();

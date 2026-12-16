@@ -965,7 +965,7 @@ pub const State = struct {
             try e.ops.swigluLimit(e.s, st.sh_g, st.sh_u, st.sh_act, m * inter, e.c.swiglu_limit);
             if (sh.w2.dense != 0) {
                 if (is_decode) {
-                    try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, sh.w2, st.sh_act, inter, d_out, d, m, false);
+                    try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, sh.w2, st.sh_act, inter, d_out, d, m, .f32);
                 } else {
                     try dense.gemm(e.blas, sh.w2, st.sh_act, inter, d_out, d, m, false);
                 }
