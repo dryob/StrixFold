@@ -155,6 +155,7 @@ const GuardCase = struct {
     drafts: bool = true,
     think_budget: u32 = 0,
     loop_guard: bool = true,
+    loop_novelty: ?sm.LoopNovelty = null,
     think_open: ?bool = null,
     cycle_after: usize = 70,
     pattern: []const u32 = &.{ 11, 12, 13 },
@@ -183,7 +184,7 @@ fn runGuard(cases: []const GuardCase, step_limit: usize) ![]GuardOut {
     defer gpa.free(proposers);
     for (cases, streams, proposers) |item, *s, *p| {
         p.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
-        s.* = try sm.Stream.init(gpa, .{ .id = "guard", .prompt = item.prompt, .max_new = item.max_new, .eos = &.{96}, .drafts = item.drafts, .proposer = p.proposer(), .think_budget = item.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .think_open = item.think_open, .loop_guard = item.loop_guard });
+        s.* = try sm.Stream.init(gpa, .{ .id = "guard", .prompt = item.prompt, .max_new = item.max_new, .eos = &.{96}, .drafts = item.drafts, .proposer = p.proposer(), .think_budget = item.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .think_open = item.think_open, .loop_guard = item.loop_guard, .loop_novelty = item.loop_novelty });
     }
     defer for (streams, proposers) |*s, *p| {
         s.deinit(gpa);
@@ -468,6 +469,46 @@ test "the loop guard matches drafted and plain, reports its period, and answers 
     const off = try runGuard(&.{.{ .prompt = &p2, .loop_guard = false, .think_open = true }}, 5000);
     defer freeGuard(off);
     try std.testing.expect(off[0].finished and off[0].reason == .length and off[0].emitted.len == 400);
+}
+
+test "the novelty loop guard closes aperiodic paraphrases but not fresh reasoning" {
+    const Word = enum(u32) { wait = 100, maybe, the, bug, is, in, this, function, hang, on, perhaps, error_word, comes, from, dispatch };
+    // Each synthetic token stands for a word. Thue-Morse chooses between two paraphrases
+    // without a short exact period: "Wait, maybe the bug is in this function" /
+    // "Hang on, perhaps the error comes from dispatch".
+    const phrases = [2][8]Word{
+        .{ .wait, .maybe, .the, .bug, .is, .in, .this, .function },
+        .{ .hang, .on, .perhaps, .the, .error_word, .comes, .from, .dispatch },
+    };
+    var loop: [1024]u32 = undefined;
+    var fresh: [1024]u32 = undefined;
+    for (0..128) |i| {
+        const phrase = phrases[@popCount(i) % 2];
+        for (phrase, 0..) |word, j| {
+            loop[i * 8 + j] = @backingInt(word);
+            fresh[i * 8 + j] = if (j == 7) @intCast(1000 + i) else @backingInt(word);
+        }
+    }
+    const prefix_len = 704; // 64 tokens to learn the vocabulary, then ten low-novelty windows
+    for ([_]bool{ false, true }) |drafts| {
+        const guarded = try runGuard(&.{.{ .prompt = &p2, .cycle_after = 0, .max_new = loop.len, .pattern = &loop, .loop_novelty = .{}, .drafts = drafts }}, 5000);
+        defer freeGuard(guarded);
+        try std.testing.expectEqual(sm.Reason.stop, guarded[0].reason);
+        try std.testing.expectEqual(@as(?u32, null), guarded[0].period);
+        try std.testing.expectEqualSlices(u32, loop[0..prefix_len], guarded[0].emitted[0..prefix_len]);
+        try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, guarded[0].emitted[prefix_len..]);
+    }
+    const cases = [_]GuardCase{
+        .{ .prompt = &p2, .cycle_after = 0, .max_new = fresh.len, .pattern = &fresh, .loop_novelty = .{} },
+        .{ .prompt = &p2, .cycle_after = 0, .max_new = loop.len, .pattern = &loop },
+        .{ .prompt = &p2, .cycle_after = 0, .max_new = loop.len, .pattern = &loop, .loop_novelty = .{}, .loop_guard = false, .think_open = true },
+    };
+    for (cases) |case| {
+        const uncut = try runGuard(&.{case}, 5000);
+        defer freeGuard(uncut);
+        try std.testing.expectEqual(sm.Reason.length, uncut[0].reason);
+        try std.testing.expectEqualSlices(u32, case.pattern, uncut[0].emitted);
+    }
 }
 
 test "a cycle in the answer does not refire or reclose" {
