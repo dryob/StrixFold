@@ -29,11 +29,13 @@ struct alignas(4096) R9Slab {
     alignas(64) uint32_t rows;
     alignas(64) uint32_t status;
     alignas(64) uint64_t heartbeat_ns;
+    alignas(64) uint64_t deadline_seq;
     alignas(4096) uint16_t x[R9_R * R9_D];
     alignas(4096) float y[R9_R * R9_D];
 };
 static_assert(offsetof(R9Slab, req_seq) == 192 && offsetof(R9Slab, done_seq) == 256 && offsetof(R9Slab, status) == 448, "slab header");
 static_assert(offsetof(R9Slab, x) == 4096 && offsetof(R9Slab, y) == 167936 && sizeof(R9Slab) == 495616, "slab data");
+static_assert(offsetof(R9Slab, deadline_seq) == 576, "slab deadline telemetry");
 
 // r9700.zig State
 struct R9State {
@@ -42,20 +44,23 @@ struct R9State {
     // per row count (index rows - 1): replies, exposed-wait sum / max, publish-to-seen sum / max, replies that were not
     // yet there at the await's first look
     uint64_t n_r[R9_R], wait_r[R9_R], waitmax_r[R9_R], total_r[R9_R], totalmax_r[R9_R], waited_r[R9_R];
+    uint64_t trip_ticks, trip_deadline;
 };
-static_assert(sizeof(R9State) == 96 + 6 * 8 * R9_R, "state");
+static_assert(offsetof(R9State, trip_ticks) == 96 + 6 * 8 * R9_R && sizeof(R9State) == 112 + 6 * 8 * R9_R, "state");
 
 template <class T> __device__ __forceinline__ T r9_ld(T* p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM); }
 template <class T> __device__ __forceinline__ void r9_st(T* p, T v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM); }
 
 // reasons: 1 header, 2 a request still outstanding, 3 deadline, 4 another epoch, 5 done past seq, 6 helper status, 7 rows,
 // 8 a row of the reply is not finite
-__device__ __forceinline__ void r9_fail(R9State* s, uint32_t why) {
+__device__ __forceinline__ bool r9_fail(R9State* s, uint32_t why) {
     uint32_t idle = 0u;
     if (__hip_atomic_compare_exchange_strong(&s->failed, &idle, 1u, __ATOMIC_RELEASE, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) {
         s->reason = why;
         __threadfence_system();
+        return true;
     }
+    return false;
 }
 
 }  // namespace
@@ -130,7 +135,14 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_r9700_await(R9Slab* slab
                     break;
                 }
                 if (d > q) { r9_fail(s, 5u); break; }
-                if (now - start >= deadline_ticks) { r9_fail(s, 3u); break; }
+                if (now - start >= deadline_ticks) {
+                    if (r9_fail(s, 3u)) {
+                        s->trip_ticks = now - start;
+                        s->trip_deadline = deadline_ticks;
+                        r9_st(&slab->deadline_seq, q);
+                    }
+                    break;
+                }
                 if (r9_ld(&s->failed) != 0u) break;
                 __builtin_amdgcn_s_sleep(1);
             }
