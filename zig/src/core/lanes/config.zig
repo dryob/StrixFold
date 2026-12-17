@@ -13,6 +13,7 @@ pub const default_prior = [_]f64{ 0.85, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.5, 0.
 /// What a backend reports about its loaded model: the attributes the Python engine reads at setup.
 pub const Model = struct {
     exact_width: u32 = 1, // the widest window that reproduces one-token steps bit for bit
+    copy_only_rows: u32 = 0, // opt-in ceiling for a verified greedy copy chain (pending row included)
     first_copy_rows: u32 = 0, // a lone stream's first copy window (0: the exact width)
     gpu_tokens: bool = false, // one-token rounds may run a step ahead (pipelined)
     mtp: bool = false, // a draft head is loaded
@@ -30,6 +31,7 @@ pub const Model = struct {
     shared_costs: []const Cost = &.{}, // shared forwards' ms by total rows (timed at load)
     draft_probabilities: bool = false, // the head gives each drafted node's chance of landing
     draft_streams: bool = false, // the head drafts every stream of a shared round in one batch
+    recurrent_loop: bool = false, // T >= 2 is loaded; a forward can run only one recurrent depth
     head_trees: bool = false, // the head drafts trees of lanes (DraftRequest.lanes) and holds them
     lane_costs: []const Cost = &.{}, // a lone stream's window ms by rows, up to its widest tree (timed at load)
 };
@@ -37,6 +39,7 @@ pub const Model = struct {
 pub const Config = struct {
     family_width: u32,
     max_copy: u32,
+    max_adaptive_copy: u32 = 0, // drafts only, beyond max_copy; does not change any head or normal window limit
     first_copy: u32,
     base_width: u32,
     family_mtp: bool,
@@ -52,6 +55,7 @@ pub const Config = struct {
     fill_match: u32 = 8, // context tokens a suffix-match branch must match (shorter ones are coincidental phrases)
     fill_floor: f64 = 0.35, // the share of grafted rows a stream must keep to go on reading its chain back every round
     draft_streams: bool,
+    recurrent_loop: bool = false,
     draft_bypass_at: u32 = 0, // experiment: skip next head pass at this many unfinished selected streams; 0 off
     head_trees: bool,
     head_lanes: u32 = 0, // a lone stream's lanes at most, the planner picking each round's (0: the depth rule's chain)
@@ -60,6 +64,9 @@ pub const Config = struct {
     // the round loop learns nothing from the clock: the depth rule's costs, a shared round's overhead and the planner's
     // prices stay what the tables and defaults say, so a request's widths depend on its tokens only (repeatable runs)
     frozen_timing: bool = false,
+    // no head pass before a copy window: a stream with a copy ahead asks the head for 0 drafts, not 1 (the copy's
+    // window drops them anyway). Drafts only: replies are unchanged (TF_LANES_COPY_NO_HEAD=1; off by default)
+    copy_no_head: bool = false,
     depth_prior: []f64,
     family_costs: Table,
     shared_costs: Table,
@@ -102,6 +109,10 @@ pub const Config = struct {
         return .{
             .family_width = width,
             .max_copy = max_copy,
+            .max_adaptive_copy = if (m.speculate and !m.speculate_early and !m.gpu_tokens and !m.head_trees)
+                @min(m.copy_only_rows, max_rows, batch_rows) -| 1
+            else
+                0,
             .first_copy = first_copy,
             .base_width = @min(width, first_copy + 1),
             .family_mtp = m.mtp and width >= 2 and m.speculate,
@@ -114,6 +125,7 @@ pub const Config = struct {
             .batch_streams = if (streams) (if (m.max_streams != 0) m.max_streams else 32) else 1,
             .node_probabilities = m.draft_probabilities,
             .draft_streams = m.draft_streams,
+            .recurrent_loop = m.recurrent_loop,
             .head_trees = m.head_trees,
             .depth_prior = depth_prior,
             .family_costs = family_costs,

@@ -22,6 +22,10 @@ pub const LaneHost = struct {
     core: *lanes.Engine,
     info_: Info,
     min_match: i64 = 4,
+    /// Earlier requests' outputs the copy drafter may continue from (lanes.Corpus; engine thread only); null: none.
+    corpus: ?*lanes.Corpus = null,
+    copy_proposer_fixes: bool = false,
+    loop_novelty: ?lanes.stream.LoopNovelty = null,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
     queued: std.ArrayList(*Job) = .empty,
@@ -142,7 +146,23 @@ pub const LaneHost = struct {
     pub fn init(gpa: Allocator, io: std.Io, core: *lanes.Engine, info_: Info) LaneHost {
         var enforced = info_;
         enforced.loop_guard = true;
-        return .{ .gpa = gpa, .io = io, .core = core, .info_ = enforced };
+        enforced.recurrent_loop = core.cfg.recurrent_loop;
+        return .{ .gpa = gpa, .io = io, .core = core, .info_ = enforced, .loop_novelty = loopNoveltyFromEnv() };
+    }
+
+    fn loopNoveltyFromEnv() ?lanes.stream.LoopNovelty {
+        const enabled = std.c.getenv("TF_LANES_LOOP_NOVELTY") orelse return null;
+        if (!std.mem.eql(u8, std.mem.span(enabled), "1")) return null;
+        var settings: lanes.stream.LoopNovelty = .{};
+        if (std.c.getenv("TF_LANES_LOOP_NOVELTY_WINDOWS")) |v| {
+            const windows = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+            if (windows > 0) settings.windows = windows;
+        }
+        if (std.c.getenv("TF_LANES_LOOP_NOVELTY_PCT")) |v| {
+            const pct = std.fmt.parseInt(u8, std.mem.span(v), 10) catch 101;
+            if (pct <= 100) settings.pct = pct;
+        }
+        return settings;
     }
 
     pub fn start(h: *LaneHost) !void {
@@ -322,6 +342,16 @@ pub const LaneHost = struct {
         return job.host.closing or std.mem.indexOfScalar(Id, job.host.cancels.items, job.id) != null;
     }
 
+    // Only an idle host can extend a pipelined fill into the next batch.
+    // Check again every chunk so a queued cut-in still gets the next turn.
+    fn fillIdle(ctx: *anyopaque) bool {
+        const job: *Job = @ptrCast(@alignCast(ctx));
+        const h = job.host;
+        h.lock();
+        defer h.unlock();
+        return !h.closing and h.cancels.items.len == 0 and h.queued.items.len == 0 and h.core.activeCount() == 0;
+    }
+
     /// Hands a stream the tokens its rounds committed since the last delivery.
     fn send(h: *LaneHost, job: *Job) void {
         const emitted = job.stream.emitted();
@@ -355,6 +385,8 @@ pub const LaneHost = struct {
         const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .telemetry_json = s.telemetry_buf[0..s.telemetry_len] } else .{};
         emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
         if (job.started) {
+            // its output for later requests' copies (a failed add costs them a fallback, nothing else)
+            if (h.corpus) |cp| if (reason != .failed) cp.add(s.emitted()) catch {};
             s.deinit(h.gpa);
             job.proposer.deinit();
         }
@@ -414,33 +446,122 @@ pub const LaneHost = struct {
 
     /// Prefills the next queued request into a free lane; false when none waits or no lane is free.
     fn admitOne(h: *LaneHost) bool {
+        var pair = true;
+        while (true) switch (h.admitReady(pair)) {
+            .none => return false,
+            .handled => return true,
+            .declined => pair = false,
+        };
+    }
+
+    const Admission = enum { none, handled, declined };
+
+    fn admitReady(h: *LaneHost, pair: bool) Admission {
         h.lock();
         if (h.queued.items.len == 0 or h.admitted.items.len >= h.info_.lanes) {
             h.unlock();
-            return false;
+            return .none;
         }
         if (h.waitsForRoom()) {
             h.unlock();
-            return false;
+            return .none;
         }
         if (h.finish_until) |t| {
             if (std.Io.Clock.awake.now(h.io).toNanoseconds() < t and h.nearEnd()) {
                 h.unlock();
-                return false;
+                return .none;
             }
             h.finish_until = null;
         }
-        const job = h.queued.orderedRemove(h.firstReady() orelse {
+        const at = h.firstReady() orelse {
             h.unlock();
-            return false;
-        });
+            return .none;
+        };
+        if (pair and h.info_.prompt_batch and h.core.activeCount() == 0) if (h.pairWith(at, 8)) |other| return h.admitPair(at, other);
+        const job = h.queued.orderedRemove(at);
         h.admitted.append(h.gpa, job) catch {
             h.unlock();
             h.finish(job, .failed, "out of memory");
-            return true;
+            return .handled;
         };
         h.unlock();
-        return h.admit(job, h.sliceNs());
+        return if (h.admit(job, h.sliceNs())) .handled else .none;
+    }
+
+    /// The lock held. Don't skip the serial choice, pair across priorities, or bypass a resumable prefix.
+    fn pairWith(h: *LaneHost, at: usize, most: usize) ?usize {
+        if (!h.info_.prompt_batch or h.core.backend.vtable.prefill_pair == null or
+            h.info_.lanes - h.admitted.items.len < 2 or h.closing or h.cancels.items.len != 0) return null;
+        const a = h.queued.items[at].request;
+        if (a.prompt.len == 0 or a.prompt.len > @min(most, 8) or !h.freshText(a)) return null;
+        for (h.queued.items[at + 1 ..], at + 1..) |j, i| {
+            const b = j.request;
+            if (b.background != a.background) break;
+            if (j.waits_pass != h.passes and b.prompt.len == a.prompt.len and h.freshText(b)) return i;
+        }
+        return null;
+    }
+
+    fn freshText(h: *LaneHost, r: *const Request) bool {
+        if (r.images.len != 0) return false;
+        const store = h.cache orelse return true;
+        h.cache_lock.lockUncancelable(h.io);
+        defer h.cache_lock.unlock(h.io);
+        if (readSize(store, r) != r.prompt.len) return false;
+        if (store.imprint) |im| if (store.family.vtable.read != null and im.best(r.prompt, r.chunks, store.rules.planned, 0) != null) return false;
+        return true;
+    }
+
+    /// With the lock held, take both jobs or neither. A pre-frame refusal puts them back in arrival order.
+    fn admitPair(h: *LaneHost, at: usize, other: usize) Admission {
+        h.admitted.ensureUnusedCapacity(h.gpa, 2) catch {
+            h.unlock();
+            return .declined;
+        };
+        const b = h.queued.orderedRemove(other);
+        const a = h.queued.orderedRemove(at);
+        h.admitted.appendAssumeCapacity(a);
+        h.admitted.appendAssumeCapacity(b);
+        h.unlock();
+        if (h.filling) |j| j.reported();
+        const jobs = [_]*Job{ a, b };
+        for (jobs) |job| {
+            if (h.startStream(job, .{})) |message| {
+                _ = h.drop(job, message);
+                h.returnPairJob(if (job == a) b else a);
+                return .declined;
+            }
+        }
+        const results = h.core.fillPair(&a.stream, &b.stream) catch |err| {
+            for (jobs) |j| _ = h.failedPass(j, err);
+            return .handled;
+        } orelse {
+            for (jobs) |j| h.returnPairJob(j);
+            return .declined;
+        };
+        for (jobs, results) |j, result| {
+            if (result) |err| {
+                _ = h.failedPass(j, err);
+            } else _ = h.entered(j, h.filling == null);
+        }
+        return .handled;
+    }
+
+    fn returnPairJob(h: *LaneHost, job: *Job) void {
+        h.remove(job);
+        if (job.started) {
+            job.stream.deinit(h.gpa);
+            job.proposer.deinit();
+            job.started = false;
+            job.began = 0;
+        }
+        h.lock();
+        h.queued.insert(h.gpa, h.placeOf(job), job) catch {
+            h.unlock();
+            h.finish(job, .failed, "out of memory");
+            return;
+        };
+        h.unlock();
     }
 
     /// Whether the request refused for room still waits (the lock held): until a stream ends, or full_retry.
@@ -452,17 +573,30 @@ pub const LaneHost = struct {
         return false;
     }
 
-    /// Between two slices of the paused pass, the first queued prompt with at most fill_cut_in tokens to read, whole.
+    /// Between two slices of the paused pass, admit eligible queued prompts one whole pass at a time.
     fn cutIn(h: *LaneHost) void {
         const most = h.info_.fill_cut_in;
         if (most == 0) return;
+        const limit = @max(1, h.info_.cutin_group_max);
+        var admitted: u32 = 0;
+        var pair = true;
         while (true) {
             h.lock();
+            if (admitted != 0 and (h.closing or h.cancels.items.len != 0)) return h.unlock();
             const at = for (h.queued.items, 0..) |job, i| {
                 if (job.waits_pass == h.passes) continue;
                 if (job.request.images.len == 0 and h.cutInSize(job.request) <= most) break i;
             } else h.queued.items.len;
             if (at == h.queued.items.len or h.admitted.items.len >= h.info_.lanes or h.waitsForRoom()) return h.unlock();
+            if (pair and limit - admitted >= 2) if (h.pairWith(at, most)) |other| {
+                switch (h.admitPair(at, other)) {
+                    .handled => admitted += 2,
+                    .declined => pair = false,
+                    .none => unreachable,
+                }
+                if (admitted >= limit) return;
+                continue;
+            };
             const job = h.queued.items[at];
             h.unlock();
             h.filling.?.reported(); // the paused pass restored at its start: this lookup or its keeps may evict that entry
@@ -484,8 +618,9 @@ pub const LaneHost = struct {
                 return h.finish(job, .failed, "out of memory");
             };
             h.unlock();
-            _ = h.admit(job, std.math.maxInt(u64));
-            return;
+            if (!h.admit(job, std.math.maxInt(u64))) return;
+            admitted += 1;
+            if (admitted >= limit) return;
         }
     }
 
@@ -523,36 +658,9 @@ pub const LaneHost = struct {
             job.marks = l.marks;
             reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
         } else |_| {};
-        job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return h.drop(job, "the drafter could not start");
-        job.stream = lanes.Stream.init(h.gpa, .{
-            .id = "request",
-            .prompt = r.prompt,
-            .max_new = r.max_tokens,
-            .eos = r.eos,
-            .sampling = r.sampling,
-            .drafts = r.drafts,
-            .proposer = job.proposer.proposer(),
-            .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
-            .cancel_check = .{ .ptr = job, .check = cancelled },
-            .think_budget = r.think_budget,
-            .think_close = r.think_close,
-            .think_end = if (r.think_end) |t| t else -1,
-            .loop_guard = r.loop_guard,
-            .chunks = r.chunks,
-            .reuse = reuse,
-            .images = r.images,
-            .cache_key = job.key orelse &.{},
-            .cache_spans = job.spans,
-            .structure = r.structure,
-        }) catch {
-            job.proposer.deinit();
-            return h.drop(job, "out of memory");
-        };
-        job.started = true;
-        const began = std.Io.Clock.awake.now(h.io).toNanoseconds();
-        job.began = began;
+        if (h.startStream(job, reuse)) |message| return h.drop(job, message);
         const cut = h.filling != null;
-        if (!cut and h.loneFits(job)) return h.runLone(job, began);
+        if (!cut and h.loneFits(job)) return h.runLone(job, job.began);
         const done = h.core.fillStream(&job.stream, budget_ns, true) catch |e| return h.failedPass(job, e);
         if (!done) {
             if (cut) return h.drop(job, "a cut-in's prompt pass paused");
@@ -562,6 +670,40 @@ pub const LaneHost = struct {
             return false;
         }
         return h.entered(job, !cut); // in at its first call: no round ran during it
+    }
+
+    fn startStream(h: *LaneHost, job: *Job, reuse: lanes.stream.Reuse) ?[]const u8 {
+        const r = job.request;
+        job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .corpus = h.corpus, .copy_proposer_fixes = h.copy_proposer_fixes }) catch return "the drafter could not start";
+        job.stream = lanes.Stream.init(h.gpa, .{
+            .id = "request",
+            .prompt = r.prompt,
+            .max_new = r.max_tokens,
+            .eos = r.eos,
+            .sampling = r.sampling,
+            .drafts = r.drafts,
+            .proposer = job.proposer.proposer(),
+            .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
+            .cancel_check = .{ .ptr = job, .check = cancelled, .idle = fillIdle },
+            .think_budget = r.think_budget,
+            .think_close = r.think_close,
+            .think_end = if (r.think_end) |t| t else -1,
+            .loop_guard = r.loop_guard,
+            .loop_novelty = h.loop_novelty,
+            .loop_policy = if (h.core.cfg.recurrent_loop) r.loop_policy else .always,
+            .chunks = r.chunks,
+            .reuse = reuse,
+            .images = r.images,
+            .cache_key = job.key orelse &.{},
+            .cache_spans = job.spans,
+            .structure = r.structure,
+        }) catch {
+            job.proposer.deinit();
+            return "out of memory";
+        };
+        job.started = true;
+        job.began = std.Io.Clock.awake.now(h.io).toNanoseconds();
+        return null;
     }
 
     /// How long a prompt pass reads before the next round: a whole pass when no stream decodes and none may cut in.
@@ -765,12 +907,14 @@ pub const LaneHost = struct {
     }
 
     fn run(h: *LaneHost) void {
+        var rounds: u32 = 0;
         while (true) {
             if (h.core.activeCount() == 0) h.releaseTower(); // before admission and any idle wait (after failAll too)
             h.takeCancels();
             if (h.filling == null) {
+                rounds = 0;
                 while (h.admitOne()) {}
-            } else h.cutIn(); // one a pause: the paused pass reads its next slice after this round
+            } else if (rounds == 0) h.cutIn(); // at most one group per pause, even with extra decode rounds
             h.noteLive();
             if (h.core.activeCount() == 0) h.releaseTower(); // cancels may have ended the last stream: idle free
             h.lock();
@@ -788,7 +932,8 @@ pub const LaneHost = struct {
                 continue;
             }
             h.unlock();
-            if (h.core.activeCount() > 0) {
+            const stepped = h.core.activeCount() > 0;
+            if (stepped) {
                 h.holdTower();
                 h.core.step() catch |e| {
                     h.failAll(@errorName(e));
@@ -805,7 +950,16 @@ pub const LaneHost = struct {
                 }
                 h.sliceTower();
             }
-            if (h.filling) |job| h.fillMore(job); // a round, then the paused pass's next slice
+            if (h.filling) |job| {
+                if (stepped and h.info_.fill_rounds_stream != 0) {
+                    rounds += 1;
+                    const active: u32 = @intCast(@min(8, h.core.activeCount()));
+                    const target = @min(8, @min(8, h.info_.fill_rounds_stream) * active);
+                    if (rounds < target) continue;
+                }
+                rounds = 0;
+                h.fillMore(job);
+            }
         }
     }
 

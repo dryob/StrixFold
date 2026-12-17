@@ -35,10 +35,7 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("tensorfold serve: error: {s}\n", .{u.message});
         return 2;
     };
-    server.serve.installSignals(init.environ_map) catch |err| switch (err) {
-        error.InvalidShutdownGrace => return 2,
-        else => return err,
-    };
+    try server.serve.installSignals();
     const dir = args.model;
     const vocab_bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "vocab.json" }), a, .limited(1 << 20));
     const vocab = try std.json.parseFromSliceLeaky(std.json.Value, a, vocab_bytes, .{});
