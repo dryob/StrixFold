@@ -75,6 +75,7 @@ test {
     refAll(engram);
     refAll(checkpoint);
     refAll(weights);
+    refAll(@import("prefetch.zig"));
     refAll(engram_io);
     refAll(engram_aio);
     refAll(link);

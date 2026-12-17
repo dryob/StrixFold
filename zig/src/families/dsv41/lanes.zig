@@ -16,6 +16,8 @@
 const std = @import("std");
 const lanes = @import("lanes");
 const model = @import("model.zig");
+const tail = @import("tail_state.zig");
+const ipc = @import("tail_ipc.zig");
 const coll_mod = @import("coll.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
@@ -23,6 +25,7 @@ const sampling = @import("sampling.zig");
 const link = @import("link.zig");
 const disk_mod = @import("disk.zig");
 const r9700 = @import("r9700.zig");
+const cotenant = @import("cotenant.zig");
 const weights = @import("weights.zig");
 const pair_exit = @import("pair_exit.zig");
 const pd = @import("core").prompt_disk;
@@ -42,6 +45,46 @@ const max_rows = round.max_rows;
 
 /// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
 pub const window_rows = 6;
+
+// The target writes a window's KV rows before reading its oldest row's attention, and the drafter eagerly absorbs
+// even rejected rows. Neither ring can spend more than its spare rows on a single chain without overwriting history.
+const copy_ring_rows = @min(max_rows, @import("prompt.zig").ring_extra, draft.ring_extra, draft.max_absorb);
+
+pub const CopyWidth = enum {
+    off,
+    legacy,
+    width16,
+
+    pub fn select(hip: bool, adaptive: ?[]const u8, width: ?[]const u8) CopyWidth {
+        if (!hip) return .off;
+        if (std.mem.eql(u8, width orelse "", "16")) return .width16;
+        return if (std.mem.eql(u8, adaptive orelse "", "1")) .legacy else .off;
+    }
+
+    fn rows(mode: CopyWidth, drafting: bool, round_rows: usize, offload_rows: ?usize) usize {
+        if (mode == .off or !drafting) return 0;
+        const cap = @min(copy_ring_rows, round_rows, offload_rows orelse max_rows);
+        return if (mode == .width16) @min(16, cap) else cap;
+    }
+};
+
+test "copy width: explicit 16 opts into the same capped path as legacy adaptive depth" {
+    const legacy = CopyWidth.select(true, "1", null);
+    const explicit = CopyWidth.select(true, null, "16");
+    try std.testing.expectEqual(CopyWidth.legacy, legacy);
+    try std.testing.expectEqual(CopyWidth.width16, explicit);
+    for ([_]CopyWidth{ legacy, explicit }) |mode| {
+        try std.testing.expectEqual(@as(usize, 16), mode.rows(true, 48, null));
+        try std.testing.expectEqual(@as(usize, 14), mode.rows(true, 14, null));
+        try std.testing.expectEqual(@as(usize, 10), mode.rows(true, 48, 10));
+        try std.testing.expectEqual(@as(usize, 0), mode.rows(false, 48, null));
+    }
+    try std.testing.expectEqual(@as(usize, 0), CopyWidth.select(true, null, null).rows(true, 48, null));
+    try std.testing.expectEqual(@as(usize, 0), CopyWidth.select(true, "0", null).rows(true, 48, null));
+    try std.testing.expectEqual(CopyWidth.legacy, CopyWidth.select(true, "1", ""));
+    try std.testing.expectEqual(CopyWidth.off, CopyWidth.select(true, null, "24"));
+    try std.testing.expectEqual(CopyWidth.off, CopyWidth.select(false, "1", "16"));
+}
 
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 32 << 10;
@@ -124,7 +167,7 @@ fn tracedSource(greedy: bool) Traced {
 }
 
 /// The longest round_sha line: its keys, then one quoted 64-hex digest a row of a window.
-const round_sha_line_max = 160 + window_rows * 68;
+const round_sha_line_max = 160 + copy_ring_rows * 68;
 
 /// round_sha's line for the window of rows row0 .. row0 + n of a round's logits (V fp32 a row), without a newline.
 fn roundShaLine(buf: []u8, seq: u64, nround: u64, at: u64, traced: []const f32, row0: usize, n: usize, V: usize) ![]u8 {
@@ -157,7 +200,7 @@ fn topTwo(row: []const f32) [2]struct { u32, f32 } {
 pub var logits_dump: ?[]const u8 = null;
 
 /// Rank 0's primitives to rank 1 (kind u8, step u64, fields little-endian); 10-15 are sf-disk's, sent with " disk=1".
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19, plain = 20, offload_off = 21, offload_on = 22 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, redo = 19, plain = 20, offload_off = 21, offload_on = 22, tail_prefix = 23, tail_install = 24, tail_rewind = 25, fill_merged = 26 };
 
 /// A frame being written.
 pub const Wire = struct {
@@ -240,6 +283,83 @@ pub const Reader = struct {
     }
 };
 
+/// The verify prefix after kind and step. OFF has no mode byte; the handshake already checked the setting.
+fn writeVerifyHead(w: *Wire, gpa: std.mem.Allocator, nw: usize, setting: model.HeadArgmax, head: round.HeadMode) !void {
+    try w.int(gpa, u32, @intCast(nw));
+    if (setting != .off) try w.int(gpa, u8, @backingInt(head));
+}
+
+fn readVerifyHead(r: *Reader, setting: model.HeadArgmax) !struct { count: u32, mode: round.HeadMode } {
+    const nw = try r.int(u32);
+    if (nw == 0 or nw > max_streams) return error.BadFrame;
+    if (setting == .off) return .{ .count = nw, .mode = .full };
+    const mode = std.enums.fromInt(round.HeadMode, try r.int(u8)) orelse return error.BadFrame;
+    if (mode != .full and mode != model.decodeHead(setting, true, false, false)) return error.BadFrame;
+    return .{ .count = nw, .mode = mode };
+}
+
+// Check-only reverse frame. The step is the issuing verify/redo frame's step, not a new control step.
+const HeadVerdict = enum(u8) {
+    ok = 1,
+    mismatch = 2,
+    failed = 3,
+
+    const size = @sizeOf(u64) + @sizeOf(u8);
+    const timeout_ms = 30 * std.time.ms_per_s;
+
+    fn send(v: HeadVerdict, peer: link.Link, step: u64, wait_ms: u32) !void {
+        var msg: [size]u8 = undefined;
+        std.mem.writeInt(u64, msg[0..8], step, .little);
+        msg[8] = @backingInt(v);
+        try peer.sendWithin(&msg, wait_ms);
+    }
+
+    fn recv(peer: link.Link, step: u64, wait_ms: u32) !void {
+        var buf: [size]u8 = undefined;
+        var r: Reader = .{ .b = try peer.recvWithin(&buf, wait_ms) };
+        if (r.b.len != size) return error.BadHeadVerdict;
+        if (try r.int(u64) != step) return error.OutOfStep;
+        const verdict = std.enums.fromInt(HeadVerdict, try r.int(u8)) orelse return error.BadHeadVerdict;
+        switch (verdict) {
+            .ok => {},
+            .mismatch => return error.HeadArgmaxMismatch,
+            .failed => return error.PeerHeadCheckFailed,
+        }
+    }
+};
+
+/// Use checked results only after the follower acknowledges this exact attempt.
+fn verifyOnLeader(m: anytype, peer: ?link.Link, step: u64, rows: round.Rows, absorb: []const bool, wait_ms: u32) !void {
+    if (rows.head != .check) return m.verify(rows, absorb);
+    const follower = peer orelse return error.PeerDown;
+    const local = m.verify(rows, absorb);
+    local catch |err| {
+        if (err != error.R9700Failed) return err;
+    };
+    // Drain the first ACK before a Tier S redo so it cannot authorize the redo.
+    HeadVerdict.recv(follower, step, wait_ms) catch |err| {
+        std.log.warn("lanes: step {d} follower head verdict failed ({t})", .{ step, err });
+        return err;
+    };
+    return local;
+}
+
+fn verifyOnFollower(m: anytype, peer: link.Link, step: u64, rows: round.Rows, absorb: []const bool, wait_ms: u32) !void {
+    if (rows.head != .check) {
+        m.verify(rows, absorb) catch |err| try refused(m, err);
+        return;
+    }
+    m.verify(rows, absorb) catch |err| {
+        const verdict: HeadVerdict = if (err == error.HeadArgmaxMismatch) .mismatch else .failed;
+        verdict.send(peer, step, wait_ms) catch |send_err| {
+            std.log.warn("lanes: step {d} sending follower head verdict failed ({t})", .{ step, send_err });
+        };
+        std.debug.print("{{\"follow_refused\": \"{s}\"}}\n", .{@errorName(err)});
+        return err;
+    };
+    try HeadVerdict.ok.send(peer, step, wait_ms);
+}
+
 /// A window of a round as both ranks build it: its stream's slot and extent, its first position, whether its rows'
 /// taps go into the drafter, its rows' ids.
 pub const Win = struct { slot: usize, base: usize, end: usize, start: usize, absorb: bool, ids: []const i32 };
@@ -255,13 +375,15 @@ pub const Built = struct {
     absorb: [max_streams]bool = undefined,
     r: usize = 0,
     n: usize = 0,
+    head: round.HeadMode = .full, // redo repeats the agreed head mode
 
     /// Each window's ids written at its positions in its slot's sequence (the rows past them dropped: the rejected
     /// rows of the last round), then the round's rows in window order.
-    pub fn build(b: *Built, gpa: std.mem.Allocator, seqs: *[max_streams]std.ArrayList(i32), wins: []const Win) !round.Rows {
+    pub fn build(b: *Built, gpa: std.mem.Allocator, seqs: *[max_streams]std.ArrayList(i32), wins: []const Win, head: round.HeadMode) !round.Rows {
         if (wins.len == 0 or wins.len > max_streams) return error.BadRound;
         b.r = 0;
         b.n = wins.len;
+        b.head = head;
         for (wins, 0..) |w, i| {
             if (w.slot >= max_streams or w.ids.len == 0) return error.BadRound;
             if (b.r + w.ids.len > max_rows) return error.WindowTooWide;
@@ -280,15 +402,14 @@ pub const Built = struct {
             b.absorb[i] = w.absorb;
             b.r += w.ids.len;
         }
-        const R = b.r;
-        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n] };
+        return b.last();
     }
 
     /// The round last built, as it was (a redo: nothing was built or resized since).
     pub fn last(b: *Built) !round.Rows {
         const R = b.r;
         if (R == 0 or b.n == 0) return error.BadRound;
-        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n] };
+        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n], .head = b.head };
     }
 };
 
@@ -639,6 +760,7 @@ pub const Snap = struct {
     buf: gpu.DeviceBuffer,
     stale: bool = false,
     wanted: u64 = 0, // when a request first waited for the live stream that holds these rows (placeKept; 0: none)
+    seen: u64 = 0, // with preservation on, the last time a request waited for these rows
     end: usize = 0, // the extent end of the stream that kept it (placement holds [base, end) back while room allows)
     path: u64 = 0, // its key ids [0, at) hashed (pathKey): keptOver tells this prompt's own longer states from others'
 };
@@ -725,12 +847,143 @@ const Fill = struct {
     start: usize,
     keyed: bool, // its states are kept: a text prompt, or one with images and the host's key for them
     head: bool = false,
+    // A paused cold pass owns the card history, unlike a prefix cache hit.
+    tail_generation: ?u64 = null,
     paused: bool = false,
     cut: bool = false, // it cut in on a paused pass: it reads whole and leaves sf-disk's pass to that one
     away: bool = false, // a cut-in ran since its last chunk: rank 1 hears fill_resume before its next
     gone: bool = false, // released while a cut-in read: it ends when that pass does
     spans: []Span = &.{}, // its image spans past the resume (gpa's; closeFill frees them), set again after a cut-in
+
+    fn canPipeline(f: *const Fill, at: usize, first: usize, expired: bool) bool {
+        if (!expired or at == first) return true;
+        const hook = f.s.cancel_check orelse return false;
+        const idle = hook.idle orelse return false;
+        return idle(hook.ptr);
+    }
+
+    // After TP2 takes over, the helper no longer owns a contiguous prefix of
+    // this generation. A later slice must not resume it, even after release.
+    fn yieldTail(f: *Fill) bool {
+        if (!cotenant.busy()) return false;
+        f.tail_generation = null;
+        return true;
+    }
+
+    fn onCard(f: *const Fill) bool {
+        return (f.start == 0 or f.tail_generation != null) and f.replay >= 2 * tail.batch and
+            tail.eligible(f.start, f.replay, tail.batch, f.cut, f.s.images.len != 0);
+    }
 };
+
+test "co-tenant lease yields both ranks without touching the breaker or a pending tail" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const lease = try tmp.dir.createFile(io, "arbitrary.lease", .{});
+    defer lease.close(io);
+    try lease.lock(io, .exclusive);
+    var deadline: [8]u8 = undefined;
+    std.mem.writeInt(u64, &deadline, r9700.monoNow() + std.time.ns_per_s * 60, .little);
+    try lease.writeStreamingAll(io, &deadline);
+    const saved = .{ cotenant.directory, r9700.shared, r9700.tripped, r9700.plain_round, weights.draft_experts_r9700 };
+    defer {
+        cotenant.directory, r9700.shared, r9700.tripped, r9700.plain_round, weights.draft_experts_r9700 = saved;
+    }
+    const trips = r9700.trips;
+    r9700.shared = true;
+    r9700.tripped = false;
+    r9700.plain_round = false;
+    weights.draft_experts_r9700 = true;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer {
+        for (sv) |fd| _ = std.c.close(fd);
+    }
+    var m: Model = undefined;
+    m.world = 2;
+    m.fan = .{};
+    m.fan.links[0] = .{ .fd = sv[0] };
+    m.dr = @as(draft.Drafter, undefined);
+    var slab: [std.heap.page_size_min]u8 align(std.heap.page_size_min) = @splat(0);
+    std.mem.writeInt(u64, slab[512..520], r9700.monoNow(), .little);
+    m.r9 = @as(r9700.R9700, undefined);
+    m.r9.?.map = &slab;
+    m.r9.?.stale_ns = std.time.ns_per_s * 60;
+    var ln: Lanes = .{ .gpa = a, .m = &m, .peer = m.peer() };
+    defer ln.wire.deinit(a);
+    var s: lanes.Stream = undefined;
+    s.images = &.{};
+    var f: Fill = .{ .s = &s, .slot = 0, .base = 0, .len = 20000, .start = 4096, .tail_generation = 7, .replay = 19872, .last_end = 0, .keyed = false };
+    cotenant.directory = null;
+    try std.testing.expect(!try ln.yieldRound());
+    try std.testing.expect(!Lanes.noDraftsFn(&ln));
+    cotenant.directory = dir;
+    try std.testing.expect(Lanes.noDraftsFn(&ln));
+    try std.testing.expect(try ln.yieldRound());
+    try std.testing.expect(!r9700.active() and !r9700.tripped);
+    const follower: link.Link = .{ .fd = sv[1] };
+    var buf: [32]u8 = undefined;
+    var frame: Reader = .{ .b = try follower.recvWithin(&buf, 1000) };
+    try std.testing.expectEqual(@backingInt(Kind.plain), try frame.int(u8));
+    try std.testing.expectEqual(@as(u64, 0), try frame.int(u64));
+    try frame.end();
+    r9700.plain_round = false;
+    r9700.tripped = true;
+    try std.testing.expect(try ln.yieldRound());
+    try std.testing.expect(r9700.tripped and ln.step == 1);
+    try std.testing.expect(f.yieldTail());
+    try tmp.dir.deleteFile(io, "arbitrary.lease");
+    try std.testing.expect(!try ln.yieldRound());
+    try std.testing.expect(r9700.tripped and r9700.trips == trips and !f.onCard());
+    f.start = 0;
+    try std.testing.expect(f.onCard());
+}
+
+test "tail live cold pass stays on card across one-batch slices, never admits a cache resume" {
+    var s: lanes.Stream = undefined;
+    s.images = &.{};
+    const Load = struct {
+        fn idle(ptr: *anyopaque) bool {
+            return @as(*bool, @ptrCast(ptr)).*;
+        }
+        fn cancelled(_: *anyopaque) bool {
+            return false;
+        }
+        pub fn snapCopy(_: *@This(), _: usize, _: u64, _: bool) !void {}
+        fill_slot: usize = 2,
+    };
+    var free = false;
+    s.cancel_check = .{ .ptr = &free, .check = Load.cancelled, .idle = Load.idle };
+    var host: Load = .{};
+    var counts: [4]usize = @splat(0);
+    for ([_]usize{ 20000, 20696, 75087, 159997 }, 0..) |len, i| {
+        var f: Fill = .{ .s = &s, .slot = 2, .base = 8192, .len = len, .replay = len - 128, .last_end = 0, .start = 0, .keyed = false };
+        var t: tail.State = .{ .enabled = true };
+        while (f.onCard()) {
+            const first = f.start;
+            if (first == 0) f.tail_generation = 77;
+            try t.beginSlice(&host, 77 + counts[i], first);
+            try std.testing.expect(f.canPipeline(t.cursor.produced, first, true));
+            try t.cursor.produce(first);
+            free = true;
+            try std.testing.expect(f.canPipeline(t.cursor.produced, first, true));
+            free = false;
+            try std.testing.expect(!f.canPipeline(t.cursor.produced, first, true));
+            try t.cursor.retire(first);
+            f.start = t.cursor.committed;
+            f.paused = true;
+            counts[i] += 1;
+        }
+        f.tail_generation = null;
+        f.start = tail.batch;
+        try std.testing.expect(!f.onCard());
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 4, 5, 18, 39 }, &counts);
+}
 
 /// The picture tokens of a pass's spans at or after `at`, and whether `at` lies inside a span (the cut-in's line).
 fn imageAhead(spans: []const Span, at: usize) struct { tokens: usize, mid: bool } {
@@ -769,9 +1022,11 @@ pub const Lanes = struct {
     prof: ?Profile = null,
     fix_k: ?usize = null, // a measurement (tf-dsv41-lanes --fix-k): K drafts a stream, chances 1 to K and 0 past it
     drafts_off: bool = false, // TF_DS_DRAFT_EXPERTS=r9700: noDrafts' last answer (a change is logged once)
+    rearm_refused: u32 = 0, // Tier S: the re-arms the helper refused since the last trip (the first is logged)
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, least recently used first (made, or last resumed)
+    preserve_held_resume: bool = false, // TF_DS_PRESERVE_HELD_RESUME=1, non-RDMA only; rank-local placement policy
     next_snap: u64 = 1,
     next_seq: u64 = 0, // the requests whose prompt logits were read (round_sha's keys)
     /// The tokenizer's bytes for structured output (native.zig loads it); null: requests with a structure refused.
@@ -781,9 +1036,15 @@ pub const Lanes = struct {
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
+    copy_width: CopyWidth = .off, // rank 0, TF_DS_COPY_ADAPTIVE_DEPTH=1 or TF_DS_COPY_WIDTH=16
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        if (std.c.getenv("TF_DS_PRESERVE_HELD_RESUME")) |v| {
+            // The HIP collective selects RDMA by kind; CUDA's RDMA rings are attached to the model.
+            ln.preserve_held_resume = std.mem.eql(u8, std.mem.span(v), "1") and m.ring == null and m.rdma_rings == null and
+                (gpu.backend != .hip or !std.mem.eql(u8, std.mem.span(std.c.getenv("TF_COLL_KIND") orelse "host"), "rdma"));
+        }
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
@@ -808,9 +1069,14 @@ pub const Lanes = struct {
     }
 
     pub fn backend(self: *Lanes) be.Backend {
-        return .{ .ptr = self, .vtable = &.{
+        return .{ .ptr = self, .vtable = if (self.m.prompt_batch) backendVTable(true) else backendVTable(false) };
+    }
+
+    fn backendVTable(comptime pair: bool) *const be.Backend.VTable {
+        return &.{
             .prefill = prefillFn,
             .prefill_slice = prefillSliceFn,
+            .prefill_pair = if (pair) prefillPairFn else null,
             .first = firstFn,
             .queue = queueFn,
             .read = readFn,
@@ -820,15 +1086,21 @@ pub const Lanes = struct {
             .probabilities = probabilitiesFn,
             .no_drafts = noDraftsFn,
             .release = releaseFn,
-        } };
+        };
     }
 
-    /// The facts the round loop reads: windows of the pending row and up to the drafter's block, several streams'
-    /// windows in one forward of at most 16 rows (four streams), the drafter's chances, the served lane's round ms.
+    pub fn adaptiveCopyRows(self: *const Lanes) usize {
+        // Keep the same limit even if Tier S trips: a wide copy never forces its one-round plain path on re-arm.
+        return self.copy_width.rows(self.m.drafting(), self.m.eng.round_rows, if (r9700.shared) r9700.rows_cap else null);
+    }
+
+    /// Ordinary windows still use the qualified head width; a separate opt-in admits a bounded greedy copy chain.
     pub fn facts(self: *const Lanes) lanes.Model {
         const drafting = self.m.drafting();
         return .{
             .exact_width = window_rows,
+            .recurrent_loop = self.m.loop != null,
+            .copy_only_rows = @intCast(self.adaptiveCopyRows()),
             .gpu_tokens = false,
             .mtp = drafting,
             .speculate = drafting,
@@ -899,6 +1171,89 @@ pub const Lanes = struct {
         };
     }
 
+    fn prefillPairFn(ptr: *anyopaque, a: *lanes.Stream, b: *lanes.Stream) anyerror!bool {
+        return of(ptr).prefillPair(a, b) catch |err| {
+            ended(err);
+            return err;
+        };
+    }
+
+    /// Two fresh text prompts have no disk block or kept chunk boundary. Reserve both lanes before sending anything.
+    fn prefillPair(self: *Lanes, a: *lanes.Stream, b: *lanes.Stream) !bool {
+        const m = self.m;
+        const gpa = self.gpa;
+        const n = a.prompt_len;
+        // The merged path has only one set of layer views per segment.
+        if (m.loop != null and (a.wantsLoop() or b.wantsLoop())) return false;
+        if (!m.prompt_batch or n == 0 or n > @min(8, m.cfg.window) or b.prompt_len != n or n * 2 > m.ch.cap or self.held != null) return false;
+        if (self.fill) |f| if (!f.paused) return false;
+        const jobs = [_]*lanes.Stream{ a, b };
+        var taken: [max_streams][2]usize = undefined;
+        var nt: usize = 0;
+        var it = self.streams.valueIterator();
+        while (it.next()) |l| : (nt += 1) taken[nt] = .{ l.base, l.end };
+        var used = self.used;
+        var both: [2]Lane = undefined;
+        var kept: std.ArrayList([3]usize) = .empty;
+        defer kept.deinit(gpa);
+        for (self.snaps.items) |sn| if (!sn.stale) try kept.append(gpa, .{ sn.base, sn.at, sn.end });
+        for (jobs, &both) |s, *l| {
+            if (s.images.len != 0 or s.reuse.at != 0 or s.reuse.saved != null or self.streams.contains(s)) return false;
+            for (s.prompt()) |id| if (id >= m.cfg.vocab or id > std.math.maxInt(i32) or m.cfg.image_token == id) return false;
+            if (n + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return false;
+            const size = std.mem.alignForward(usize, n + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
+            const slot = std.mem.indexOfScalar(bool, used[0..m.streams], false) orelse return false;
+            used[slot] = true;
+            // Unlike serial placement, a speculative pair never evicts a snapshot just to find that it won't fit.
+            const base = try placeSoft(gpa, taken[0..nt], kept.items, size, m.pool_cap) orelse return false;
+            taken[nt] = .{ base, base + size };
+            nt += 1;
+            l.* = .{ .slot = slot, .base = base, .end = base + size };
+        }
+        var placed: usize = 0;
+        errdefer for (jobs[0..placed], both[0..placed]) |s, l| {
+            releaseFn(self, s);
+            self.seqs[l.slot].clearRetainingCapacity();
+        };
+        for (jobs, &both) |s, *l| {
+            const seq = &self.seqs[l.slot];
+            try seq.resize(gpa, n);
+            for (seq.items, s.prompt()) |*q, id| q.* = @intCast(id);
+            l.grammar = try self.constraint(s);
+            errdefer if (l.grammar) |c| c.deinit();
+            if (m.graphs) |*g| l.tel.graphs0 = .{ g.captured, g.replayed, g.eager };
+            try self.streams.put(gpa, s, l.*);
+            self.used[l.slot] = true;
+            placed += 1;
+        }
+        if (self.fill != null) try self.setAside(a);
+        defer self.unhold();
+        if (try self.begin(.fill_merged)) {
+            for (both) |l| {
+                try self.wire.int(gpa, u32, @intCast(l.slot));
+                try self.wire.int(gpa, u64, l.base);
+                try self.wire.ids(gpa, self.seqs[l.slot].items);
+            }
+            try self.flush();
+        }
+        if (self.held) |*f| f.away = true;
+        defer {
+            m.joinAhead();
+            m.fill_seq = &.{};
+        }
+        const la, const lb = both;
+        for (both) |l| self.staleOver(l.base, l.end, null);
+        std.log.info("lanes: rank 0 merged prompt pass: {d}+{d} tokens, slots {d}/{d}, extents {d}/{d}", .{ n, n, la.slot, lb.slot, la.base, lb.base });
+        m.fillMerged(self.seqs[la.slot].items, self.seqs[lb.slot].items, la.slot, la.base, lb.slot, lb.base) catch |err| {
+            std.log.err("lanes: merged prompt pass: {s}", .{@errorName(err)});
+            return error.OutOfStep;
+        };
+        // The two reads may share a host buffer: draw A before fetching B.
+        try self.setFirst(a, try m.promptLogitsHostAt(m.ch.head_b));
+        try self.setFirst(b, try m.promptLogitsHost());
+        return true;
+    }
+
     fn prefillSlice(self: *Lanes, s: *lanes.Stream, budget_ns: u64) !bool {
         const t0 = self.m.now();
         if (self.m.coll.timer) |t| t.in_pass = true; // TF_DS_COLL_TIME: this slice's collectives are the pass's
@@ -957,19 +1312,8 @@ pub const Lanes = struct {
             if (old.value.grammar) |c| c.deinit();
         }
         const slot = std.mem.indexOfScalar(bool, self.used[0..self.m.streams], false) orelse return error.NoFreeSlot;
-        // a reply with a structure draws within its grammar (the server refused any the compiler does not take)
-        var constraint: ?*grammar.Constraint = null;
-        if (s.structure) |spec| {
-            var diag: grammar.Diag = .{};
-            constraint = grammar.Constraint.init(gpa, self.vocab orelse return error.NoStructures, spec, s.eos, &diag) catch |e| switch (e) {
-                error.Unsupported => {
-                    std.log.err("structured output: {s}", .{diag.text()});
-                    return error.BadStructure;
-                },
-                else => return e,
-            };
-        }
-        errdefer if (constraint) |c| c.deinit();
+        const rule = try self.constraint(s);
+        errdefer if (rule) |c| c.deinit();
         var taken: [max_streams][2]usize = undefined;
         var nt: usize = 0;
         var it = self.streams.valueIterator();
@@ -1038,7 +1382,7 @@ pub const Lanes = struct {
         }
         var tel: Telemetry = .{};
         if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager };
-        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = constraint, .tel = tel });
+        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = rule, .tel = tel });
         self.used[slot] = true;
         errdefer {
             _ = self.streams.remove(s);
@@ -1123,6 +1467,19 @@ pub const Lanes = struct {
         self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .keep = model.keepEnd(len, replay), .start = start, .keyed = keyed, .cut = cut, .spans = own };
     }
 
+    /// A reply with a structure draws within its grammar.
+    fn constraint(self: *const Lanes, s: *const lanes.Stream) !?*grammar.Constraint {
+        const spec = s.structure orelse return null;
+        var diag: grammar.Diag = .{};
+        return grammar.Constraint.init(self.gpa, self.vocab orelse return error.NoStructures, spec, s.eos, &diag) catch |e| switch (e) {
+            error.Unsupported => {
+                std.log.err("structured output: {s}", .{diag.text()});
+                return error.BadStructure;
+            },
+            else => return e,
+        };
+    }
+
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
     fn beginPass(self: *Lanes, slot: usize, base: usize, ids: []const i32, spans: []const image_key.KeySpan) !void {
         const gpa = self.gpa;
@@ -1167,6 +1524,20 @@ pub const Lanes = struct {
         const seq = &self.seqs[f.slot];
         const len = f.len;
         const t0 = m.now();
+        // One boot connection, one generation per cold pass. Resume only this
+        // pass's acknowledged prefix, never a warm hit at the same position.
+        if (m.tail.enabled and self.peer != null and f.onCard() and m.ptimer == null and !f.yieldTail()) {
+            if (f.away) try self.fillResume();
+            const before = f.start;
+            try self.tailPrefix(f, t0, budget_ns);
+            if (f.start > before and m.now() - t0 >= budget_ns) {
+                m.joinAhead();
+                try m.stream.synchronize();
+                try self.send(.fill_pause);
+                f.paused = true;
+                return false;
+            }
+        }
         while (f.start < len) {
             if (f.start > 0 and s.isCancelled()) return error.Cancelled;
             const cf = try self.chunkBegin();
@@ -1196,6 +1567,14 @@ pub const Lanes = struct {
             if (logits_sha) std.debug.print("{{\"prompt_logits\": \"{s}\", \"sha256\": \"{s}\", \"rows\": {d}}}\n", .{ s.id, hex, len });
             if (logits_dump) |dir| try dumpLogits(m.io, dir, s.id, len, m.cfg.vocab, logits, &hex);
         }
+        try self.setFirst(s, logits);
+        self.closeFill();
+        return true;
+    }
+
+    fn setFirst(self: *Lanes, s: *lanes.Stream, logits: []const f32) !void {
+        const m = self.m;
+        const len = s.prompt_len;
         const l = self.streams.getPtr(s).?;
         l.seq = self.next_seq;
         self.next_seq += 1;
@@ -1210,8 +1589,85 @@ pub const Lanes = struct {
             break :blk try drawAllowed(c, logits, len, s.sampling);
         } else try draw(logits, len, s.sampling);
         l.first = self.take(token);
-        self.closeFill();
-        return true;
+    }
+
+    fn tailPrefix(self: *Lanes, f: *Fill, t0: u64, budget: u64) !void {
+        const m = self.m;
+        const t = &m.tail;
+        if (t.client.fd < 0) return error.PeerDown;
+        const first = f.start;
+        if (first == 0) f.tail_generation = self.step;
+        // The previous slice drained all replies. Both ranks seed a fresh
+        // rollback image from that same committed slot after any cut-in.
+        try t.beginSlice(m, self.step, first);
+        defer t.cursor = .{};
+        var exchange: ipc.Exchange = .{};
+        defer exchange.deinit();
+        var ticket = ipc.Ticket{ .generation = f.tail_generation.?, .request_id = 0, .slot = f.slot, .base = f.base, .start = first };
+        const seq = self.seqs[f.slot].items;
+        while (true) {
+            const at = t.cursor.produced;
+            const cancelled = f.s.isCancelled();
+            const more = !cancelled and tail.eligible(at, f.replay, model.chunkLen(at, f.len, f.replay), f.cut, f.s.images.len > 0) and
+                f.canPipeline(at, first, m.now() - t0 >= budget) and !f.yieldTail();
+            const pending = at > t.cursor.committed;
+            if (more) {
+                const cf = ChunkFrame{ .start = at, .n = tail.batch, .replay = f.replay, .pre_read = m.preRead(at, tail.batch) };
+                if (!try self.begin(.tail_prefix)) return error.PeerDown;
+                try cf.write(&self.wire, self.gpa);
+                try self.flush();
+                f.paused = false;
+                // Both ranks produce the next L0–17 before waiting for the card.
+                t.running = true;
+                defer t.running = false;
+                _ = m.fillChunk(seq[0 .. at + tail.batch], at, tail.batch, f.replay, cf.pre_read) catch |err| {
+                    if (err == error.BadSelection) return self.rewindTail(f);
+                    return error.OutOfStep;
+                };
+            }
+            if (pending) {
+                exchange.finish() catch |err| {
+                    std.log.warn("tail receive at {d}: {s}; rewind TP2", .{ ticket.start, @errorName(err) });
+                    return self.rewindTail(f);
+                };
+                const start = t.cursor.committed;
+                if (!try self.begin(.tail_install)) return error.PeerDown;
+                try self.wire.int(self.gpa, u64, t.request);
+                try self.wire.int(self.gpa, u64, start);
+                try self.flush();
+                const peer = self.peer.?;
+                try peer.sendWithin(t.result, tail.timeout_ms);
+                t.install(m, start) catch return error.OutOfStep;
+                HeadVerdict.recv(peer, self.step - 1, tail.timeout_ms) catch return error.OutOfStep;
+                t.commit(m, start) catch return error.OutOfStep;
+                f.start = t.cursor.committed;
+                try self.keepBoundary(f, start + tail.half);
+                try self.keepBoundary(f, f.start);
+            }
+            if (cancelled) return error.Cancelled;
+            if (!more) break;
+            // A lease can arrive during L0–17. The previous reply is already
+            // committed above. Discard only the unsent batch on both peers.
+            if (f.yieldTail()) return self.rewindTail(f);
+            ticket.start = at;
+            ticket.request_id = at / tail.batch;
+            exchange.begin(&t.client, ticket, t.input[(at / tail.batch) % 2], t.result) catch |err| {
+                std.log.warn("tail submit at {d}: {s}; rewind TP2", .{ at, @errorName(err) });
+                return self.rewindTail(f);
+            };
+        }
+        if (!f.onCard()) std.log.info("tail committed slot={d} rows={d}", .{ f.slot, f.start });
+    }
+
+    fn rewindTail(self: *Lanes, f: *Fill) !void {
+        const m = self.m;
+        if (!try self.begin(.tail_rewind)) return error.PeerDown;
+        try self.wire.int(self.gpa, u64, m.tail.request);
+        try self.wire.int(self.gpa, u64, f.start);
+        try self.flush();
+        f.tail_generation = null;
+        m.tail.rewind(m, f.start) catch return error.OutOfStep;
+        HeadVerdict.recv(self.peer.?, self.step - 1, tail.timeout_ms) catch return error.OutOfStep;
     }
 
     fn keepBoundary(self: *Lanes, f: *const Fill, at: usize) !void {
@@ -1232,8 +1688,10 @@ pub const Lanes = struct {
         if (f.away) try self.fillResume();
         const n = model.chunkLen(f.start, f.len, f.replay);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
+        self.m.fill_loop = self.m.loop != null and f.s.wantsLoop();
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
+            if (self.m.loop != null) try self.wire.int(self.gpa, u8, @intFromBool(self.m.fill_loop));
             try self.flush();
         }
         f.paused = false;
@@ -1296,6 +1754,55 @@ pub const Lanes = struct {
         return self.drawn[handle % ring];
     }
 
+    fn prepareOffload(self: *Lanes, wins: []const Win) !void {
+        const m = self.m;
+        // Tier S after a trip: once the cooldown is over the helper is asked again; if it answers, both ranks go back
+        // to the offload from this round on (rank 1 hears it before the round's frame)
+        // (first the grace deadline's end, if it is over: the graphs captured under it go before this round's)
+        if (r9700.shared) _ = try m.r9GraceTick();
+        if (r9700.rearmDue(m.now())) |rearm| {
+            if (m.r9RearmWhy(rearm)) |why| {
+                // not ready: asked again a second later. (Before, a whole cooldown later and without a line: a helper
+                // that was ready a moment after the cooldown, one that had just restarted say, kept the offload, and
+                // with TF_DS_DRAFT_EXPERTS=r9700 drafting, off for another 30 s at each refusal.)
+                r9700.rearmRefused(m.now(), rearm);
+                self.rearm_refused +|= 1;
+                if (self.rearm_refused == 1) std.log.warn("lanes: step {d} rank 0: the shared-expert offload's re-arm is due, but the helper does not take requests ({s}); it is asked again every {d:.1} s", .{ self.step, why, @as(f64, @floatFromInt(@min(r9700.rearm_retry_ns, r9700.rearm_ns))) / 1e9 });
+            } else {
+                r9700.tripped = false;
+                try self.send(.offload_on);
+                if (r9700.rearm_window_ns != 0) r9700.rearmSucceeded(m.now());
+                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d}{s}; the helper refused {d} re-arms before it; the grace deadline runs again if one is set){s}", .{ self.step, r9700.rearmUsage(), r9700.rearm_max, if (r9700.rearm_window_ns != 0) " in rolling window" else "", self.rearm_refused, if (rearm == .fast_draft) " [fast drafter re-arm]" else "" });
+                self.rearm_refused = 0;
+            }
+        }
+        // Tier S, before the round's frame: the mode both ranks run it in. An unusable helper (none at start, a stale
+        // heartbeat) trips the breaker; a round of more rows than the slab holds runs plain, this once
+        if (r9700.shared and !r9700.tripped) {
+            var total: usize = 0;
+            for (wins) |w| total += w.ids.len;
+            if (!m.r9Usable()) {
+                r9700.trip(m.now(), .normal);
+                try self.send(.offload_off);
+                std.log.warn("lanes: step {d} rank 0: the shared-expert helper is not there (none at start, or its heartbeat is stale); the offload is off until re-arm or pair restart", .{self.step});
+            } else if (!r9700.fits(total)) {
+                r9700.plain_round = true;
+                try self.send(.plain);
+            }
+        }
+    }
+
+    /// Reuse the one-round plain frame. A real trip stays latched on both
+    /// ranks; no heartbeat check, re-arm attempt or redo is caused by a lease.
+    fn yieldRound(self: *Lanes) !bool {
+        if (!r9700.shared or !cotenant.busy()) return false;
+        if (!r9700.tripped) {
+            try self.send(.plain);
+            r9700.plain_round = true;
+        }
+        return true;
+    }
+
     /// Every window as one round at its stream's cache length: the pending token, the held drafts (or the host's), each
     /// row drawn at its keyed position.
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
@@ -1312,11 +1819,19 @@ pub const Lanes = struct {
         if (windows.len > max_streams) return error.WindowTooWide;
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
+        var greedy = true;
+        var constrained = false;
         for (windows, 0..) |w, k| {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
+            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                greedy = false;
+            };
+            constrained = constrained or l.grammar != null;
             const rows = w.rows();
-            if (rows > window_rows) return error.WindowTooWide;
+            if (rows > window_rows and (windows.len != 1 or !w.copy_only or w.held != 0 or w.early or
+                !w.stream.drafts or !w.stream.copyChainGreedy() or l.grammar != null or rows > self.adaptiveCopyRows()))
+                return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;
@@ -1325,32 +1840,18 @@ pub const Lanes = struct {
             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
-        // Tier S after a trip: once the cooldown is over the helper is asked again; if it answers, both ranks go back
-        // to the offload from this round on (rank 1 hears it before the round's frame)
-        if (r9700.rearmDue(m.now())) {
-            if (m.r9Rearm()) {
-                r9700.tripped = false;
-                try self.send(.offload_on);
-                std.log.info("lanes: step {d} rank 0: the shared-expert offload is on again (re-arm {d} of at most {d})", .{ self.step, r9700.trips, r9700.rearm_max });
-            } else r9700.tripped_at = m.now(); // (not ready: asked again a cooldown later)
-        }
-        // Tier S, before the round's frame: the mode both ranks run it in. An unusable helper (none at start, a stale
-        // heartbeat) ends the offload for good; a round of more rows than the slab holds runs plain, this once
-        if (r9700.shared and !r9700.tripped) {
-            var total: usize = 0;
-            for (wins[0..windows.len]) |w| total += w.ids.len;
-            if (!m.r9Usable()) {
-                r9700.trip(m.now());
-                try self.send(.offload_off);
-                std.log.warn("lanes: step {d} rank 0: the shared-expert helper is not there (none at start, or its heartbeat is stale); the offload is off until the pair restarts", .{self.step});
-            } else if (!r9700.fits(total)) {
-                r9700.plain_round = true;
-                try self.send(.plain);
-            }
-        }
+        defer r9700.plain_round = false;
+        // Only adapted evaluations need local shared weights. The helper
+        // sequences requests, not layer numbers; round.moe can skip them.
+        m.rd.loop_on = m.loop != null and windows[0].stream.wantsLoop();
+        if (!try self.yieldRound()) try self.prepareOffload(wins[0..windows.len]);
+        const traced_source = tracedSource(greedy);
+        const head = model.decodeHead(m.head_argmax, greedy, constrained, logits_sha or traced_source != .none);
         const t0 = m.now();
+        const verify_step = self.step;
         if (try self.begin(.verify)) {
-            try self.wire.int(gpa, u32, @intCast(windows.len));
+            try writeVerifyHead(&self.wire, gpa, windows.len, m.head_argmax, head);
+            if (m.loop != null) try self.wire.int(gpa, u8, @intFromBool(m.rd.loop_on));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -1362,29 +1863,22 @@ pub const Lanes = struct {
             try self.flush();
         }
         const t1 = m.now();
-        defer r9700.plain_round = false;
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        m.verify(rows, self.built.absorb[0..windows.len]) catch |err| {
+        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len], head);
+        verifyOnLeader(m, self.peer, verify_step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms) catch |err| {
             if (err != error.R9700Failed) return err;
             // Tier S's fallback: the round's sums lack the shared expert, none of its results was read. The breaker
             // trips for good, rank 1 hears it, and both ranks run the same round again as without the offload
             const f0 = m.now();
-            r9700.trip(f0);
+            r9700.trip(f0, .normal);
+            const redo_step = self.step;
             if (try self.begin(.redo)) try self.flush();
-            try m.verify(rows, self.built.absorb[0..windows.len]);
+            try verifyOnLeader(m, self.peer, redo_step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms);
             std.log.warn("lanes: step {d} rank 0: the shared-expert offload ended; the round ran again without it ({d:.2} ms), the offload stays off", .{ self.step, @as(f64, @floatFromInt(m.now() - f0)) / 1e6 });
         };
         const t2 = m.now();
-        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
-        var greedy = true;
-        for (windows) |w| {
-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                greedy = false;
-            };
-        }
         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
         const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
-        const traced: []const f32 = switch (tracedSource(greedy)) {
+        const traced: []const f32 = switch (traced_source) {
             .none => &.{},
             .fetch => try m.roundLogits(rows.ids.len),
             .sampled => logits,
@@ -1470,6 +1964,8 @@ pub const Lanes = struct {
         const self = of(ptr);
         const m = self.m;
         if (!weights.draft_experts_r9700 or !m.drafting()) return false;
+        // Zero depth clears held proposals; verify continues absorbing target rows.
+        if (cotenant.busy()) return true;
         const off = !m.draftOffloadUsable();
         if (off != self.drafts_off) {
             self.drafts_off = off;
@@ -1535,10 +2031,10 @@ pub const Lanes = struct {
         // the pass ended as any other on both ranks. The breaker trips as after a round's failed offload and rank 1
         // hears it; nothing runs again (the drafts are proposals: the next rounds ask for none and verify one row a
         // stream, so these are never read), and the offload and drafting come back when the breaker re-arms
-        if (weights.draft_experts_r9700 and !r9700.tripped) if (m.draftOffloadFailure()) |why| {
-            r9700.trip(m.now());
+        if (weights.draft_experts_r9700 and !r9700.tripped) if (m.draftOffloadFailure()) |failure| {
+            r9700.trip(m.now(), failure.trip);
             try self.send(.offload_off);
-            std.log.warn("lanes: step {d} rank 0: a drafter pass's request to the R9700 helper failed ({s}): the pass ended with zeros in its place, its drafts are not used, and the shared-expert offload and drafting are off until the offload is re-armed", .{ self.step, why });
+            std.log.warn("lanes: step {d} rank 0: a drafter pass's request to the R9700 helper failed ({s}): the pass ended with zeros in its place, its drafts are not used, and the shared-expert offload and drafting are off until the offload is re-armed", .{ self.step, failure.why });
         };
         const pass_ms = @as(f64, @floatFromInt(m.now() - t0)) / 1e6;
         for (asked[0..n]) |l| l.tel.draft.add(pass_ms);
@@ -1592,8 +2088,14 @@ pub const Lanes = struct {
     /// the copy needs another state's room or would leave none for another request of its size: a copy that fills the
     /// pool makes the next prompt evict a kept state (the 5 x 500K check with the duplicate admitted fourth). Kept
     /// states hold their stream's whole extent back while a placement still fits so (placeSoft): its tail stays free
-    /// for the resume in place, which then stales nothing.
+    /// for the resume in place, which then stales nothing. With preservation on, an impossible placement waits
+    /// without staling anything.
     fn placeKept(self: *Lanes, live: []const [2]usize, size: usize, source: ?*Snap) !usize {
+        if (self.preserve_held_resume and !try self.roomBeside(live, size, null)) return error.ContextFull;
+        return self.placeEvicting(live, size, source);
+    }
+
+    fn placeEvicting(self: *Lanes, live: []const [2]usize, size: usize, source: ?*Snap) !usize {
         const gpa = self.gpa;
         var kept: std.ArrayList([3]usize) = .empty;
         defer kept.deinit(gpa);
@@ -1622,6 +2124,15 @@ pub const Lanes = struct {
         }
     }
 
+    /// Whether the request fits after every idle kept state (and `gone`, if any) gives its room.
+    fn roomBeside(self: *const Lanes, live: []const [2]usize, size: usize, gone: ?*Snap) !bool {
+        var rows: std.ArrayList([2]usize) = .empty;
+        defer rows.deinit(self.gpa);
+        try rows.appendSlice(self.gpa, live);
+        for (self.snaps.items) |sn| if (sn != gone and !sn.stale and clashes(live, sn.base, sn.base + sn.at)) try rows.append(self.gpa, .{ sn.base, sn.base + sn.at });
+        return place(rows.items, size, self.m.pool_cap) != null;
+    }
+
     /// Where a prompt that resumes the kept state `sn` goes, decided before anything goes stale.
     fn placeResume(self: *Lanes, live: []const [2]usize, size: usize, sn: *Snap, key: []const u32, spans: []const image_key.KeySpan) !Resume {
         const gpa = self.gpa;
@@ -1644,15 +2155,16 @@ pub const Lanes = struct {
         }
         if (moved and !movable) {
             if (self.held != null) return error.KeptStateLost; // a cut-in waits for the paused pass: nothing goes stale
-            // the extent leaves the pool, or the wait ran out: the source goes stale first (before 0.1: it last)
+            if (self.preserve_held_resume and !try self.roomBeside(live, size, sn)) return error.ContextFull;
+            // The extent leaves the pool or the wait ran out: the source goes stale before fallback placement.
             noteStale(sn, "its prompt's extent fits neither in place nor beside it; the prompt runs from 0 or from a state on disk");
             sn.stale = true;
             sn.wanted = 0;
-            const base = try self.placeKept(live, size, null);
+            const base = try self.placeEvicting(live, size, null); // already checked above when preservation is on
             self.staleOver(base, base + size, null);
             return .{ .base = base, .kept = null, .why = "its extent fits neither in place nor beside its kept rows" };
         }
-        const base = if (!moved) sn.base else try self.placeKept(live, size, sn); // (a move: others give room, LRU first)
+        const base = if (!moved) sn.base else try self.placeEvicting(live, size, sn); // movable already checked; others give room, LRU first
         if (sn.stale) { // (not reached: a move that fits beside the source's rows never takes them)
             self.staleOver(base, base + size, null);
             return .{ .base = base, .kept = null, .why = "its kept rows went to this placement" };
@@ -1686,10 +2198,12 @@ pub const Lanes = struct {
         return false;
     }
 
-    /// Whether a request still waits for the live stream that holds `sn` (held_wait_ns from its first wait).
+    /// Whether a request still waits for the live stream that holds `sn`. With preservation on, a gap of
+    /// held_wait_ns between waiters starts a new wait.
     fn patient(self: *const Lanes, sn: *Snap) bool {
         const t = self.m.now();
-        if (sn.wanted == 0) sn.wanted = t;
+        if (sn.wanted == 0 or (self.preserve_held_resume and t - sn.seen >= held_wait_ns)) sn.wanted = t;
+        if (self.preserve_held_resume) sn.seen = t;
         return t - sn.wanted < held_wait_ns;
     }
 
@@ -2063,9 +2577,9 @@ fn oftenEnough(n: u64) bool {
 /// rank 0 kept its own: the ranks then issued a split chunk's Engram gathers in different orders, 22 Oct 2026).
 fn inPass(kind: Kind) bool {
     return switch (kind) {
-        .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume => true,
+        .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume, .tail_prefix, .tail_install, .tail_rewind => true,
         .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows => true, // (sf-disk's, sent within a pass)
-        .fill_begin, .verify, .redo, .plain, .offload_off, .offload_on, .pass, .done, .disk_sync, .fill_end => false,
+        .fill_begin, .fill_merged, .verify, .redo, .plain, .offload_off, .offload_on, .pass, .done, .disk_sync, .fill_end => false,
     };
 }
 
@@ -2082,10 +2596,11 @@ const Passes = struct {
 
     /// What `kind` ends before it runs: the pass in progress, and sf-disk's pass (a pass set aside keeps its own).
     fn ends(p: *Passes, kind: Kind) struct { pass: bool, disk: bool } {
-        if (kind == .fill_begin and p.paused) p.aside = true;
+        const starts = kind == .fill_begin or kind == .fill_merged;
+        if (starts and p.paused) p.aside = true;
         if (!endsPass(kind, p.paused)) return .{ .pass = false, .disk = false };
         p.paused = false;
-        const stays = p.aside and (kind == .fill_begin or kind == .verify or kind == .redo or kind == .plain or kind == .offload_off or kind == .offload_on or kind == .pass);
+        const stays = p.aside and (starts or kind == .verify or kind == .redo or kind == .plain or kind == .offload_off or kind == .offload_on or kind == .pass);
         p.aside = stays;
         return .{ .pass = true, .disk = !stays };
     }
@@ -2138,10 +2653,10 @@ fn followView(m: *Model, seqs: *const [max_streams]std.ArrayList(i32), slot: usi
 const AsideSpans = struct {
     spans: std.ArrayList(Span) = .empty,
 
-    /// After followPassEnd: the fill_begin that sets a paused pass aside keeps its spans; a pass that ended drops them.
+    /// After followPassEnd: the cut-in that sets a paused pass aside keeps its spans; a pass that ended drops them.
     fn keep(a: *AsideSpans, gpa: std.mem.Allocator, m: *const Model, kind: Kind, was_aside: bool, passes: *const Passes) !void {
         if (!passes.aside) return a.spans.clearRetainingCapacity();
-        if (kind != .fill_begin or was_aside) return;
+        if ((kind != .fill_begin and kind != .fill_merged) or was_aside) return;
         a.spans.clearRetainingCapacity();
         try a.spans.appendSlice(gpa, m.spans.items);
     }
@@ -2436,6 +2951,7 @@ test "a GPU failure that left the device faulted ends the follower, any other re
 fn broken(err: anyerror) bool {
     return switch (err) {
         error.CollectiveFailed, error.PeerLost, error.Timeout, error.Mismatch, error.Aborted, error.PeerDown, error.OutOfStep, error.FrameTooLong => true,
+        error.HeadArgmaxMismatch, error.PeerHeadCheckFailed, error.BadHeadVerdict => true,
         // a sticky device fault (illegal address, launch failure): every later call fails, so the pair restarts
         error.DeviceFault => true,
         error.GpuContextFailed => true, // (refused: a failed GPU call that left the device faulted)
@@ -2539,8 +3055,13 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             20 => .plain,
             21 => .offload_off,
             22 => .offload_on,
+            23 => .tail_prefix,
+            24 => .tail_install,
+            25 => .tail_rewind,
+            26 => .fill_merged,
             else => return error.BadFrame,
         };
+        if (kind == .fill_merged and !m.prompt_batch) return error.OutOfStep;
         if (try r.int(u64) != step) return error.OutOfStep;
         step += 1;
         // a chunk's read-ahead of the next is done before anything that ends the prompt pass (its ids may change)
@@ -2555,10 +3076,69 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
             },
-            .fill_chunk => {
+            .fill_merged => {
+                var slots: [2]usize = undefined;
+                var bases: [2]usize = undefined;
+                for (&slots, &bases, 0..) |*s, *b, i| {
+                    s.* = try r.int(u32);
+                    b.* = std.math.cast(usize, try r.int(u64)) orelse return error.BadFrame;
+                    if (s.* >= m.streams or (i == 1 and slots[0] == s.*)) return error.BadSlot;
+                    if (b.* % model.chunk_rows != 0 or b.* >= m.pool_cap or (i == 1 and bases[0] == b.*)) return error.BadFrame;
+                    try r.ids(gpa, &seqs[s.*]);
+                    const ids = seqs[s.*].items;
+                    if (ids.len == 0 or ids.len > 8 or ids.len > m.pool_cap - b.* or
+                        (i == 1 and seqs[slots[0]].items.len != ids.len)) return error.BadFrame;
+                    for (ids) |id| if (id < 0 or @as(u32, @intCast(id)) >= m.cfg.vocab or m.cfg.image_token == @as(u32, @intCast(id))) return error.BadFrame;
+                }
+                try r.end();
+                dropImageRows(gpa, &img_rows, img_keep);
+                slot = slots[0];
+                m.fillMerged(seqs[slots[0]].items, seqs[slots[1]].items, slots[0], bases[0], slots[1], bases[1]) catch |err| {
+                    std.log.err("lanes: follower merged prompt pass: {s}", .{@errorName(err)});
+                    return error.OutOfStep;
+                };
+                m.joinAhead();
+                m.fill_seq = &.{};
+            },
+            .tail_prefix => {
                 const f = try ChunkFrame.read(&r);
                 try r.end();
+                const t = &m.tail;
+                if (!t.enabled or f.replay > seqs[slot].items.len or f.start > f.replay or
+                    !tail.eligible(f.start, f.replay, f.n, false, m.ch.spans.len > 0)) return error.OutOfStep;
+                if (passes.paused or f.start == 0) {
+                    if (passes.paused != (f.start != 0)) return error.OutOfStep;
+                    try t.beginSlice(m, step - 1, f.start);
+                    passes.paused = false;
+                }
+                if (!t.cursor.active or t.cursor.produced != f.start or t.slot != slot) return error.OutOfStep;
+                t.running = true;
+                defer t.running = false;
+                _ = try m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read);
+            },
+            .tail_install, .tail_rewind => {
+                const t = &m.tail;
+                const id = try r.int(u64);
+                const at = try r.int(u64);
+                try r.end();
+                if (!t.enabled or !t.cursor.active or id != t.request or slot != t.slot or at != t.cursor.committed) return error.OutOfStep;
+                if (kind == .tail_rewind) {
+                    try t.rewind(m, at);
+                } else {
+                    const data = try peer.recvWithin(t.result, tail.timeout_ms);
+                    if (data.len != tail.output_bytes) return error.OutOfStep;
+                    try t.install(m, at);
+                    try t.commit(m, at);
+                }
+                try HeadVerdict.ok.send(peer, step - 1, tail.timeout_ms);
+            },
+            .fill_chunk => {
+                const f = try ChunkFrame.read(&r);
+                m.fill_loop = m.loop != null and (try r.int(u8)) != 0;
+                try r.end();
                 passes.paused = false;
+                if (m.tail.cursor.active and m.tail.cursor.committed != m.tail.cursor.produced) return error.OutOfStep;
+                m.tail.cursor = .{};
                 if (f.start + f.n > seqs[slot].items.len) return error.BadChunk;
                 if (f.pre_read != m.preRead(f.start, f.n)) {
                     plan_diffs += 1;
@@ -2567,8 +3147,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
             },
             .verify => {
-                const nw = try r.int(u32);
-                if (nw == 0 or nw > max_streams) return error.BadFrame;
+                const head = try readVerifyHead(&r, m.head_argmax);
+                m.rd.loop_on = m.loop != null and (try r.int(u8)) != 0;
+                const nw = head.count;
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
                     const s: usize = try r.int(u32);
@@ -2580,9 +3161,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
                 }
                 try r.end();
-                const rows = try built.build(gpa, &seqs, wins[0..nw]);
+                const rows = try built.build(gpa, &seqs, wins[0..nw], head.mode);
                 defer r9700.plain_round = false;
-                m.verify(rows, built.absorb[0..nw]) catch |err| try refused(m, err);
+                try verifyOnFollower(m, peer, step - 1, rows, built.absorb[0..nw], HeadVerdict.timeout_ms);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
@@ -2590,7 +3171,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 }
             },
             .plain => {
-                // rank 0: the next round runs as without the offload (its rows are more than the slab holds)
+                // Rank 0 requests one plain round (oversized window or cooperative yield).
                 try r.end();
                 r9700.plain_round = true;
             },
@@ -2612,7 +3193,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 r9700.tripped = true;
                 std.log.warn("lanes: step {d} rank 1: rank 0 ended the shared-expert offload; the last round runs again without it", .{step - 1});
                 const rows = try built.last();
-                m.verify(rows, built.absorb[0..built.n]) catch |err| try refused(m, err);
+                try verifyOnFollower(m, peer, step - 1, rows, built.absorb[0..built.n], HeadVerdict.timeout_ms);
             },
             .pass => {
                 const f = try PassFrame.read(&r);
@@ -2746,6 +3327,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .fill_pause => {
                 try r.end();
                 m.joinAhead(); // (rank 0 joins its own here: the next chunk reads its Engram rows itself)
+                if (m.tail.cursor.active and m.tail.cursor.committed != m.tail.cursor.produced) return error.OutOfStep;
+                m.tail.cursor = .{};
                 passes.paused = true;
             },
             .fill_resume => {
@@ -2803,6 +3386,130 @@ test "extents take the first chunk-aligned gap" {
     try std.testing.expectEqual(@as(?usize, 8192), place(&used, 4096, 1 << 20));
     try std.testing.expectEqual(@as(?usize, 0), place(&.{}, 2048, 2048));
     try std.testing.expectEqual(@as(?usize, null), place(&used, 4096, 10240));
+}
+
+const HeadTestRank = struct {
+    result: anyerror!void = {},
+    fn verify(p: @This(), _: round.Rows, _: []const bool) !void {
+        return p.result;
+    }
+    fn contextFailed(_: @This()) bool {
+        return false;
+    }
+};
+
+test "HEAD_ARGMAX final verify rejects a follower-only mismatch before publishing tokens" {
+    const Rank = HeadTestRank;
+    const rows: round.Rows = .{ .ids = &.{ 42, 7 }, .pos = &.{ 10, 11 }, .head = .check };
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer _ = std.c.close(sv[0]);
+    const leader: link.Link = .{ .fd = sv[0] };
+    var follower: link.Link = .{ .fd = sv[1] };
+    defer if (follower.fd >= 0) follower.close();
+    try verifyOnFollower(Rank{}, follower, 41, rows, &.{}, 1000);
+    try verifyOnLeader(Rank{}, leader, 41, rows, &.{}, 1000);
+
+    // Rank 0's GPU succeeds. Rank 1 rejects the final attempt, sends its verdict and leaves; there is no next verify.
+    try std.testing.expectError(error.HeadArgmaxMismatch, verifyOnFollower(Rank{ .result = error.HeadArgmaxMismatch }, follower, 42, rows, &.{}, 1000));
+    follower.close();
+    follower.fd = -1;
+    try std.testing.expect(broken(error.HeadArgmaxMismatch));
+    try std.testing.expectError(error.HeadArgmaxMismatch, verifyOnLeader(Rank{}, leader, 42, rows, &.{}, 1000));
+}
+
+test "HEAD_ARGMAX verdict fails closed on missing, partial, stale and negative frames; redo needs its own ACK" {
+    const Rank = HeadTestRank;
+    const rows: round.Rows = .{ .ids = &.{42}, .pos = &.{10}, .head = .check };
+    const step = 41;
+    const Case = enum { eof, idle, partial, stale, malformed, failure, redo };
+    for ([_]Case{ .eof, .idle, .partial, .stale, .malformed, .failure, .redo }) |case| {
+        var sv: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+        defer for (sv) |fd| {
+            if (fd >= 0) _ = std.c.close(fd);
+        };
+        const leader: link.Link = .{ .fd = sv[0] };
+        const follower: link.Link = .{ .fd = sv[1] };
+        const want: anyerror = switch (case) {
+            .eof => blk: {
+                _ = std.c.close(sv[1]);
+                sv[1] = -1;
+                break :blk error.PeerDown;
+            },
+            .idle => error.Timeout,
+            .partial => blk: {
+                // A real length prefix and truncated body; the socket remains open.
+                const bytes = [_]u8{ HeadVerdict.size, 0, 0, 0, step };
+                try std.testing.expectEqual(@as(isize, bytes.len), std.c.send(sv[1], &bytes, bytes.len, 0));
+                break :blk error.Timeout;
+            },
+            .stale => blk: {
+                try HeadVerdict.ok.send(follower, step - 1, 1000);
+                break :blk error.OutOfStep;
+            },
+            .malformed => blk: {
+                try follower.send(&.{0});
+                break :blk error.BadHeadVerdict;
+            },
+            .failure => blk: {
+                try std.testing.expectError(error.GpuFailed, verifyOnFollower(Rank{ .result = error.GpuFailed }, follower, step, rows, &.{}, 1000));
+                break :blk error.PeerHeadCheckFailed;
+            },
+            .redo => {
+                try verifyOnFollower(Rank{}, follower, step, rows, &.{}, 1000);
+                try std.testing.expectError(error.R9700Failed, verifyOnLeader(Rank{ .result = error.R9700Failed }, leader, step, rows, &.{}, 1000));
+                try verifyOnFollower(Rank{}, follower, step + 1, rows, &.{}, 1000);
+                try verifyOnLeader(Rank{}, leader, step + 1, rows, &.{}, 1000);
+                continue;
+            },
+        };
+        try std.testing.expect(broken(want));
+        try std.testing.expectError(want, verifyOnLeader(Rank{}, leader, step, rows, &.{}, if (want == error.Timeout) 20 else 1000));
+    }
+
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    for ([_]round.HeadMode{ .full, .argmax }) |head| {
+        const plain: round.Rows = .{ .ids = rows.ids, .pos = rows.pos, .head = head };
+        try verifyOnFollower(Rank{}, .{ .fd = sv[1] }, step, plain, &.{}, 20);
+        try verifyOnLeader(Rank{}, .{ .fd = sv[0] }, step, plain, &.{}, 20);
+        var one: u8 = undefined;
+        const n = std.c.recv(sv[0], &one, 1, std.c.MSG.DONTWAIT);
+        try std.testing.expect(n < 0);
+        try std.testing.expectEqual(std.c.E.AGAIN, std.c.errno(n));
+    }
+}
+
+test "HEAD_ARGMAX verify prefix preserves OFF bytes and rejects unnegotiated modes" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { setting: model.HeadArgmax, mode: round.HeadMode, bytes: []const u8 }{
+        .{ .setting = .off, .mode = .full, .bytes = &.{ 1, 0, 0, 0 } },
+        .{ .setting = .on, .mode = .full, .bytes = &.{ 1, 0, 0, 0, 0 } },
+        .{ .setting = .on, .mode = .argmax, .bytes = &.{ 1, 0, 0, 0, 1 } },
+        .{ .setting = .check, .mode = .check, .bytes = &.{ 1, 0, 0, 0, 2 } },
+    };
+    for (cases) |c| {
+        var w: Wire = .{};
+        defer w.deinit(a);
+        try writeVerifyHead(&w, a, 1, c.setting, c.mode);
+        try w.int(a, u32, 7); // the first window's slot
+        var r: Reader = .{ .b = w.buf.items };
+        const head = try readVerifyHead(&r, c.setting);
+        try std.testing.expectEqual(@as(u32, 1), head.count);
+        try std.testing.expectEqual(c.mode, head.mode);
+        try std.testing.expectEqualSlices(u8, c.bytes, w.buf.items[0..r.at]);
+        try std.testing.expectEqual(@as(u32, 7), try r.int(u32));
+    }
+    var r: Reader = .{ .b = &.{ 1, 0, 0, 0, 2 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .on));
+    r = .{ .b = &.{ 1, 0, 0, 0, 1 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .check));
+    r = .{ .b = &.{ 1, 0, 0, 0, 255 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .on));
 }
 
 test "a frame's fields read back as written" {
@@ -2869,7 +3576,8 @@ test "a round's rows: each window at its positions, its ids written over the rej
     const rows = try b.build(gpa, &seqs, &.{
         .{ .slot = 0, .base = 0, .end = 4096, .start = 4, .absorb = true, .ids = &.{ 14, 15 } },
         .{ .slot = 2, .base = 4096, .end = 8192, .start = 2, .absorb = false, .ids = &.{22} },
-    });
+    }, .argmax);
+    try std.testing.expectEqual(round.HeadMode.argmax, (try b.last()).head);
     try std.testing.expectEqualSlices(i64, &.{ 14, 15, 22 }, rows.ids);
     try std.testing.expectEqualSlices(i64, &.{ 4, 5, 2 }, rows.pos);
     try std.testing.expectEqualSlices(i64, &.{ 0, 0, 2 }, rows.slots.?);
@@ -2877,7 +3585,7 @@ test "a round's rows: each window at its positions, its ids written over the rej
     try std.testing.expectEqualSlices(i32, &.{ 10, 11, 12, 13, 14, 15 }, rows.windows.?[0].seq);
     try std.testing.expectEqualSlices(i32, &.{ 20, 21, 22 }, rows.windows.?[1].seq);
     try std.testing.expectEqual(@as(usize, 2), rows.windows.?[1].row);
-    try std.testing.expectError(error.SequenceGap, b.build(gpa, &seqs, &.{.{ .slot = 1, .base = 0, .end = 2048, .start = 3, .absorb = false, .ids = &.{1} }}));
+    try std.testing.expectError(error.SequenceGap, b.build(gpa, &seqs, &.{.{ .slot = 1, .base = 0, .end = 2048, .start = 3, .absorb = false, .ids = &.{1} }}, .full));
 }
 
 test "greedy draws take the first largest logit" {
@@ -3102,13 +3810,13 @@ test "a cut-in whose kept state is refused, or lost at its placement, is refused
     try std.testing.expectEqual(@as(usize, 0), ln.streams.count()); // nothing of it placed
 }
 
-test "a resume whose extent a live stream holds waits for it (ContextFull), then its source goes stale and it runs as new" {
+test "held resume preservation: a held extent waits, then runs as new when there is room" {
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
     var m: Model = undefined;
     m.pool_cap = 14 * c;
     m.io = std.testing.io;
-    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .preserve_held_resume = true };
     defer ln.snaps.deinit(gpa);
     const key = try gpa.alloc(u32, 4 * c);
     defer gpa.free(key);
@@ -3122,9 +3830,138 @@ test "a resume whose extent a live stream holds waits for it (ContextFull), then
     try std.testing.expect(!source.stale and source.wanted != 0);
     // the wait ran out: the source goes stale, the request is placed as a new one
     source.wanted = m.now() - held_wait_ns - 1;
+    source.seen = m.now();
     const r = try ln.placeResume(&live, 6 * c, &source, key, &.{});
     try std.testing.expect(r.kept == null and source.stale);
     try std.testing.expectEqual(@as(usize, 0), r.base);
+}
+
+test "held resume preservation: an expired and then abandoned wait preserves states and starts afresh" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 14 * c;
+    m.io = std.testing.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .preserve_held_resume = true };
+    defer ln.snaps.deinit(gpa);
+    const key = try gpa.alloc(u32, 4 * c);
+    defer gpa.free(key);
+    for (key, 0..) |*t, i| t.* = @intCast(i % 1000);
+    // Source rows [2c, 4c), extent [2c, 8c) held by [6c, 9c); y is idle in [9c, 10c).
+    var source: Snap = .{ .id = 1, .at = 2 * c, .base = 2 * c, .end = 8 * c, .path = pathKey(key[0 .. 2 * c], &.{}), .buf = undefined };
+    var y: Snap = .{ .id = 2, .at = c, .base = 9 * c, .end = 10 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &source);
+    try ln.snaps.append(gpa, &y);
+    const live = [_][2]usize{ .{ 0, 2 * c }, .{ 6 * c, 9 * c }, .{ 10 * c, 14 * c } };
+    const expired = m.now() - held_wait_ns - 1;
+    source.wanted = expired;
+    source.seen = m.now();
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and !y.stale);
+    try std.testing.expectEqual(expired, source.wanted);
+    // No request asked for a full wait window; the next one gets a new window.
+    source.seen = expired;
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and !y.stale and source.wanted > expired);
+    try std.testing.expectEqual(source.wanted, source.seen);
+    const r = try ln.placeResume(&.{}, 6 * c, &source, key, &.{});
+    try std.testing.expect(r.kept == &source and !r.moved and !source.stale and !y.stale and source.wanted == 0);
+    try std.testing.expectEqual(@as(usize, 2 * c), r.base);
+}
+
+test "held resume preservation: an out-of-pool resume that cannot run as new leaves its source kept" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 10 * c;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .preserve_held_resume = true };
+    defer ln.snaps.deinit(gpa);
+    const key = try gpa.alloc(u32, 4 * c);
+    defer gpa.free(key);
+    for (key, 0..) |*t, i| t.* = @intCast(i % 1000);
+    // Source rows [7c, 9c); its 4c extent leaves the pool. The live stream leaves only 3c even as new.
+    var source: Snap = .{ .id = 1, .at = 2 * c, .base = 7 * c, .end = 9 * c, .path = pathKey(key[0 .. 2 * c], &.{}), .buf = undefined };
+    try ln.snaps.append(gpa, &source);
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&.{.{ 0, 7 * c }}, 4 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and source.wanted == 0);
+    // With room as new it runs as one, its source stale first.
+    const r = try ln.placeResume(&.{.{ 0, 6 * c }}, 4 * c, &source, key, &.{});
+    try std.testing.expect(r.kept == null and source.stale);
+    try std.testing.expectEqual(@as(usize, 6 * c), r.base);
+}
+
+test "held resume preservation: an expired wait with a sibling and no room as new stales neither" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 14 * c;
+    m.io = std.testing.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .preserve_held_resume = true };
+    defer ln.snaps.deinit(gpa);
+    const key = try gpa.alloc(u32, 4 * c);
+    defer gpa.free(key);
+    for (key, 0..) |*t, i| t.* = @intCast(i % 1000);
+    // Source extent [2c, 8c) held by [6c, 9c); another prompt's state z is in [5c, 6c).
+    var source: Snap = .{ .id = 1, .at = 2 * c, .base = 2 * c, .end = 8 * c, .path = pathKey(key[0 .. 2 * c], &.{}), .buf = undefined };
+    var z: Snap = .{ .id = 2, .at = c, .base = 5 * c, .end = 6 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &source);
+    try ln.snaps.append(gpa, &z);
+    const live = [_][2]usize{ .{ 0, 2 * c }, .{ 6 * c, 9 * c }, .{ 10 * c, 14 * c } };
+    try std.testing.expect(ln.keptOver(4 * c, 8 * c, &source, key, &.{}));
+    source.wanted = m.now() - held_wait_ns - 1;
+    source.seen = m.now();
+    ln.held = @as(Fill, undefined); // a cut-in still waits for the paused pass with its original error
+    try std.testing.expectError(error.KeptStateLost, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and !z.stale);
+    ln.held = null;
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and !z.stale);
+}
+
+test "held resume preservation: an impossible new placement stales none; a possible one stales only what it needs" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 14 * c;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.snaps.deinit(gpa);
+    // Live streams [0, 5c) and [7c, 12c); idle kept states in the two gaps.
+    var a: Snap = .{ .id = 1, .at = c, .base = 5 * c, .end = 6 * c, .path = 1, .buf = undefined };
+    var b: Snap = .{ .id = 2, .at = c, .base = 12 * c, .end = 13 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &a);
+    try ln.snaps.append(gpa, &b);
+    const live = [_][2]usize{ .{ 0, 5 * c }, .{ 7 * c, 12 * c } };
+    // Default-off keeps legacy eviction on an impossible placement.
+    try std.testing.expectError(error.ContextFull, ln.placeKept(&live, 4 * c, null));
+    try std.testing.expect(a.stale and b.stale);
+    a.stale = false;
+    b.stale = false;
+    ln.preserve_held_resume = true;
+    try std.testing.expectError(error.ContextFull, ln.placeKept(&live, 4 * c, null)); // gaps are 2c each
+    try std.testing.expect(!a.stale and !b.stale);
+    try std.testing.expectEqual(@as(usize, 5 * c), try ln.placeKept(&live, 2 * c, null));
+    try std.testing.expect(a.stale and !b.stale);
+    b.stale = true;
+    a.stale = false;
+    try std.testing.expectEqual(@as(usize, 12 * c), try ln.placeKept(&live, 2 * c, null));
+    try std.testing.expect(!a.stale);
+}
+
+test "held resume preservation: a kept state projecting from a live extent still blocks the gap" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 12 * c;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .preserve_held_resume = true };
+    defer ln.snaps.deinit(gpa);
+    // Live [0, 5c) and [7c, 12c); x's rows [4c, 6c) clash the first; y is idle in [6c, 7c).
+    var x: Snap = .{ .id = 1, .at = 2 * c, .base = 4 * c, .end = 6 * c, .path = 1, .buf = undefined };
+    var y: Snap = .{ .id = 2, .at = c, .base = 6 * c, .end = 7 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &x);
+    try ln.snaps.append(gpa, &y);
+    const live = [_][2]usize{ .{ 0, 5 * c }, .{ 7 * c, 12 * c } };
+    try std.testing.expectError(error.ContextFull, ln.placeKept(&live, 2 * c, null));
+    try std.testing.expect(!x.stale and !y.stale);
 }
 
 test "kept states give their room least recently used first: a resumed one goes last" {
@@ -3327,6 +4164,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.ring_view = ring_view;
     m.spans = .empty;
     m.fill_seq = &.{};
+    m.loop = null;
     m.fill_slot = 0;
     m.ahead = null;
     m.ahead_planned = false;

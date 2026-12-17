@@ -2,7 +2,7 @@
 //! them (row-major through the transposed column-major call). For reproducible bytes the handle never uses atomics
 //! (HIPBLAS_ATOMICS_NOT_ALLOWED), takes host scalars, and works in a fixed workspace from the engine's arena, which also
 //! keeps its calls capturable into graphs. Values and prototypes are checked against the headers by hipblas_abi_check.c.
-//! The vision MLP's bf16 linear (cublas.zig linearBf16) has no counterpart: the HIP build serves text only.
+//! Loop LoRA uses row-major BF16 operands with FP32 compute and BF16 or FP32 writeback.
 const std = @import("std");
 const gpu = @import("gpu");
 
@@ -33,6 +33,7 @@ pub const Api = struct {
     hipblasSetAtomicsMode: *const fn (Handle, c_int) callconv(.c) S,
     hipblasSgemm: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const f32, CP, c_int, CP, c_int, *const f32, P, c_int) callconv(.c) S,
     hipblasGemmEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, CP, CP, c_int, c_int, CP, c_int, c_int, CP, P, c_int, c_int, c_int, c_int) callconv(.c) S,
+    hipblasGemmStridedBatchedEx: ?*const fn (Handle, Op, Op, c_int, c_int, c_int, CP, CP, c_int, c_int, i64, CP, c_int, c_int, i64, CP, P, c_int, c_int, i64, c_int, c_int, c_int) callconv(.c) S,
 };
 
 /// One handle bound to a stream, with torch's workspace size, no atomics, host scalars.
@@ -50,7 +51,11 @@ pub const Blas = struct {
         var api: Api = undefined;
         const info = @typeInfo(Api).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            @field(api, name) = lib.lookup(T, name) orelse return error.MissingSymbol;
+            if (@typeInfo(T) == .optional) {
+                @field(api, name) = lib.lookup(@typeInfo(T).optional.child, name);
+            } else {
+                @field(api, name) = lib.lookup(T, name) orelse return error.MissingSymbol;
+            }
         }
         var b: Blas = .{ .lib = lib, .api = api };
         try check(api.hipblasCreate(&b.handle), "hipblasCreate");
@@ -92,6 +97,29 @@ pub const Blas = struct {
         try check(b.api.hipblasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @ptrFromInt(x), r_16bf, @intCast(ldx), &beta, @ptrFromInt(out), r_32f, @intCast(ldo), compute_32f, gemm_default), "hipblasGemmEx");
     }
 
+    /// Row-major C[m,n] = alpha * A[m,k] B[k,n] + beta * C[m,n], with independent row strides.
+    pub fn sgemm(b: *const Blas, a: u64, lda: usize, w: u64, ldw: usize, c: u64, ldc: usize, m: usize, n: usize, k: usize, alpha: f32, beta: f32) Error!void {
+        try check(b.api.hipblasSgemm(b.handle, .n, .n, @intCast(n), @intCast(m), @intCast(k), &alpha, @ptrFromInt(w), @intCast(ldw), @ptrFromInt(a), @intCast(lda), &beta, @ptrFromInt(c), @intCast(ldc)), "hipblasSgemm");
+    }
+
+    pub fn gemmBf16NN(b: *const Blas, a: u64, lda: usize, w: u64, ldw: usize, c: u64, ldc: usize, m: usize, n: usize, k: usize, alpha: f32, beta: f32) Error!void {
+        return b.gemmBf16NNImpl(a, lda, w, ldw, c, ldc, m, n, k, alpha, beta, r_16bf);
+    }
+
+    pub fn gemmBf16OutF32(b: *const Blas, a: u64, lda: usize, w: u64, ldw: usize, c: u64, ldc: usize, m: usize, n: usize, k: usize, alpha: f32, beta: f32) Error!void {
+        return b.gemmBf16NNImpl(a, lda, w, ldw, c, ldc, m, n, k, alpha, beta, r_32f);
+    }
+
+    fn gemmBf16NNImpl(b: *const Blas, a: u64, lda: usize, w: u64, ldw: usize, c: u64, ldc: usize, m: usize, n: usize, k: usize, alpha: f32, beta: f32, out_type: c_int) Error!void {
+        try check(b.api.hipblasGemmEx(b.handle, .n, .n, @intCast(n), @intCast(m), @intCast(k), &alpha, @ptrFromInt(w), r_16bf, @intCast(ldw), @ptrFromInt(a), r_16bf, @intCast(lda), &beta, @ptrFromInt(c), out_type, @intCast(ldc), compute_32f, gemm_default), "hipblasGemmEx");
+    }
+
+    /// Same NN product for `batches` matrices. Strides are elements (not bytes), including interleaved groups.
+    pub fn gemmBf16StridedBatched(b: *const Blas, a: u64, lda: usize, sa: usize, w: u64, ldw: usize, sw: usize, c: u64, ldc: usize, sc: usize, m: usize, n: usize, k: usize, batches: usize, alpha: f32, beta: f32) Error!void {
+        const run = b.api.hipblasGemmStridedBatchedEx orelse return error.MissingSymbol;
+        try check(run(b.handle, .n, .n, @intCast(n), @intCast(m), @intCast(k), &alpha, @ptrFromInt(w), r_16bf, @intCast(ldw), @intCast(sw), @ptrFromInt(a), r_16bf, @intCast(lda), @intCast(sa), &beta, @ptrFromInt(c), r_16bf, @intCast(ldc), @intCast(sc), @intCast(batches), compute_32f, gemm_default), "hipblasGemmStridedBatchedEx");
+    }
+
     /// torch.matmul of x [rows, k] fp32 and v [1, k] fp32 transposed (the DSpark confidence head): out [rows] fp32
     /// (cublas.zig's call: C^T = v^T x^T untransposed, m = 1, n = rows, lda = 1, ldb = k, ldc = 1).
     pub fn xv(b: *const Blas, x: u64, v: u64, out: u64, rows: usize, k: usize) Error!void {
@@ -104,5 +132,5 @@ pub const Blas = struct {
 extern fn tf_hipblas_abi_checked() c_int;
 
 test "hipBLAS prototypes and values agree with the installed headers" {
-    try std.testing.expectEqual(@as(c_int, 8), tf_hipblas_abi_checked());
+    try std.testing.expectEqual(@as(c_int, 9), tf_hipblas_abi_checked());
 }
