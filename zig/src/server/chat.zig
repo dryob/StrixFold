@@ -153,6 +153,40 @@ fn flag(f: Value, key: []const u8) ?bool {
     return v.truthy();
 }
 
+/// `effort` is the resolved server/request effort, not the template's implicit default.
+fn resolveLoopPolicy(mode: []const u8, thinking: bool, effort: ?[]const u8) api.LoopPolicy {
+    if (std.mem.eql(u8, mode, "think")) {
+        const low = if (effort) |e| for ([_][]const u8{ "none", "minimal", "low", "medium" }) |name| {
+            if (std.mem.eql(u8, name, e)) break true;
+        } else false else false;
+        return if (thinking and !low) .think_only else .off;
+    }
+    if (std.mem.eql(u8, mode, "effort_think")) {
+        const high = if (effort) |e| for ([_][]const u8{ "high", "xhigh", "max" }) |name| {
+            if (std.mem.eql(u8, name, e)) break true;
+        } else false else false;
+        return if (thinking and high) .think_only else .off;
+    }
+    return .always;
+}
+
+test "recurrent loop policy follows effective thinking and effort" {
+    const cases = [_]struct { []const u8, bool, ?[]const u8, api.LoopPolicy }{
+        .{ "", false, null, .always },
+        .{ "think", false, null, .off },
+        .{ "think", false, "high", .off },
+        .{ "think", true, null, .think_only },
+        .{ "think", true, "medium", .off },
+        .{ "think", true, "high", .think_only },
+        .{ "effort_think", false, "max", .off },
+        .{ "effort_think", true, null, .off },
+        .{ "effort_think", true, "low", .off },
+        .{ "effort_think", true, "xhigh", .think_only },
+        .{ "effort_think", true, "max", .think_only },
+    };
+    for (cases) |c| try std.testing.expectEqual(c[3], resolveLoopPolicy(c[0], c[1], c[2]));
+}
+
 /// A request rendered and checked but not submitted; it holds the preparing count until generate or release.
 pub const Prepared = struct {
     input: Input,
@@ -230,11 +264,15 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
     };
     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
+    if (srv.info.recurrent_loop) {
+        const mode = if (std.c.getenv("LOOP_MODE")) |v| std.mem.span(v) else "think";
+        request.loop_policy = resolveLoopPolicy(mode, thinking, effort);
+    }
     if (thinking) {
         const budget_field = f.get("thinking_budget");
         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
-        if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
+        if ((budget > 0 or request.loop_guard or request.loop_policy == .think_only) and srv.think_close.len > 0) {
             if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
             request.think_close = srv.think_close;
             request.think_end = srv.think_close_end;

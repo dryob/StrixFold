@@ -14,32 +14,15 @@ const Allocator = std.mem.Allocator;
 const posix = std.posix;
 
 var stop_requested: std.atomic.Value(bool) = .init(false);
-const default_shutdown_grace_s = 5;
-// Leave headroom under the Tier S rank-0 container's 40-second stop timeout.
-const max_shutdown_grace_s = 35;
-
-fn shutdownGrace(value: []const u8) ?u8 {
-    if (value.len == 0) return default_shutdown_grace_s;
-    if (value[0] == '0') return null;
-    for (value) |c| if (!std.ascii.isDigit(c)) return null;
-    const seconds = std.fmt.parseInt(u8, value, 10) catch return null;
-    return if (seconds <= max_shutdown_grace_s) seconds else null;
-}
+const shutdown_grace_s = 5;
 
 fn onStop(_: posix.SIG) callconv(.c) void {
     stop_requested.store(true, .release);
 }
 
-/// Install once in the process entry point, before model loading. The watchdog
-/// stays armed through the caller's engine close and final process exit.
-pub fn installSignals(environ: *const std.process.Environ.Map) !void {
-    const grace_s = shutdownGrace(environ.get("TENSORFOLD_SHUTDOWN_GRACE_S") orelse "") orelse {
-        log_time.print("tensorfold: TENSORFOLD_SHUTDOWN_GRACE_S must be whole seconds from 1 to {d} (unset or empty: {d})\n", .{
-            max_shutdown_grace_s, default_shutdown_grace_s,
-        });
-        return error.InvalidShutdownGrace;
-    };
-    const watchdog = try std.Thread.spawn(.{}, watchShutdown, .{grace_s});
+/// Install before model load; the shutdown watchdog stays armed through engine close and process exit.
+pub fn installSignals() !void {
+    const watchdog = try std.Thread.spawn(.{}, watchShutdown, .{});
     watchdog.detach();
     const stop: posix.Sigaction = .{ .handler = .{ .handler = onStop }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.TERM, &stop, null);
@@ -52,12 +35,11 @@ pub fn stopping() bool {
     return stop_requested.load(.acquire);
 }
 
-fn watchShutdown(grace_s: u8) void {
-    // Do not use the server, its IO, a libc exit handler or a logger here:
-    // any of them may have gone away or hold the lock that stalled shutdown.
+fn watchShutdown() void {
+    // Avoid the server, its IO, libc exit handlers and logging: they may be gone or holding a shutdown lock.
     const tick: std.c.timespec = .{ .sec = 0, .nsec = 25 * std.time.ns_per_ms };
     while (!stopping()) _ = std.c.nanosleep(&tick, null);
-    const deadline = monotonicNs() + @as(i64, grace_s) * std.time.ns_per_s;
+    const deadline = monotonicNs() + shutdown_grace_s * std.time.ns_per_s;
     while (true) {
         const ns = deadline - monotonicNs();
         if (ns <= 0) break;
@@ -213,8 +195,6 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     lis.close();
     srv.stopConnections();
     if (drawing) ticker.finish();
-    // Socket shutdown wakes I/O, not an active engine dispatch. Keep the
-    // server and caller-owned engine alive until every worker releases them.
     while (srv.open_connections.load(.acquire) > 0) std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
     return 0;
 }

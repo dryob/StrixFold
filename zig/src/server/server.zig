@@ -314,8 +314,7 @@ pub const Server = struct {
     /// Accepts connections until ``stop`` is set, each on its own thread.
     pub fn serve(srv: *Server, listener: listener_mod.Listener, stop: *const std.atomic.Value(bool)) void {
         while (listener.accept(stop)) |c| {
-            // Count ownership before spawn: after the accept loop ends, a worker
-            // that hasn't started yet must still keep the server alive.
+            // Count ownership before spawn so even a worker that has not started keeps the server alive.
             _ = srv.open_connections.fetchAdd(1, .acq_rel);
             const t = std.Thread.spawn(.{ .stack_size = 8 << 20 }, connection, .{ srv, c, stop }) catch {
                 _ = std.posix.system.close(c.fd);
@@ -328,8 +327,7 @@ pub const Server = struct {
 
     const Connection = struct { fd: std.posix.socket_t, node: std.DoublyLinkedList.Node = .{} };
 
-    /// Called after acceptance stops. Wake reads and writes, including idle
-    /// keep-alives. Each worker still owns its descriptor and closes it itself.
+    /// After acceptance stops, wake blocked socket IO; each worker still owns and closes its descriptor.
     pub fn stopConnections(srv: *Server) void {
         srv.connections_mutex.lockUncancelable(srv.io);
         defer srv.connections_mutex.unlock(srv.io);

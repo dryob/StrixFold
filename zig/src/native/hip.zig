@@ -156,10 +156,12 @@ const Host = struct {
     cache: ?api.prompt_cache.Store = null, // kept prompt states, when the family keeps them
     cache_images: bool = false, // the family resumes and keeps prompts with images (its pass keys them by picture)
     snap_vt: api.prompt_cache.Snapshots.VTable = undefined,
+    corpus: ?lanes.Corpus = null, // earlier requests' outputs for the copy drafter (TENSORFOLD_COPY_CORPUS)
 
     fn close(p: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(p));
         h.host.stop();
+        if (h.corpus) |*cp| cp.deinit();
         h.core.deinit();
         h.cfg.deinit(h.gpa);
         if (h.gpu) |g| g.ctx.makeCurrent() catch {};
@@ -189,20 +191,47 @@ const Host = struct {
         errdefer h.cfg.deinit(h.gpa);
         // TF_LANES_FROZEN_TIMING=1: widths from the tables only, never from measured round times (repeatable runs)
         if (getenv("TF_LANES_FROZEN_TIMING")) |v| h.cfg.frozen_timing = !std.mem.eql(u8, v, "0");
+        // TF_LANES_COPY_NO_HEAD=1: no head pass before a copy window (0 drafts, not 1; drafts only, the same text)
+        if (getenv("TF_LANES_COPY_NO_HEAD")) |v| h.cfg.copy_no_head = v.len > 0 and !std.mem.eql(u8, v, "0");
         if (getenv("TF_DS_DRAFT_BYPASS_AT")) |v| try h.cfg.setDraftBypassAt(try std.fmt.parseInt(u32, v, 10));
         h.clock = .{ .io = io };
         h.core = lanes.Engine.init(h.gpa, &h.cfg, h.backend(), h.clock.clock());
         errdefer h.core.deinit();
         // TF_FILL_SLICE_MS=N: a prompt pass reads N ms of chunks between the decoding streams' rounds (0: whole passes)
         var served = info;
+        served.prompt_batch = h.vtable.prefill_pair != null;
         if (getenv("TF_FILL_SLICE_MS")) |v| served.fill_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         // TF_FILL_CUT_IN=T: between such a pass's slices a waiting prompt of at most T tokens reads whole (0: none)
         if (getenv("TF_FILL_CUT_IN")) |v| served.fill_cut_in = try std.fmt.parseInt(u32, v, 10);
+        // The HTTP host is rank 0; the follower does not read these scheduling settings.
+        if (getenv("TF_CUTIN_GROUP_MAX")) |v| if (v.len != 0) {
+            served.cutin_group_max = @max(1, try std.fmt.parseInt(u32, v, 10));
+        };
+        if (std.mem.eql(u8, getenv("TF_FILL_ROUNDS_AUTO") orelse "", "1")) {
+            served.fill_rounds_stream = 3;
+            if (getenv("TF_FILL_ROUNDS_STREAM")) |v| if (v.len != 0) {
+                const n = try std.fmt.parseInt(u32, v, 10);
+                if (n < 1 or n > 8) return error.InvalidFillRoundsStream;
+                served.fill_rounds_stream = n;
+            };
+        }
         // TF_DS_TOWER_SLICE_MS=N: while streams decode, the tower runs N ms between their rounds (empty, 0: free)
         if (getenv("TF_DS_TOWER_SLICE_MS")) |v| if (v.len > 0) {
             served.tower_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         };
         h.host = api.LaneHost.init(h.gpa, io, &h.core, served);
+        h.host.copy_proposer_fixes = if (getenv("TF_DS_COPY_PROPOSER_FIXES")) |v| std.mem.eql(u8, v, "1") else false;
+        // the copy drafter's cross-request corpus: the last TENSORFOLD_COPY_CORPUS generated tokens (unset, empty or 0:
+        // off, the default; 1048576: ~40 MB with its index). Drafts only: the target still decides every token
+        const corpus_tokens = (envNumber(getenv("TENSORFOLD_COPY_CORPUS")) catch return error.InvalidCopyCorpus) orelse 0;
+        if (corpus_tokens > 0) {
+            h.corpus = if (h.host.copy_proposer_fixes) lanes.Corpus.initRanked(h.gpa, corpus_tokens) else lanes.Corpus.init(h.gpa, corpus_tokens);
+            h.host.corpus = &h.corpus.?;
+        }
+        errdefer if (h.corpus) |*cp| {
+            cp.deinit();
+            h.corpus = null;
+        };
         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
         h.host.explain = explain;
         h.host.failed = failed;
@@ -232,6 +261,12 @@ const Host = struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, budget_ns: u64) anyerror!bool {
                     const x = bind(p);
                     return x.inner.vtable.prefill_slice.?(x.inner.ptr, s, budget_ns);
+                }
+            }.f else null,
+            .prefill_pair = if (v.prefill_pair != null) struct {
+                fn f(p: *anyopaque, a: *lanes.Stream, b: *lanes.Stream) anyerror!bool {
+                    const x = bind(p);
+                    return x.inner.vtable.prefill_pair.?(x.inner.ptr, a, b);
                 }
             }.f else null,
             .first = struct {

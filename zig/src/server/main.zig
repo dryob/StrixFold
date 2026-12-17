@@ -57,10 +57,7 @@ pub fn main(init: std.process.Init) !u8 {
         },
         else => |x| return x,
     };
-    serve.installSignals(init.environ_map) catch |err| switch (err) {
-        error.InvalidShutdownGrace => return 2,
-        else => return err,
-    };
+    try serve.installSignals();
     var problem: []const u8 = "";
     const dir = try hub.resolve(a, io, init.environ_map, args.model, &problem) orelse return fail(problem);
     if (serve.stopping()) return 0;
