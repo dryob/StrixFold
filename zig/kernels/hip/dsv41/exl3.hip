@@ -16,6 +16,7 @@
  *
  * gfx11.5 WMMA fragments (wave32): A lane l, half r -> A[row l & 15][k r]; B lane l, half r -> B[k r][col l & 15];
  * C lane l, float r -> C[row 2 r + (l >> 4)][col l & 15]; A and B are replicated across the two half-waves.
+ * gfx12 instead slices A and B across the lane groups and gives each group eight consecutive output rows.
  * Tile format (format.py, after ExLlamaV3, MIT, Copyright (c) 2025 Turboderp): K2 half-bits a value, 4 K2 u32 words a
  * tile, an MSB-first bit stream whose value p is the 16-bit window ending at E(p) (mod 128 K2), placed at row
  * 2 (l % 4) + (j & 1) + 8 ((j >> 1) & 1), column l / 4 + 8 (j >> 2) for l = p / 8, j = p % 8.
@@ -259,13 +260,25 @@ __device__ __forceinline__ void load16h_k(const _Float16* p, int sw, uint4& lo, 
     }
 }
 
-__device__ __forceinline__ f32x8 wmma(const f16x16& a, const f16x16& b, const f32x8& c) {
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+// helper/build.sh cuts from this declaration through the next lds_fence, including the WMMA header.
+__device__ __forceinline__ f32x8 wmma(const f16x16&, const f16x16&, const f32x8&, bool own_first = false);
+
+} // namespace
+#include "wmma_layout.h"
+namespace {
+
+__device__ __forceinline__ f32x8
+wmma(const f16x16& a, const f16x16& b, const f32x8& c, bool own_first) {
+    return tf_ds_wmma::f16_mma(a, b, c, threadIdx.x & 31, own_first);
 }
 
 __device__ __forceinline__ void lds_fence() {
     __builtin_amdgcn_wave_barrier();
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#else
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
 }
 
 // One wave's k tiles [kt0, kt0 + n) of a 128-column strip (eight 16 x 16 tiles a k step, contiguous; steps `step` words
@@ -531,7 +544,7 @@ __device__ __forceinline__ void glinear_wide(const tf_ds_exl3_gargs& args, const
                 load16h_k(xrow[p] + 16 * kt, h, alo, ahi);
                 const f16x16 A = frag8(alo, ahi);
 #pragma unroll
-                for (int j = 0; j < TPW; ++j) acc[p][j] = wmma(A, B[j], acc[p][j]);
+                for (int j = 0; j < TPW; ++j) acc[p][j] = wmma(A, B[j], acc[p][j], true);
             }
         }
     }
@@ -546,7 +559,7 @@ __device__ __forceinline__ void glinear_wide(const tf_ds_exl3_gargs& args, const
 #pragma unroll
             for (int j = 0; j < TPW; ++j)
 #pragma unroll
-                for (int r = 0; r < 8; ++r) red[(2 * r + h) * 128 + (t0 + j) * 16 + (lane & 15)] = acc[p][j][r];
+                for (int r = 0; r < 8; ++r) red[tf_ds_wmma::out_row(lane, r) * 128 + (t0 + j) * 16 + (lane & 15)] = acc[p][j][r];
             __syncthreads();
             for (int r = wave; r < R; r += WK) {
                 float v[4];
@@ -564,7 +577,7 @@ __device__ __forceinline__ void glinear_wide(const tf_ds_exl3_gargs& args, const
         for (int j = 0; j < TPW; ++j)
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                const int row = 16 * p + 2 * r + h;
+                const int row = 16 * p + tf_ds_wmma::out_row(lane, r);
                 if (row < M) Z[((size_t)split * M + row) * N + col0 + (t0 + j) * 16 + (lane & 15)] = acc[p][j][r];
             }
     }
@@ -1011,7 +1024,7 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
                 for (int j = 0; j < 4; ++j)
 #pragma unroll
                     for (int r = 0; r < 8; ++r)
-                        cs[(ii * 16 + 2 * r + (lane >> 4)) * CSW + (wc * 4 + j) * 16 + (lane & 15)] = acc[i0 + ii][j][r];
+                        cs[(ii * 16 + tf_ds_wmma::out_row(lane, r)) * CSW + (wc * 4 + j) * 16 + (lane & 15)] = acc[i0 + ii][j][r];
         }
         __syncthreads();
         for (int rr = wave; rr < 32; rr += 8) {
@@ -1462,7 +1475,7 @@ __device__ __forceinline__ void jm_gemm_body(const _Float16* xh, const uint32_t*
                 for (int j = 0; j < 4; ++j)
 #pragma unroll
                     for (int r = 0; r < 8; ++r)
-                        cs[(ii * 16 + 2 * r + (lane >> 4)) * CSW + (wc * 4 + j) * 16 + (lane & 15)] = acc[i0 + ii][j][r];
+                        cs[(ii * 16 + tf_ds_wmma::out_row(lane, r)) * CSW + (wc * 4 + j) * 16 + (lane & 15)] = acc[i0 + ii][j][r];
         }
         jm_gemm_lds_barrier();
         for (int rr = wave; rr < 32; rr += 8) {
@@ -1996,7 +2009,7 @@ __device__ __forceinline__ void grouped_mma_body(const __half* X0, const __half*
     for (int j = 0; j < 2; ++j)
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int r = rows_sh[rg * 16 + 2 * i + (lane >> 4)];
+            const int r = rows_sh[rg * 16 + tf_ds_wmma::out_row(lane, i)];
             if (r >= 0) Z[((size_t)mat * P + r) * N + (nt0 + 2 * cg + j) * 16 + (lane & 15)] = acc[j][i];
         }
 }
@@ -2044,8 +2057,8 @@ __device__ __forceinline__ void rows_tiles(const uint32_t* T, int NTILES, int kt
             uint32_t own[4];
             decode_own<K2>(st + t * TW, win, own);
             const f16x16 B = bfrag_from_own(own, lane);
-            acc[0][t] = wmma(A0, B, acc[0][t]);
-            if (live1) acc[1][t] = wmma(A1, B, acc[1][t]);
+            acc[0][t] = wmma(A0, B, acc[0][t], true);
+            if (live1) acc[1][t] = wmma(A1, B, acc[1][t], true);
         }
         __builtin_amdgcn_wave_barrier();
     }
@@ -2097,7 +2110,7 @@ __device__ __forceinline__ void grouped_rows_body(const __half* X0, const __half
         for (int t = 0; t < 2; ++t)
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int r = rows_sh[16 * g + 2 * i + (lane >> 4)];
+                const int r = rows_sh[16 * g + tf_ds_wmma::out_row(lane, i)];
                 if (r >= 0) Z[(((size_t)mat * SK + split) * P + r) * N + (ntw + t) * 16 + (lane & 15)] = acc[g][t][i];
             }
 }

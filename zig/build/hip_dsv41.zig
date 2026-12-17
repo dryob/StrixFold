@@ -129,6 +129,8 @@ pub fn codeObject(b: *std.Build, o: Options, src: []const u8, name: []const u8, 
     const run = b.addSystemCommand(&.{ o.hipcc, b.fmt("--offload-arch={s}", .{o.arch}) });
     run.addFileInput(version);
     run.addFileInput(b.path("zig/kernels/hip/dsv41/abi.h"));
+    run.addFileInput(b.path("zig/kernels/hip/dsv41/wmma_layout.h"));
+    if (std.mem.endsWith(u8, src, "/exl3_pf.hip")) run.addFileInput(b.path("zig/kernels/hip/dsv41/pf_b_words.h"));
     run.addArgs(&hip_flags);
     run.addArg(b.fmt("--rocm-path={s}", .{o.rocm}));
     run.addArg(b.fmt("--rocm-device-lib-path={s}", .{o.device_lib}));
