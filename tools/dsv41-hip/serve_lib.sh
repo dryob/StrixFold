@@ -94,6 +94,7 @@ serve_load() {
   # the switch acts only on drafted TP2 shared rounds that can hold that many streams; elsewhere it is off
   if [ "$DRAFTS" != 1 ] || [ "$WORLD" != 2 ] || [ "$DRAFT_BYPASS_AT" -gt "$STREAMS" ]; then DRAFT_BYPASS_AT=0; fi
   for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD LOG_TIME; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
+  serve_head_argmax_check
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
@@ -112,13 +113,12 @@ serve_load() {
   fi
 }
 
-# Validate the next launch without making an already-running rank depend on its startup grace setting.
-serve_check_shutdown_grace() {
-  [ -n "${SHUTDOWN_GRACE_S:-}" ] || return 0
-  [[ $SHUTDOWN_GRACE_S =~ ^[1-9][0-9]?$ ]] && [ "$SHUTDOWN_GRACE_S" -le 35 ] ||
-    die "SHUTDOWN_GRACE_S must be whole seconds from 1 to 35 (unset or empty: server default)"
-  [ "${STOP_TIMEOUT_S:-}" -gt "$SHUTDOWN_GRACE_S" ] 2>/dev/null ||
-    die "STOP_TIMEOUT_S must be greater than SHUTDOWN_GRACE_S"
+serve_head_argmax_check() {
+  case ${HEAD_ARGMAX:-} in
+    ''|0) ;;
+    1|check) [ "$WORLD" = 2 ] || die 'HEAD_ARGMAX needs WORLD=2';;
+    *) die 'HEAD_ARGMAX must be empty, 0, 1 or check';;
+  esac
 }
 
 # serve_disk_on: true when the configuration turns sf-disk on (PROMPT_DISK_GIB > 0).
@@ -213,10 +213,10 @@ serve_env() {
     TF_DS_MODALITIES="$MODALITIES" TF_DS_GRAPHS="$GRAPHS" TF_DS_ARENA_GIB="$ARENA_GIB"
     TF_COLL_STRIPE_MIB="$COLL_STRIPE_MIB" TF_COLL_RTO_MIN_US="$COLL_RTO_MIN_US" TF_COLL_PROGRESS_MS="$COLL_PROGRESS_MS"
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
-  if [ "$RANK" = 0 ] && [ -n "${SHUTDOWN_GRACE_S:-}" ]; then
-    SERVE_ENV+=(TENSORFOLD_SHUTDOWN_GRACE_S="$SHUTDOWN_GRACE_S")
-  fi
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
+  if [ "${STRIX_DECODE_ATTN:-0}" = 1 ]; then
+    SERVE_ENV+=(TF_DS_STRIX_DECODE_ATTN=1 "TF_DS_STRIX_DECODE_ATTN_MODULE=${STRIX_DECODE_ATTN_MODULE:-}")
+  fi
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")
@@ -237,13 +237,25 @@ serve_env() {
   [ -n "$ROUND_MS" ] && SERVE_ENV+=(TF_DS_ROUND_MS="$ROUND_MS")
   [ -n "$DRAFT_MS" ] && SERVE_ENV+=(TF_DS_DRAFT_MS="$DRAFT_MS")
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
+  if [ "$RANK" = 1 ] && [ "${STRIX_DENSE_VERIFY:-}" = 1 ]; then
+    SERVE_ENV+=(TF_DS_STRIX_DENSE_VERIFY=1 TF_DS_STRIX_DENSE_VERIFY_MODULE="${STRIX_DENSE_VERIFY_MODULE:-}")
+  fi
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
+  [ -n "${COPY_NO_HEAD:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_COPY_NO_HEAD="$COPY_NO_HEAD")
+  [ "${COPY_ADAPTIVE_DEPTH:-}" = 1 ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_COPY_ADAPTIVE_DEPTH=1)
+  # Rank 0 only: explicit width-16 opt-in to the existing adaptive greedy suffix-copy path.
+  [ "$RANK" = 0 ] && [ "${COPY_WIDTH:-${TF_DS_COPY_WIDTH:-}}" = 16 ] && SERVE_ENV+=(TF_DS_COPY_WIDTH=16)
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_SLICE_MS="$FILL_SLICE_MS")
   [ -n "${QUEUE_MAX:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MAX="$QUEUE_MAX")
   [ -n "${QUEUE_MIB:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MIB="$QUEUE_MIB")
   [ -n "${QUEUE_RETRY_S:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_RETRY_S="$QUEUE_RETRY_S")
   [ "$RANK" = 0 ] && [ "$FILL_CUT_IN" != 0 ] && SERVE_ENV+=(TF_FILL_CUT_IN="$FILL_CUT_IN")
+  [ "$RANK" = 0 ] && [ -n "${CUTIN_GROUP_MAX:-}" ] && SERVE_ENV+=(TF_CUTIN_GROUP_MAX="$CUTIN_GROUP_MAX")
+  if [ "$RANK" = 0 ] && [ "${FILL_ROUNDS_AUTO:-}" = 1 ]; then
+    SERVE_ENV+=(TF_FILL_ROUNDS_AUTO=1)
+    [ -n "${FILL_ROUNDS_STREAM:-}" ] && SERVE_ENV+=(TF_FILL_ROUNDS_STREAM="$FILL_ROUNDS_STREAM")
+  fi
   # the image keys, rank 0 only and only when on (rank 1's behaviour does not depend on them; --vision-image-memo: serve_cmd)
   [ "$RANK" = 0 ] && [ "$FILL_IMAGES" != 0 ] && SERVE_ENV+=(TF_DS_FILL_IMAGES="$FILL_IMAGES")
   [ "$RANK" = 0 ] && [ "$IMAGE_ROWS_CACHE_MIB" != 0 ] && SERVE_ENV+=(TF_DS_IMAGE_ROWS_CACHE_MIB="$IMAGE_ROWS_CACHE_MIB")
@@ -252,6 +264,9 @@ serve_env() {
   [ -n "${TRACE_ROUNDS:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_TRACE_ROUNDS="$TRACE_ROUNDS")
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
+  if [ "$RANK" = 1 ] && [ "${DECODE_SWEEP:-0}" = 1 ]; then
+    SERVE_ENV+=(TF_DS_DECODE_SWEEP=1 TF_DS_DECODE_SWEEP_MODULE="${DECODE_SWEEP_MODULE:-}")
+  fi
   # the prefetch's forked stream overlaps the graph's main branch only with HIP's segment scheduling (a debug variable)
   [ "$L2_PREFETCH" = 1 ] && SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1)
   # the split doubles Chunk's cap-independent buffers (+474 MB at 16K, +0.62-0.68 GiB per rank at 63,488): serve.conf keeps it on (PREFILL_SPLIT_LARGE=1); LARGE=0 clears it above 16384
@@ -261,7 +276,14 @@ serve_env() {
   fi
   [ -n "${PREFILL_SPLIT:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT="$PREFILL_SPLIT")
   [ -n "${PREFILL_SPLIT_ZIP:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT_ZIP="$PREFILL_SPLIT_ZIP")
+  [ -n "${COPY_CORPUS:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TENSORFOLD_COPY_CORPUS="$COPY_CORPUS")
+  [ "${COPY_PROPOSER_FIXES:-0}" = 1 ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_COPY_PROPOSER_FIXES=1)
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
+  case ${HEAD_ARGMAX:-} in 1|check) SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX");; esac
+  [ -n "${TF_DS_HEAD_ROW_SCALE:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ROW_SCALE="$TF_DS_HEAD_ROW_SCALE")
+  if [[ ${TF_DS_R3_AUX:-} == 1 ]]; then
+    SERVE_ENV+=(TF_DS_R3_AUX=1 "TF_DS_R3_AUX_MODULE=${TF_DS_R3_AUX_MODULE:-}")
+  fi
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
@@ -377,31 +399,23 @@ serve_unit_start() {
     die "systemd-run --user could not start unit $unit on $(hostname) (SPAWN_UNIT=1 needs a user manager)"
 }
 
-# serve_spawn PIDFILE LOG [--locked | --external-lock PIDFILE]: start SERVE_CMD with exactly SERVE_ENV under the
-# GPU lock. --locked requires this run's watcher; --external-lock names a live caller-owned holder's PID receipt.
-# The rank writes its own PID (not the lock wrapper's) on admission. With SPAWN_UNIT=1 it runs in a transient user
-# unit tfp-rank<R>-<run id>, otherwise as a nohup'd child of this session.
+# serve_spawn PIDFILE LOG LOCKED: start SERVE_CMD with exactly SERVE_ENV in the background (on ENGINE_CPUS when set),
+# under this box's GPU lock unless LOCKED is 1 (the caller holds it); PIDFILE gets the rank's own pid (not the lock
+# wrapper's: a signal to it reaches the rank), written once the lock is held and the rank starts. SPAWN_UNIT=1: the
+# rank runs as the transient user unit tfp-rank<R>-<run id> instead of a nohup'd child of this session.
 serve_spawn() {
-  local pidfile=$1 log=$2 lock=() admission=() pin=() wrap=() wv=WRAP$RANK
-  shift 2
-  case $#:${1:-} in
-    0:) lock=(flock -w "$LOCK_WAIT_S" /var/tmp/halo-gpu.lock);;
-    1:--locked) admission=(--locked "${pidfile%/*}/lock.pid");;
-    2:--external-lock)
-      [[ $2 = /* ]] || die "--external-lock needs an absolute holder PID file path"
-      admission=(--external-lock "$2");;
-    *) die "usage: start [--locked | --external-lock PIDFILE]";;
-  esac
+  local pidfile=$1 log=$2 locked=$3 lock=() pin=() wrap=() wv=WRAP$RANK
+  [ "$locked" = 1 ] || lock=(flock -w "$LOCK_WAIT_S" /var/tmp/halo-gpu.lock)
   [ -n "${ENGINE_CPUS:-}" ] && pin=(taskset -c "$ENGINE_CPUS")
   [ -n "${!wv:-}" ] && read -ra wrap <<< "${!wv}"
+  rm -f "$pidfile"
   local i
   if [ "$SPAWN_UNIT" = 1 ]; then
     local unit; unit=$(serve_unit "rank$RANK" "$(dirname "$pidfile")")
     : > "$log"
-    serve_unit_start "$unit" "$log" "${lock[@]}" "$SERVE_TOOLS/pidexec.sh" "$pidfile" "${admission[@]}" \
-      "${pin[@]}" env -i "${SERVE_ENV[@]}" "${wrap[@]}" "${SERVE_CMD[@]}"
+    serve_unit_start "$unit" "$log" "${lock[@]}" "$SERVE_TOOLS/pidexec.sh" "$pidfile" "${pin[@]}" env -i "${SERVE_ENV[@]}" "${wrap[@]}" "${SERVE_CMD[@]}"
     for i in $(seq 1 "$LOCK_WAIT_S"); do
-      [ -n "$(serve_pid "$pidfile")" ] && return 0
+      [ -s "$pidfile" ] && return 0
       systemctl --user is-active --quiet "$unit" || die "the rank did not start (unit $unit ended: lock wait or exec failed; $log)"
       sleep 1
     done
@@ -409,11 +423,10 @@ serve_spawn() {
     die "the GPU lock on $(hostname) was not free within ${LOCK_WAIT_S}s"
   fi
   # in the run's directory (the log's): the deployment is read-only, and a wrapper (rocprofv3) writes beside it
-  (cd "$(dirname "$log")" && exec nohup "${lock[@]}" "$SERVE_TOOLS/pidexec.sh" "$pidfile" "${admission[@]}" \
-    "${pin[@]}" env -i "${SERVE_ENV[@]}" "${wrap[@]}" "${SERVE_CMD[@]}") </dev/null >"$log" 2>&1 &
+  (cd "$(dirname "$log")" && exec nohup "${lock[@]}" sh -c 'echo $$ > "$0"; exec "$@"' "$pidfile" "${pin[@]}" env -i "${SERVE_ENV[@]}" "${wrap[@]}" "${SERVE_CMD[@]}") </dev/null >"$log" 2>&1 &
   local wrapper=$!
   for i in $(seq 1 "$LOCK_WAIT_S"); do
-    [ -n "$(serve_pid "$pidfile")" ] && return 0
+    [ -s "$pidfile" ] && return 0
     kill -0 "$wrapper" 2>/dev/null || die "the rank did not start (lock wait or exec failed; $log)"
     sleep 1
   done
@@ -424,83 +437,51 @@ serve_spawn() {
 serve_latest() { basename "$(readlink "$RUN_ROOT/latest" 2>/dev/null)" 2>/dev/null || true; }
 
 # serve_pid FILE: the live pid in FILE, or nothing.
-serve_pid() (
-  source "$SERVE_TOOLS/pidfile.sh"
-  pidfile_live "$1" || true
-)
+serve_pid() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null && cat "$1"; return 0; }
 
 # serve_stop PIDFILE NAME: SIGTERM, then SIGKILL after STOP_TIMEOUT_S.
-serve_stop() (
-  source "$SERVE_TOOLS/pidfile.sh"
-  local pid identity; pid=$(serve_pid "$1")
+serve_stop() {
+  local pid; pid=$(serve_pid "$1")
   [ -n "$pid" ] || { echo "$2: not running"; return 0; }
-  identity=$(pidfile_identity "$pid" 2>/dev/null) || return 0
-  [ "$(serve_pid "$1")" = "$pid" ] && kill -TERM "$pid" 2>/dev/null || return 0
+  kill -TERM "$pid"
   local i
-  for i in $(seq 1 "$STOP_TIMEOUT_S"); do
-    [ "$(pidfile_identity "$pid" 2>/dev/null)" = "$identity" ] || { echo "$2: stopped ($pid)"; return 0; }
-    sleep 1
-  done
-  if [ "$(pidfile_identity "$pid" 2>/dev/null)" = "$identity" ] && kill -KILL "$pid" 2>/dev/null; then
-    echo "$2: sent SIGKILL after ${STOP_TIMEOUT_S}s ($pid)"
-  fi
-)
+  for i in $(seq 1 "$STOP_TIMEOUT_S"); do kill -0 "$pid" 2>/dev/null || { echo "$2: stopped ($pid)"; return 0; }; sleep 1; done
+  kill -KILL "$pid" 2>/dev/null || true
+  echo "$2: killed after ${STOP_TIMEOUT_S}s ($pid)"
+}
 
 # serve_lock_hold DIR [WAIT_S]: hold this box's GPU lock for the run (a holder process; its pid in DIR/lock.pid once
 # held), waiting at most WAIT_S (default LOCK_WAIT_S); a holder that did not get it in time is taken down, never left.
 # The holder (lock_watch.sh) lets the lock go when this box's rank (DIR/rank<R>.pid) ends, also when nothing stopped it.
 serve_lock_hold() {
   local dir=$1 wait=${2:-$LOCK_WAIT_S} i
-  local watch=("$SERVE_TOOLS/lock_watch.sh" "$dir/rank$RANK.pid" "${LOCK_STARTUP_S:-}" "$dir/lock.pid")
-  [ -z "$(serve_pid "$dir/lock.pid")" ] || die "run already holds the GPU lock: $dir"
+  rm -f "$dir/lock.pid"
+  [ -n "$(serve_pid "$dir/rank$RANK.pid")" ] || rm -f "$dir/rank$RANK.pid"  # an earlier rank's, in a reused run dir
   if [ "$SPAWN_UNIT" = 1 ]; then  # the holder as a unit (tfp-lock<R>-<run id>): it must outlive this session too
     local unit; unit=$(serve_unit "lock$RANK" "$dir")
-    serve_unit_start "$unit" "$dir/lock.log" flock -F -w "$wait" /var/tmp/halo-gpu.lock "${watch[@]}"
+    serve_unit_start "$unit" "$dir/lock.log" flock -w "$wait" /var/tmp/halo-gpu.lock "$SERVE_TOOLS/pidexec.sh" "$dir/lock.pid" \
+      "$SERVE_TOOLS/lock_watch.sh" "$dir/rank$RANK.pid"
     for i in $(seq 1 "$wait"); do
-      [ -n "$(serve_pid "$dir/lock.pid")" ] && return 0
+      [ -s "$dir/lock.pid" ] && return 0
       systemctl --user is-active --quiet "$unit" || break
       sleep 1
     done
-    serve_lock_finish "$dir" systemctl --user stop "$unit" && return 0
+    [ -s "$dir/lock.pid" ] && return 0
+    systemctl --user stop "$unit" >/dev/null 2>&1 || true; rm -f "$dir/lock.pid"
     die "the GPU lock on $(hostname) was not free within ${wait}s"
   fi
-  nohup flock -F -w "$wait" /var/tmp/halo-gpu.lock "${watch[@]}" </dev/null >"$dir/lock.log" 2>&1 &
+  nohup flock -w "$wait" /var/tmp/halo-gpu.lock sh -c "echo \$\$ > '$dir/lock.pid'; exec '$SERVE_TOOLS/lock_watch.sh' '$dir/rank$RANK.pid'" \
+    </dev/null >/dev/null 2>&1 &
   local holder=$!
   for i in $(seq 1 "$wait"); do
-    [ -n "$(serve_pid "$dir/lock.pid")" ] && return 0
+    [ -s "$dir/lock.pid" ] && return 0
     kill -0 "$holder" 2>/dev/null || break
     sleep 1
   done
-  serve_lock_finish "$dir" kill "$holder" && return 0
+  [ -s "$dir/lock.pid" ] && return 0
+  # flock gave up, or got the lock just now: its child (the sleeping holder) and flock itself go
+  pkill -P "$holder" 2>/dev/null; kill "$holder" 2>/dev/null; rm -f "$dir/lock.pid"
   die "the GPU lock on $(hostname) was not free within ${wait}s"
 }
 
-# A holder which has published wins; otherwise cancel the pending acquisition under its publication guard.
-serve_lock_finish() (
-  local dir=$1; shift
-  exec 9>"$dir/rank$RANK.pid.guard" && flock -x 9 || return 1
-  [ -n "$(serve_pid "$dir/lock.pid")" ] && return 0
-  "$@" >/dev/null 2>&1 || true
-  return 1
-)
-
-serve_lock_release() (
-  local rankpid=$1/rank$RANK.pid file=$1/lock.pid
-  [ -d "$1" ] || return 0
-  source "$SERVE_TOOLS/pidfile.sh"
-  exec 9>"$rankpid.guard" && flock -x 9 || return 1
-  if pidfile_live "$rankpid" >/dev/null; then
-    echo "GPU lock not released: rank $RANK is still running" >&2
-    return 1
-  fi
-  # A new watcher sees the withdrawal under the same guard. A legacy watcher requires a signal.
-  if [ ! -e "$file.identity" ]; then
-    local pid; pid=$(serve_pid "$file")
-    if [ -n "$pid" ] && ! tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fxq -- "$rankpid"; then
-      echo "GPU lock not released: cannot identify the legacy watcher for rank $RANK" >&2
-      return 1
-    fi
-    [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
-  fi
-  rm -f -- "$file" "$file.deadline"
-)
+serve_lock_release() { local pid; pid=$(serve_pid "$1/lock.pid"); [ -n "$pid" ] && kill "$pid"; rm -f "$1/lock.pid"; return 0; }

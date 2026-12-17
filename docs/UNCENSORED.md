@@ -102,10 +102,11 @@ The F32 `layers.{i}.{projection}.edit.r` is `[k, D]` (the rows are the donor's b
 before applying `g ⊙ (y − α Rᵀ(Ry))`. Legacy `[D]` files still use the original rank-one kernel; rank-k edits with
 `k > 1` need a kit with `dense.edit_k`.
 
-With Tier S decode offload (`TF_DS_R9700=shared`) the helper computes every layer's shared expert from its own
-`weights.bin`, and the ranks add that output without an edit. This tree has no tool that stages an edited
-`weights.bin`, so under Tier S only the `attn.wo_b` part of the edit applies. Serve without `TF_DS_R9700` to apply the
-full edit.
+For Tier S decode offload, stage its shared-expert `weights.bin` from the same base and edit using
+[`stage_shared.py`](../tools/dsv41-hip/tier-s/helper/stage_shared.py). A rank-k run falls back to the ranks if the
+helper cannot attest to the matching edit. For live P14 prefill (`TF_DS_TAIL_LIVE=1`), also stage the separate
+[P14 pack](../tools/dsv41-hip/tier-s/tail/README.md#prepare-s1-only-cpu-outside-scoring) with the same edit and use a
+matching helper build. Rank 0 checks the P14 pack's edit ID before enabling tail replay.
 
 ## How the engine does it
 
