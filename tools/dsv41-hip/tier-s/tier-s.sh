@@ -124,17 +124,12 @@ attach_all() { # the attach sequence: dock, pin, checks, helper. 0 = helper READ
   if helper_ready; then say "attach: helper READY"; echo "ready" >> "$RUN/boot.txt"; return 0; fi
   systemctl stop "$hu"; WHY="no-helper: the helper did not become READY"; say "attach: $WHY"; return 1
 }
-start_rank0() {
-  local status
-  systemctl start "$ru" || { status=$?; say "$1: rank 0 start failed"; return "$status"; }
-}
 late_attach() { # the guard's: rank 0 has been serving plain since boot; stop it, attach, start it again (the pair restarts)
   say "late attach: stopping rank 0 (the router fallback answers)"
-  systemctl stop "$ru" || { say "late attach: stop failed; leaving the slab and degraded latch untouched"; return 1; }
+  systemctl stop "$ru"
   rm -f "$RUN/degraded" "$slab"
   attach_all || echo "$WHY" >> "$RUN/boot.txt"
-  start_rank0 "late attach" || return $?
-  say "late attach: rank 0 started (helper $(systemctl is-active "$hu"))"
+  systemctl start "$ru"; say "late attach: rank 0 started (helper $(systemctl is-active "$hu"))"
 }
 
 case "${1:-status}" in
@@ -161,9 +156,7 @@ case "${1:-status}" in
     exit 0;;
 
   helper-pre)
-    if [ ! -e "$slab" ]; then
-      gid=$(id -g "$u") && install -o "$uid" -g "$gid" -m 600 /dev/null "$slab"
-    fi;;
+    [ -e "$slab" ] || install -o 1000 -g 1000 -m 600 /dev/null "$slab";;
 
   rank0-pre)
     if [ -n "$(gpu)" ]; then   # an attached card and a GPU process outside the two isolated units must never meet
@@ -189,7 +182,7 @@ case "${1:-status}" in
   guard)
     say "guard: up (mode $(mode), card $(gpu || true))"
     origin=$(date +%s.%6N); n=0; upsn=0
-    exec 9> "$RUN/guard.lock" || exit 1
+    exec 9>> "$RUN/guard.lock" || exit 1
     while :; do
       flock -n 9 || { sleep 20; continue; }
       if [ ! -s "$RUN/guard-position" ]; then save_position "--since=@$origin" || exit 1; fi
@@ -225,32 +218,31 @@ case "${1:-status}" in
         echo $(( $(cat "$RUN/late-tries" 2>/dev/null || echo 0) + 1 )) > "$RUN/late-tries"
         late_attach
       fi
-      flock -u 9
+      flock -u 9 || exit 1
       n=$((n + 1)); sleep 20
     done;;
 
   recycle)   # leave a degrade without a reboot: the pair restarts (a few minutes without the local model; the router fallback answers)
-    exec 9> "$RUN/guard.lock" && flock 9 || exit 1
-    # Capture the admission boundary before any service changes, but publish it only after a successful stop.
+    exec 9>> "$RUN/guard.lock" && flock 9 || exit 1
+    # Skip the old journal backlog at recycle admission, not messages from the new start.
     origin=$(date +%s.%6N)
     if ! batch=$(journalctl -k -b --no-pager --show-cursor -n 1); then
       say "recycle: could not read the kernel journal position; leaving the units unchanged"
       exit 4
     fi
     say "recycle: stopping rank 0 and the helper"
-    systemctl stop "$ru" "$hu" || { say "recycle: stop failed; leaving the journal position, slab and degraded latch untouched"; exit 4; }
+    systemctl stop "$ru" "$hu" || { say "recycle: stop failed; leaving the slab and degraded latch untouched"; exit 4; }
     if ! save_position "$(journal_position "$batch" || printf '%s\n' "--since=@$origin")"; then
       say "recycle: could not save the kernel journal position; leaving the units stopped"
       exit 4
     fi
     rm -f "$RUN/degraded" "$slab"
-    if [ -z "$(gpu)" ]; then say "recycle: no card on the bus: only a boot (or the guard's late attach) attaches"; start_rank0 recycle || exit $?; exit 3; fi
-    if [ "$(basename "$(readlink -f /sys/bus/pci/devices/$(gpu)/driver 2>/dev/null)")" != amdgpu ]; then say "recycle: the card has no amdgpu: not touching it"; start_rank0 recycle || exit $?; exit 4; fi
-    if [ "$(power)" = peak ]; then /usr/bin/bash "$D/r9-pin.sh" >> "$LOG/tier-s.log" 2>&1 || { say "recycle: profile_peak not confirmed; trying rank 0 plain"; start_rank0 recycle || exit $?; exit 4; }; fi
+    if [ -z "$(gpu)" ]; then say "recycle: no card on the bus: only a boot (or the guard's late attach) attaches"; systemctl start "$ru"; exit 3; fi
+    if [ "$(basename "$(readlink -f /sys/bus/pci/devices/$(gpu)/driver 2>/dev/null)")" != amdgpu ]; then say "recycle: the card has no amdgpu: not touching it"; systemctl start "$ru"; exit 4; fi
+    if [ "$(power)" = peak ]; then /usr/bin/bash "$D/r9-pin.sh" >> "$LOG/tier-s.log" 2>&1 || { say "recycle: profile_peak not confirmed; rank 0 starts plain"; systemctl start "$ru"; exit 4; }; fi
     systemctl start "$hu" && for _ in $(seq 180); do helper_ready && break; sleep 0.5; done
-    if helper_ready; then say "recycle: helper READY"; echo "ready" >> "$RUN/boot.txt"; else systemctl stop "$hu"; say "recycle: helper not READY; trying rank 0 plain"; fi
-    start_rank0 recycle || exit $?
-    say "recycle: rank 0 started";;
+    if helper_ready; then say "recycle: helper READY"; echo "ready" >> "$RUN/boot.txt"; else systemctl stop "$hu"; say "recycle: helper not READY; rank 0 starts plain"; fi
+    systemctl start "$ru"; say "recycle: rank 0 started";;
 
   status)
     g=$(gpu)

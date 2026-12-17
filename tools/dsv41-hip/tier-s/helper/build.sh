@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 KERN=${KERN:-$here/../../../../zig/kernels/hip/dsv41}
 OUT=${1:-$here/build}
 mkdir -p "$OUT/src"; cd "$OUT"
-cp "$here/helper.hip" "$here/slab.h" .
+cp "$here/helper.hip" "$here/slab.h" "$here/p14_backend.hpp" "$here/p14_server.hpp" .
 cp "$KERN/exl3.hip" "$KERN/dense.hip" "$KERN/abi.h" src/
 hipcc --version
 python3 - <<'PY'
@@ -41,5 +41,7 @@ for arch in gfx1151 gfx1201; do
     hipcc "${flags[@]}" -DEXL3_WIDE=0 --offload-arch="$arch" --offload-device-only --no-gpu-bundle-output "$source" -o "$kind-$arch.hsaco"
   done
 done
-hipcc "${flags[@]}" --offload-arch=gfx1151 --offload-arch=gfx1201 helper.hip -o helper
+bash "$here/../tail/build-gfx.sh" "$PWD/p14"
+hipcc "${flags[@]}" --offload-arch=gfx1201 --offload-device-only --no-gpu-bundle-output "$here/p14_math.hip" -o p14/p14_math.hsaco
+hipcc "${flags[@]}" -pthread --offload-arch=gfx1151 --offload-arch=gfx1201 helper.hip -o helper
 sha256sum subset.hip drx.hip *.hsaco helper
