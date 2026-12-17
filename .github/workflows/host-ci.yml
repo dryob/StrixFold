@@ -36,6 +36,9 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
+          # Some host tests call the pinned Zig at $HOME/opt/zig-<version>/zig.
+          mkdir -p "$HOME/opt/zig-$(< .zig-version)"
+          ln -sf "$(command -v zig)" "$HOME/opt/zig-$(< .zig-version)/zig"
           for test in tools/dsv41-hip/test_*.sh tools/dsv41-hip/tier-s/test_*.sh; do
             # Needs a built gfx1151 HSACO as its argument; not available on a ROCm-free runner.
             [ "$test" = tools/dsv41-hip/test_strix_decode_attn_host.sh ] && continue
