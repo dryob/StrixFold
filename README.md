@@ -79,7 +79,7 @@ GMKtec EVO-X2s and Beelink GTR9 Pros: [docs/HARDWARE.md](docs/HARDWARE.md) lists
 | Link | two USB4 cables (thunderbolt_net), MTU 1500 on both |
 | GPU stack | ROCm 10.0.0-4 (HIP 7.15, clang 23), Linux kernel 7.2.7 |
 | Toolchain | Zig 0.17.0, Python 3.13 |
-| Model | DeepSeek-V4.1-Flash-1017 as an EXL3 2.9 bpw pack (211 GB), plus its Engram shards (203 GB). Not included: download them yourself. |
+| Model | DeepSeek-V4.1-Flash-1017 as an EXL3 2.9 bpw pack (211 GB), plus its Engram shards (203 GB). Not included: download them yourself. 1214 runs too: [docs/DEEPSEEK-1214.md](docs/DEEPSEEK-1214.md). |
 
 No NVIDIA driver, CUDA or NCCL is used. Text is the default; image input runs on the GPU with `MODALITIES=text_image`
 (the model's vision tower on the first box; setup and limits in

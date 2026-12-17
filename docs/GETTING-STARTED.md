@@ -280,6 +280,7 @@ rsync -a ~/models/tf-port/libertai-2.9bpw ~/models/tf-port/ds1017-1bae0e10 node0
 ```
 
 dealignai's fine-tune of this pack runs from these same files: [UNCENSORED.md](UNCENSORED.md).
+DeepSeek-V4.1-Flash-1214 needs other files, its own lock and a new vision sidecar: [DEEPSEEK-1214.md](DEEPSEEK-1214.md).
 
 ### Inputs
 

@@ -19,6 +19,8 @@ folder `kit/`) holds the released kit; these tools made it and remake its genera
   `aligner.*`, `image_*`) byte for byte into a one-shard checkpoint (`vision.safetensors` + its index + `SHA256SUMS`),
   the directory the HIP tower opens (`TF_DS_VISION_DIR`). The 1017 tower's identity is
   `32e3e2cc4cae5628c050ccd8c8993df5531e979713a338858a437375a369fc87`, from the original or the LibertAI EXL3 checkpoint.
+  1214 retrained the tower: its identity is `83509aecc36dc4adf053ca2721b3a687059f578536885e08f668a7ff6bbef238`, from
+  the original or nixlab's EXL3 checkpoint ([docs/DEEPSEEK-1214.md](../../../docs/DEEPSEEK-1214.md)).
   It checks each tensor's dtype (BF16), shape and bytes, prints the identity (sha256 over the sorted names, each
   followed by its payload's sha256; `--expect` refuses another) and refuses an existing `OUT_DIR` file. Authenticate
   the source shards first with `verify_hf_cache.py`.
