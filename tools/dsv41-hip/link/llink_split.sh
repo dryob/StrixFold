@@ -45,8 +45,8 @@ for MODE in $MODES; do
   k=$((k + 1))
   RUN_ID=llink-$MODE-$k-$(date +%H%M%S)
   log "== $RUN_ID: start rank 1, rank 0"
-  r1 start --external-lock /tmp/llink-lock.pid || exit 1
-  r0 start --external-lock /tmp/llink-lock.pid || exit 1
+  r1 start --locked || exit 1
+  r0 start --locked || exit 1
   r1 wait-linked || exit 1
   for i in $(seq 1 180); do ssh -n node0 "curl -sf http://127.0.0.1:18080/health" >/dev/null && break; sleep 2; done
   QUIET=llink-$RUN_ID

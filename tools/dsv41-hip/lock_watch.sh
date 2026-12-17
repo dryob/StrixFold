@@ -1,30 +1,11 @@
-#!/bin/bash
-# lock_watch.sh PIDFILE [STARTUP_S [LOCKPIDFILE]]: expire only the wait for PID publication, not a live rank's lease.
-source "$(dirname "$0")/pidfile.sh"
-file=$1 grace=${2:-180} holder=${3:-}
-[[ $grace =~ ^[1-9][0-9]{0,5}$ ]] || exit 2
-now=$(pidfile_uptime_cs) || exit 1
-deadline=$((now + grace * 100))
-if [ -n "$holder" ]; then
-  exec 9>"$file.guard" && flock -x 9 || exit 1
-  # A reused run may have an old PID receipt. A live rank is never removed.
-  pidfile_live "$file" >/dev/null || rm -f -- "$file"
-  printf '%s\n' "$deadline" > "$holder.deadline" || exit 1
-  pidfile_publish "$holder" || exit 1
-  flock -u 9
-fi
-while :; do
-  # Rank admission and withdrawal of LOCKPIDFILE are serialized on this host.
-  if [ -n "$holder" ]; then
-    flock -x 9 || exit 1
-  fi
-  if ! pidfile_live "$file" >/dev/null; then
-    [ -z "$holder" ] || [ "$(pidfile_live "$holder")" = "$$" ] || exit 0
-    now=$(pidfile_uptime_cs) || exit 1
-    if [ -s "$file" ] || [ "$now" -ge "$deadline" ]; then
-      if [ -z "$holder" ] || rm -f -- "$holder" "$holder.deadline"; then exit 0; fi
-    fi
-  fi
-  [ -z "$holder" ] || flock -u 9
-  sleep 0.25
+#!/bin/sh
+# lock_watch.sh PIDFILE [MAX_S]: what holds a run's GPU lock (serve_lib.sh serve_lock_hold, as flock's command). It waits
+# for this box's rank (PIDFILE, written when the rank starts) and ends when the rank does, so a rank the kernel killed
+# (the OOM killer) takes its box's lock with it; before, a sleeping holder kept the lock a day and the next first_light
+# waited on it. Until the rank starts it just waits; MAX_S (default a day) bounds it either way.
+f=$1 max=${2:-86400} t=0
+while [ "$t" -lt "$max" ]; do
+  if [ -s "$f" ] && ! kill -0 "$(cat "$f")" 2>/dev/null; then exit 0; fi
+  sleep 2
+  t=$((t + 2))
 done

@@ -14,6 +14,7 @@ import re
 import struct
 import sys
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 
@@ -31,29 +32,33 @@ MAX_HEADER = 1 << 20  # These files carry at most a few hundred small tensor des
 def read_f32(path: Path) -> tuple[dict, dict[str, np.ndarray]]:
     """Read the small F32-only safetensors used for output edits, not a weight shard."""
     with path.open("rb") as f:
-        raw = f.read(8)
-        if len(raw) != 8:
-            raise ValueError(f"{path}: truncated header length")
-        n, = struct.unpack("<Q", raw)
-        end = f.seek(0, 2) - 8 - n
-        if not 0 < n <= MAX_HEADER or end < 0:
-            raise ValueError(f"{path}: invalid header size")
-        f.seek(8)
-        header = json.loads(f.read(n))
-        metadata = header.pop("__metadata__", {})
-        tensors = {}
-        for name, item in header.items():
-            shape = item["shape"]
-            lo, hi = item["data_offsets"]
-            if (item["dtype"] != "F32" or len(shape) > 2 or
-                    any(type(d) is not int or d <= 0 for d in shape) or
-                    not (0 <= lo <= hi <= end and hi - lo == 4 * math.prod(shape))):
-                raise ValueError(f"{name}: invalid F32 edit tensor")
-            f.seek(8 + n + lo)
-            value = np.frombuffer(f.read(hi - lo), dtype="<f4").reshape(shape)
-            if not np.isfinite(value).all():
-                raise ValueError(f"{name}: nonfinite edit tensor")
-            tensors[name] = value
+        return read_f32_file(f)
+
+
+def read_f32_file(f: BinaryIO) -> tuple[dict, dict[str, np.ndarray]]:
+    raw = f.read(8)
+    if len(raw) != 8:
+        raise ValueError(f"{f.name}: truncated header length")
+    n, = struct.unpack("<Q", raw)
+    end = f.seek(0, 2) - 8 - n
+    if not 0 < n <= MAX_HEADER or end < 0:
+        raise ValueError(f"{f.name}: invalid header size")
+    f.seek(8)
+    header = json.loads(f.read(n))
+    metadata = header.pop("__metadata__", {})
+    tensors = {}
+    for name, item in header.items():
+        shape = item["shape"]
+        lo, hi = item["data_offsets"]
+        if (item["dtype"] != "F32" or len(shape) > 2 or
+                any(type(d) is not int or d <= 0 for d in shape) or
+                not (0 <= lo <= hi <= end and hi - lo == 4 * math.prod(shape))):
+            raise ValueError(f"{name}: invalid F32 edit tensor")
+        f.seek(8 + n + lo)
+        value = np.frombuffer(f.read(hi - lo), dtype="<f4").reshape(shape)
+        if not np.isfinite(value).all():
+            raise ValueError(f"{name}: nonfinite edit tensor")
+        tensors[name] = value
     return metadata, tensors
 
 

@@ -51,11 +51,9 @@ down() {
   local i
   for i in $(seq 1 "$STOP_TIMEOUT_S"); do [ -z "$(serve_pid "$RUN/rank1.pid")" ] && break; sleep 1; done
   ./serve-rank1.sh stop
-  local released=0
-  ./serve-rank1.sh unlock || released=1
-  r0 unlock || released=1
+  ./serve-rank1.sh unlock
+  r0 unlock
   set -e
-  return "$released"
 }
 
 # the latest run, before a new one: still up, it is said (no new run while it holds both GPUs); its rank 0 gone without a
@@ -100,7 +98,7 @@ kind = ea.get("TF_COLL_KIND", "host")
 wire = f"rdma (devices {ea.get('TF_RDMA_DEVICES') or ea.get('TF_RDMA_IFNAME') or 'resolved'}, gid {ea.get('TF_RDMA_GID_INDEX', '3')})" if kind == "rdma" else f"tcp ({kind})"
 print(f"both ranks: deploy {a['deploy']['commit'][:12]}, kit {a['kit_manifest_sha256'][:12]}, config {a['config_sha256'][:12]}, collectives {wire}")
 PY
-  trap 'trap - ERR; echo "first light failed: taking run $RUN_ID down" >&2; down; exit 1' ERR
+  trap 'echo "first light failed: taking run $RUN_ID down" >&2; down; exit 1' ERR
   local try
   for try in $(seq 1 "${LOCK_TRIES:-20}"); do
     r0 lock

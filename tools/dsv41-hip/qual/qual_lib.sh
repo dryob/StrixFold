@@ -4,7 +4,7 @@
 #   QCONF   the configuration, '$HOME/...' (single-quoted: each box expands its own $HOME)
 # The GPU lock holders are this file's own (setsid flock ... sleep QLOCK_MAX_S), their pids in
 # ~/tfp/qual/locks/<QRUN>.pid on each box (one file per run: two drivers never touch each other's holder); every driver
-# releases them on every exit path, and a holder dies by itself after QLOCK_MAX_S; the ranks name these receipts.
+# releases them on every exit path, and a holder dies by itself after QLOCK_MAX_S; the ranks start with --locked.
 #   QRUN    the run id (rank directories RUN_ROOT/QRUN on both boxes, from the configuration's RUN_ROOT)
 #   QCONF_RANK0 / QCONF_RANK1  (optional) that rank from another configuration: the peer-mismatch cases
 # The lock rules: node0's GPU lock first, then node1's within LOCK2_WAIT_S or neither; held for one run,
@@ -57,8 +57,6 @@ ql_init() {
 
 r0() { ssh -n node0 "RUN_ID=$QRUN TF_SERVE_CONF=$QCONF0 $QT0/serve-rank0.sh $*"; }
 r1() { RUN_ID=$QRUN TF_SERVE_CONF=$QCONF1 "$QT1/serve-rank1.sh" "$@"; }
-ql_start_r0() { r0 start --external-lock "\"$QLOCK0\""; }   # QLOCK0 expands $HOME on node0
-ql_start_r1() { r1 start --external-lock "$QLOCK1"; }
 
 # ql_lock: both GPU locks, node0 first; neither if node1's is not free within LOCK2_WAIT_S, then another attempt after
 # LOCK_RETRY_S (LOCK_TRIES attempts in all; nothing is held between attempts). Holders run in their own session
@@ -112,8 +110,8 @@ ql_sampler_stop() {
 # ql_start: rank 1, then rank 0, linked and /health answering (READY within the configuration's timeout)
 ql_start() {
   ql_phase load
-  ql_start_r1 >> "$QOUT/driver.log" 2>&1 || return 1
-  ql_start_r0 >> "$QOUT/driver.log" 2>&1 || return 1
+  r1 start --locked >> "$QOUT/driver.log" 2>&1 || return 1
+  r0 start --locked >> "$QOUT/driver.log" 2>&1 || return 1
   r1 wait-linked >> "$QOUT/driver.log" 2>&1 || return 1
   local i
   for i in $(seq 1 600); do

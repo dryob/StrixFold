@@ -184,9 +184,9 @@ run_mismatch() {  # run_mismatch NAME EXPECT_REGEX KEY=VALUE...
   QCONF_RANK1=$v
   case_begin "$name" || return 0
   ql_phase load
-  ql_start_r1 >> "$QOUT/driver.log" 2>&1
+  r1 start --locked >> "$QOUT/driver.log" 2>&1
   local rc1=$?
-  ql_start_r0 >> "$QOUT/driver.log" 2>&1
+  r0 start --locked >> "$QOUT/driver.log" 2>&1
   local g0 g1 served
   g0=$(wait_gone 0 240); g1=$(wait_gone 1 30)
   ql_copy_logs
@@ -211,8 +211,8 @@ PY
 run_kill_load() {
   case_begin kill_r1_load || return 0
   ql_phase load
-  ql_start_r1 >> "$QOUT/driver.log" 2>&1
-  ql_start_r0 >> "$QOUT/driver.log" 2>&1
+  r1 start --locked >> "$QOUT/driver.log" 2>&1
+  r0 start --locked >> "$QOUT/driver.log" 2>&1
   sleep 8
   local p1; p1=$(ql_pid1)
   [ -n "$p1" ] && kill -9 "$p1"
@@ -234,7 +234,7 @@ run_stale_bundle() {
   QCONF_RANK1=$v
   case_begin stale_bundle || return 0
   local out rc
-  out=$(ql_start_r1 2>&1); rc=$?
+  out=$(r1 start --locked 2>&1); rc=$?
   if [ $rc != 0 ] && echo "$out" | grep -q "inputs_manifest.json"; then
     record stale_bundle pass "the launcher refused: $(echo "$out" | tail -1)"
   else
@@ -258,11 +258,11 @@ run_stale_cache() {
   case_begin stale_cache || return 0
   ql_phase load
   local out rc
-  out=$(ql_start_r1 2>&1); rc=$?
+  out=$(r1 start --locked 2>&1); rc=$?
   if [ $rc != 0 ]; then
     record stale_cache pass "the launcher refused: $(echo "$out" | tail -1)"; case_end; return 0
   fi
-  ql_start_r0 >> "$QOUT/driver.log" 2>&1
+  r0 start --locked >> "$QOUT/driver.log" 2>&1
   local linked=0 i
   for i in $(seq 1 180); do
     grep -q '"loaded_s"' "$QRUN1/rank1.log" 2>/dev/null && { linked=1; break; }

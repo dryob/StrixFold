@@ -1,5 +1,14 @@
 # Third-party notices
 
+## DSV4.1 recurrent depth (HIP)
+
+Adapted from [Mikehutu's TensorFold patches](https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks/tree/6b2e86ceb6fc0c9afe85043a0b23d76cc61d9507/zig/patches)
+0069, 0070, 0073, 0074 and 0075. Apache-2.0; see [upstream notice](LICENSES/Looped-TensorFold-NOTICE.txt)
+and [license](LICENSES/Apache-2.0.txt). Changes include gfx1151 HIP kernels and BLAS,
+1214 adapter loading, TP2 prompt replay and verification, local shared experts,
+per-request gating, and StrixFold cache identity. The separate [1214 adapter](https://huggingface.co/mixture88/DeepSeek-V4.1-Flash-1214-Loop)
+is not distributed with this code.
+
 TensorFold uses [MLX](https://github.com/ml-explore/mlx) and
 [mlx-lm](https://github.com/ml-explore/mlx-lm), MIT License, Copyright © 2023 Apple Inc.
 They are installed as dependencies.

@@ -1,7 +1,7 @@
 #!/bin/bash
 # a_served.sh CONF TAG MODE [a_served.py options]: one served launch for the parity checks (PLAN-research-actions.md
 # sections 1 and 4): both GPU locks (qual_lib.sh: node0's first, all or nothing), both ranks from CONF's deployment
-# (serve-rank0.sh / serve-rank1.sh, --external-lock) until /health answers, a_served.py MODE on node0 against rank 0, both
+# (serve-rank0.sh / serve-rank1.sh, --locked) until /health answers, a_served.py MODE run on node0 against rank 0, both
 # ranks stopped, the locks released on every exit path; nothing left behind. Run on node1.
 #   a1     --requests FILE (on this box; copied to node0): A1's served check
 #   a4     A4's sampling checks
