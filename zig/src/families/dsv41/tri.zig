@@ -40,6 +40,14 @@ pub const Tri = struct {
         try gpu.launch.launch(f, .{ .grid = .{ .x = grid[0], .y = grid[1], .z = grid[2] }, .block = .{ .x = block } }, t.stream, &a);
     }
 
+    /// runHipBlock for a params-ABI kernel (one kernel argument per extern struct field, matching hip_load.params.*).
+    pub fn runHipParams(t: Tri, id: []const u8, f: gpu.Function, grid: [3]u32, block: u32, args: anytype) !void {
+        if (t.log) |l| return l.addHip(id, grid, block, std.mem.asBytes(&args));
+        var a: gpu.Args = .{};
+        inline for (@typeInfo(@TypeOf(args)).@"struct".field_names) |name| a.add(@field(args, name));
+        try gpu.launch.launch(f, .{ .grid = .{ .x = grid[0], .y = grid[1], .z = grid[2] }, .block = .{ .x = block } }, t.stream, &a);
+    }
+
     /// The PDL constexpr a wrapper passes when its kernel takes one (_pdl() in kernels.py).
     pub fn pdlConst(t: Tri) aot.Const {
         return aot.ci("PDL", @intFromBool(t.pdl));

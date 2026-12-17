@@ -139,6 +139,7 @@ pub const Pf = struct {
     place: gpu.Function,
     rot: gpu.Function,
     rot_jobs: ?gpu.Function = null,
+    down_atomic: [2][17]?gpu.Function = @splat(@splat(null)), // W163: fused atomic down by nm (64, 128) and K2
     b2: ?*@import("gu_b2.zig").Plugin = null,
     combine: gpu.Function,
     gu: [2][17]?gpu.Function = @splat(@splat(null)), // by nm (64, 128) and K2
@@ -258,6 +259,46 @@ pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     }
     for (plan.k2_d[0..plan.n_d]) |k2| try pfLaunch(pf.down[plan.nm][k2].?, s, mj * (d / 256), 256, plan.args);
     try pfLaunch(pf.combine, s, plan.grids[3], 256, plan.args);
+}
+
+/// W163 (StrixFold #106 / jmejiaperez d51d984, opt-in TF_DS_PREFILL_MOE_ATOMIC=1): promptPf with down_atomic writing
+/// out[token] += expert out * wts directly (fp32 atomicAdd): no ypart round trip and no combine launch. `out` is zeroed
+/// first (accumulate 0). Not bit-identical to combine (atomic summation order, a product then an add instead of fma).
+pub fn promptPfAtomic(drv: *const gpu.Driver, pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
+    const i: usize = plan.args.i;
+    const d: usize = plan.args.d;
+    const mj: usize = plan.args.maxjobs;
+    for (plan.k2_gu[0..plan.n_gu]) |k2| _ = pf.gu[plan.nm][k2] orelse return error.MissingKernel;
+    for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down_atomic[plan.nm][k2] orelse return error.MissingKernel;
+    if (plan.args.accumulate == 0) try gpu.fill32Async(drv, s.handle, plan.args.out, 0, @as(usize, plan.args.r) * d);
+    try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
+    try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
+    if (pf.rot_jobs) |rj| {
+        try pfLaunch(rj, s, mj * ((d / 128 + 7) / 8), 256, plan.args);
+    } else try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
+    for (plan.k2_gu[0..plan.n_gu]) |k2| {
+        const blocks = mj * (i / 128);
+        if (pf.b2) |plugin| if (try plugin.submit(s, k2, blocks, plan.args)) continue;
+        try pfLaunch(pf.gu[plan.nm][k2].?, s, blocks, 256, plan.args);
+    }
+    for (plan.k2_d[0..plan.n_d]) |k2| try pfLaunch(pf.down_atomic[plan.nm][k2].?, s, mj * (d / 256), 256, plan.args);
+}
+
+/// Whether hip_load bound any down_atomic (TF_DS_PREFILL_MOE_ATOMIC=1 and a kit that has them).
+pub fn hasAtomic(k: *const Kernels) bool {
+    const pf = if (k.pf) |*xpf| xpf else return false;
+    for (pf.down_atomic) |row| for (row) |f| if (f != null) return true;
+    return false;
+}
+
+/// prompt() through promptPfAtomic when the kit has every down_atomic the plan needs; false: the caller runs prompt().
+pub fn promptAtomic(drv: *const gpu.Driver, k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !bool {
+    if (r < exact_rows or r > sc.rows) return false;
+    const pf = if (k.pf) |*xpf| xpf else return false;
+    const plan = pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit) orelse return false;
+    for (plan.k2_d[0..plan.n_d]) |k2| if (pf.down_atomic[plan.nm][k2] == null) return false;
+    try promptPfAtomic(drv, pf, s, plan);
+    return true;
 }
 
 fn pfLaunch(f: gpu.Function, s: gpu.Stream, blocks: usize, threads: usize, args: PfArgs) !void {

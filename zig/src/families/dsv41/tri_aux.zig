@@ -79,6 +79,23 @@ pub const MarkovRaceArgs = extern struct { lg: u64, tok: u64, slot: u64, cache: 
 /// aux.markov_race's block: a row a workgroup.
 pub const markov_race_block = 1024;
 
+/// W163 (StrixFold #106, Oren 640c2c6 + 5ae1ca0): the HIP MoE router (aux.route_parts), bit-exact with Triton
+/// _route_parts (kc > 0) and _route (kc == 0) for ne <= 512; params ABI (one kernel argument per field).
+pub const RoutePartsArgs = extern struct {
+    s: u64,
+    bias: u64,
+    pick: u64,
+    wts: u64,
+    scale: f32,
+    shared_id: i32,
+    ne: i32,
+    topk: i32,
+    slots: i32,
+    kc: i32,
+};
+pub const route_parts_block = 256;
+pub const route_parts_max_ne = 512;
+
 /// The kernels' compiled shapes (registry.json's specs) and limits.
 pub const attn_heads = 32;
 pub const attn_hd = 512;
@@ -170,6 +187,7 @@ pub const Aux = struct {
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
     rope: ?gpu.Function = null,
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
+    route_parts: ?gpu.Function = null, // W163: the prompt's HIP router (TF_DS_PREFILL_HIP_ROUTER=1; hip_load.jmPrefill)
 };
 
 /// aux.index_rows' grid: groups of 8 rows by key-tile ranges, about 240 workgroups in all.

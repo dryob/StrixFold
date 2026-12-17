@@ -840,6 +840,8 @@ pub const Model = struct {
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null };
         m.eng.round_rows = o.round_rows;
         m.eng.wide_zip = exec_rows > chunk_rows;
+        // W163 (StrixFold #106): the prompt experts' fused atomic down when hip_load.jmPrefill bound it
+        m.eng.moe_atomic = gpu.backend == .hip and exl3_experts.hasAtomic(&m.exk);
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
         if (m.split_min > 0) {
@@ -1141,8 +1143,12 @@ pub const Model = struct {
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [128]u8 = undefined;
         var loop_buf: [144]u8 = undefined;
+        // (identity runs before the kit loads: the same env hip_load.jmPrefill reads, TP2 HIP only)
+        const w163_atomic = gpu.backend == .hip and o.world == 2 and envOne("TF_DS_PREFILL_MOE_ATOMIC");
+        const w163_router = gpu.backend == .hip and o.world == 2 and envOne("TF_DS_PREFILL_HIP_ROUTER");
         id.plan = try planText(buf, .{
             .loop_key = if (gpu.backend == .hip) try loopIdentity(m.gpa, m.io, &loop_buf) else "",
+            .w163 = if (w163_atomic and w163_router) " prefill_moe_atomic=1 prefill_hip_router=1" else if (w163_atomic) " prefill_moe_atomic=1" else if (w163_router) " prefill_hip_router=1" else "",
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
             .graphs = o.graphs,
@@ -1212,6 +1218,7 @@ pub const Model = struct {
 
     pub const PlanParts = struct {
         loop_key: []const u8 = "",
+        w163: []const u8 = "", // W163 prefill options: " prefill_moe_atomic=1" / " prefill_hip_router=1" last, only when on
         drafts: bool,
         engram: bool,
         graphs: bool,
@@ -1252,7 +1259,7 @@ pub const Model = struct {
             .on => " head_argmax=1",
             .check => " head_argmax=check head_ack=1",
         };
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -1265,6 +1272,7 @@ pub const Model = struct {
             grain,
             ha,
             p.loop_key,
+            p.w163,
         });
     }
 
@@ -1275,6 +1283,12 @@ pub const Model = struct {
     pub fn gatherOrder(buf: []u8, split_min: usize, split_zip: bool, phase_timer: bool) ![]u8 {
         const caps = chunkCaps(split_min);
         return std.fmt.bufPrint(buf, "prefill_split={d} prefill_zip={} chunk_caps={d}/{d} phase_timer={} frames={d}", .{ split_min, split_zip, caps[0], caps[1], phase_timer, frame_protocol });
+    }
+
+    /// W163: an env switch that is on only when exactly "1" (hip_load.enabled's rule).
+    fn envOne(name: [*:0]const u8) bool {
+        const v = std.c.getenv(name) orelse return false;
+        return std.mem.eql(u8, std.mem.span(v), "1");
     }
 
     /// The KV caches' formats (fixed in this build): the window rings bf16 after an FP8 quant-dequant, the compressed
@@ -2748,6 +2762,10 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     try std.testing.expectEqualStrings(stock, try Model.planText(&buf, p));
     p.disk = true;
     try std.testing.expectEqualStrings(stock ++ " disk=1", try Model.planText(&buf, p));
+    // W163's prefill options go last, only when on
+    p.w163 = " prefill_moe_atomic=1 prefill_hip_router=1";
+    try std.testing.expectEqualStrings(stock ++ " disk=1 prefill_moe_atomic=1 prefill_hip_router=1", try Model.planText(&buf, p));
+    p.w163 = "";
     // a context at the pool is the stock layout; below it, the ranks compare it
     p.disk = false;
     p.context = 8192;

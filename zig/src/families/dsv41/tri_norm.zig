@@ -166,6 +166,21 @@ pub fn rowmmGate(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: us
 
 /// route: picks [R, SLOTS] i32 and weights [R, SLOTS] fp32 (shared expert last) from logits [R, NE] (kc 0) or chunk sums [R, kc, NE].
 pub fn route(t: Tri, logits: u64, kc: usize, bias: u64, topk: usize, scale: f32, shared_id: usize, pick: u64, wts: u64, rows: usize, ne: usize, slots: usize) !void {
+    // W163: aux.route_parts is bound only into the prompt's Aux (TF_DS_PREFILL_HIP_ROUTER=1), so decode stays Triton
+    if (t.aux) |ax| if (ax.route_parts) |f| if (rows > 0 and ne > 0 and ne <= tri_aux.route_parts_max_ne and slots <= tri_aux.route_parts_block and topk <= slots) {
+        return t.runHipParams("aux.route_parts", f, .{ u(rows), 1, 1 }, tri_aux.route_parts_block, tri_aux.RoutePartsArgs{
+            .s = logits,
+            .bias = bias,
+            .pick = pick,
+            .wts = wts,
+            .scale = scale,
+            .shared_id = @intCast(shared_id),
+            .ne = @intCast(ne),
+            .topk = @intCast(topk),
+            .slots = @intCast(slots),
+            .kc = @intCast(kc),
+        });
+    };
     if (kc > 0) return t.run("_route_parts", .{ u(rows), 1, 1 }, &.{
         p("S", "*fp32", logits), p("BIAS", "*fp32", bias), p("PICK", "*i32", pick), p("WTS", "*fp32", wts), aot.float("scale", scale), aot.int("shared_id", @intCast(shared_id)),
     }, &.{ ci("NE", ne), ci("NB", tri.pow2(ne)), ci("TOPK", topk), ci("SLOTS", slots), ci("SP", tri.pow2(slots)), ci("KC", kc), t.pdlConst() });

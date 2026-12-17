@@ -167,6 +167,7 @@ pub const Engine = struct {
     compressed: Rope,
     cuts: [2]KeepCut = .{ .{}, .{} },
     wide_zip: bool = false,
+    moe_atomic: bool = false, // W163: TF_DS_PREFILL_MOE_ATOMIC=1: the prompt experts' fused atomic down (exl3_experts.promptAtomic)
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     two: ?*const Two = null, // a node of the four-node 2D split (prompt2d.zig, CUDA only); `world` stays TP2's
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
@@ -1498,7 +1499,8 @@ pub fn moeLoop(e: *const Engine, ch: *Chunk, li: usize, lora_on: bool) !void {
     } else {
         // Grouped prefill still requires a valid expert ID in every slot.
         if (suppress_shared) try e.ops.zeroSlotWt(e.s, wts, n, sl, c.top_k);
-        try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, out, n, c.swiglu_limit);
+        if (!e.moe_atomic or !try exl3_experts.promptAtomic(e.d, e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, out, n, c.swiglu_limit))
+            try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, out, n, c.swiglu_limit);
         if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
     }
     if (lp) |l| {

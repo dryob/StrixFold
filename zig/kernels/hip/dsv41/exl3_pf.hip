@@ -728,7 +728,10 @@ __device__ void gu_body(const MoeView& a)
 // Down: block = (job, pair of 128-column strips of H). Wave w owns column tiles 2w, 2w+1 of the
 // pair (strip pair*2 + w/4). A = act rows of the job (sorted positions). Epilogue: H128 * svh into
 // ypart[assignment] (fp32).
-template <int K, int NM, bool JM = false>
+// ATOMIC (W163, from StrixFold #106 / jmejiaperez d51d984): the expert outputs go straight into y[token] with fp32
+// atomicAdd of out * wts[assignment] (no ypart round trip, no combine). y must be zero (or the accumulate base)
+// before the launch. Summation order follows the atomics, so this path is not bit-identical to combine's fma chain.
+template <int K, int NM, bool JM = false, bool ATOMIC = false>
 __device__ void down_body(const MoeView& a)
 {
     constexpr int TW = 8 * K, NMAX = NM, RBM = NM / 16;
@@ -738,6 +741,7 @@ __device__ void down_body(const MoeView& a)
     __shared__ __attribute__((aligned(16))) BSlot bds[8];
     __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K>::ST_W];
     __shared__ int s_asg[NMAX];
+    __shared__ float s_wt[ATOMIC ? NMAX : 1];
     float (*cz)[2][CZW] = reinterpret_cast<float (*)[2][CZW]>(smem);   // [row][strip][col]
 
     const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid >> 5), lane = tid & 31;
@@ -748,7 +752,22 @@ __device__ void down_body(const MoeView& a)
     if (a.k2d && gp<const int>(a.k2d)[jb.e] != 2 * K) return;   // another launch's bits
     const int n = jb.n, RB = (n + 15) >> 4;
     const Ex ep = expert(a, jb.e);
-    if (tid < NMAX) s_asg[tid] = tid < n ? gp<const int>(a.order)[jb.first + tid] : -1;
+    if (tid < NMAX)
+    {
+        if (tid < n)
+        {
+            const int asg = gp<const int>(a.order)[jb.first + tid];
+            if constexpr (ATOMIC)
+            {
+                s_asg[tid] = asg / (int) a.topk;
+                s_wt[tid] = a.engine ? gp<const float>(a.wts)[asg] : 1.0f;
+            }
+            else
+                s_asg[tid] = asg;
+        }
+        else
+            s_asg[tid] = -1;
+    }
 
     const int NT = (int) (a.H / 16), KT = (int) (a.I / 16);
     const AS1 uint32_t* wbase = gp<const uint32_t>(ep.dt) + (size_t) (sp * 16 + 2 * wave) * TW;
@@ -794,6 +813,14 @@ __device__ void down_body(const MoeView& a)
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) v[q] = cz[i][s2][lane * 4 + q];
                 fwht128(v, lane);
+                if constexpr (ATOMIC) {
+                    const float w = s_wt[row];
+                    AS1 float* yo = gp<float>(a.y) + (size_t) s_asg[row] * a.ldy + sp * 256 + s2 * 128 + lane * 4;
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q)
+                        __builtin_amdgcn_global_atomic_fadd_f32(yo + q, (v[q] * (HAD_SCALE * (float) dsv[s2 * 128 + lane * 4 + q])) * w);
+                    continue;
+                }
                 AS1 float* out = gp<float>(a.ypart) + (size_t) s_asg[row] * a.H + sp * 256 + s2 * 128 + lane * 4;
                 if constexpr (JM) {
                     typedef float f32x4 __attribute__((ext_vector_type(4)));
@@ -1045,4 +1072,16 @@ PF_EXPERTS_ENTRY_OCC2(2, 4)
 PF_EXPERTS_ENTRY_OCC2(3, 6)
 PF_EXPERTS_ENTRY_OCC2(4, 8)
 PF_EXPERTS_ENTRY_OCC2(5, 10)
+
+// W163: fused atomic down (registry exl3.pf_experts.down_atomic by {k2, nm}); 64-row jobs on the JM body/occupancy,
+// 128-row jobs and K2 12 on the stock body (StrixFold #106's set).
+#define PF_DOWN_ATOMIC_OCC2(KB, K2B) \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_down64_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, true, true>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128, false, true>(view_of(a)); }
+PF_DOWN_ATOMIC_OCC2(2, 4)
+PF_DOWN_ATOMIC_OCC2(3, 6)
+PF_DOWN_ATOMIC_OCC2(4, 8)
+PF_DOWN_ATOMIC_OCC2(5, 10)
+extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k12_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<6, 64, false, true>(view_of(a)); }
+extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k12_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<6, 128, false, true>(view_of(a)); }
 #endif

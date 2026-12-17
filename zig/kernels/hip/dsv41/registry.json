@@ -85,7 +85,8 @@
     {"id": "aux.compress2", "symbol": "tf_ds_aux_compress2", "block": [256, 1, 1], "numerics": "compress2_softmax"},
     {"id": "aux.rope", "symbol": "tf_ds_aux_rope", "block": [256, 1, 1], "numerics": "rope_complex_fma"},
     {"id": "aux.bf16_scale", "symbol": "tf_ds_aux_bf16_scale", "block": [256, 1, 1], "numerics": "exact"},
-    {"id": "aux.hc_mean4", "symbol": "tf_ds_aux_hc_mean4", "block": [256, 1, 1], "numerics": "mean4", "feature": "drafts"}
+    {"id": "aux.hc_mean4", "symbol": "tf_ds_aux_hc_mean4", "block": [256, 1, 1], "numerics": "mean4", "feature": "drafts"},
+    {"id": "aux.route_parts", "symbol": "tf_ds_aux_route_parts", "block": [256, 1, 1], "numerics": "router_noaux_tc"}
    ]
   },
   {
@@ -227,7 +228,17 @@
     {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu64_k12", "spec": {"k2": 12, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down64_k12", "spec": {"k2": 12, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu128_k12", "spec": {"k2": 12, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
-    {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down128_k12", "spec": {"k2": 12, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"}
+    {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down128_k12", "spec": {"k2": 12, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down64_k4_atomic", "spec": {"k2": 4, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down128_k4_atomic", "spec": {"k2": 4, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down64_k6_atomic", "spec": {"k2": 6, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down128_k6_atomic", "spec": {"k2": 6, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down64_k8_atomic", "spec": {"k2": 8, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down128_k8_atomic", "spec": {"k2": 8, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down64_k10_atomic", "spec": {"k2": 10, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down128_k10_atomic", "spec": {"k2": 10, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down64_k12_atomic", "spec": {"k2": 12, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down128_k12_atomic", "spec": {"k2": 12, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"}
     ]
    },
    {

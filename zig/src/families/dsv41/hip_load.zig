@@ -60,6 +60,7 @@ pub const params = struct {
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
+    pub const AuxRouteParts = tri_aux.RoutePartsArgs; // params ABI: one kernel argument per field
 
     // EXL3: exl3_prefill.zig
     pub const Exl3RotIn = extern struct { x: u64, x_dtype: i32, ldx: i64, suh: u64, xh: u64, k: i32 };
@@ -242,7 +243,7 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.hc_hot", &aux_specs.hc, 256 }, .{ "aux.hc_finish", &aux_specs.hc, 256 }, .{ "aux.hc_partial", &aux_specs.hc, 256 },
         .{ "aux.index_rows_jm", &aux_specs.index, 256 }, .{ "aux.topk_i64_tiles", &aux_specs.rope, tri_aux.topk_tiles_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 }, .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block }, .{ "aux.rope_heads", &aux_specs.rope, 256 },
-        .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
+        .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block }, .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -380,7 +381,17 @@ pub fn jmPrefill(kit: *const gpu.Kit, pf: *exl3_prefill.Kernels, ex: *exl3_exper
             } else pf.gemm[k2][tile] = try bindAt(kit, i, "exl3.gemm_jm", P.Exl3Gemm);
         }
     }
+    // W163 (StrixFold #106): the HIP router in the prompt's Aux only (decode's Aux keeps Triton _route/_route_parts)
+    if (enabled("TF_DS_PREFILL_HIP_ROUTER")) ax.route_parts = try bind(kit, "aux.route_parts", P.AuxRouteParts);
     if (ex.pf) |*k| {
+        // W163 (StrixFold #106): fused atomic down for the prompt experts (prompt.Engine.moe_atomic uses it)
+        if (enabled("TF_DS_PREFILL_MOE_ATOMIC")) for (kit.entries, 0..) |*e, i| {
+            if (!std.mem.eql(u8, e.k.id, "exl3.pf_experts.down_atomic")) continue;
+            if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
+            const nm = try specValue(e, "nm", 128);
+            if (nm != 64 and nm != 128) return error.KitManifest;
+            k.down_atomic[nm / 128][try specValue(e, "k2", 16)] = try bindAt(kit, i, "exl3.pf_experts.down_atomic", P.PfExperts);
+        };
         if (enabled("TF_DS_JM_ROT")) k.rot_jobs = try bind(kit, "exl3.pf_experts.rot_jobs", P.PfExperts);
         if (enabled("TF_DS_JM_MOE")) {
             k.combine = try bind(kit, "exl3.pf_experts.jm_combine", P.PfExperts);
@@ -607,6 +618,12 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(norm.ropeHeads(t, 16, 32, 48, 64, 64, false, 2048, 32, 512), .{.{ ax.rope.?, p.AuxRopeHeads }});
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
+    // W163: the prompt's Aux with aux.route_parts takes both routes (kc > 0: chunk sums, kc 0: logits) on the HIP router
+    var pax = ax;
+    pax.route_parts = fake(&n);
+    const tp: @import("tri.zig").Tri = .{ .stream = s, .aux = &pax };
+    try expectPacked(norm.route(tp, 16, 20, 32, 6, 2.5, 384, 48, 64, 6, 384, 7), .{.{ pax.route_parts.?, p.AuxRouteParts }});
+    try expectPacked(norm.route(tp, 16, 0, 32, 6, 2.5, 384, 48, 64, 2048, 384, 7), .{.{ pax.route_parts.?, p.AuxRouteParts }});
 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n), .edit_k = fake(&n) };
@@ -703,6 +720,9 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .{ pfk.count, P },          .{ pfk.place, P },          .{ pfk.rot, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
         .{ pfk.down[0][4].?, P },   .{ pfk.down[0][6].?, P },   .{ pfk.combine, P },
     });
+    // W163: without down_atomic the atomic path declines (the caller runs prompt()), with no launch
+    try std.testing.expect(!exl3_experts.hasAtomic(&xk));
+    try expectPacked(dropValue(exl3_experts.promptAtomic(&fake_driver, &xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0)), .{});
     pfk.rot_jobs = fake(&n);
     xk.pf = pfk;
     try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
