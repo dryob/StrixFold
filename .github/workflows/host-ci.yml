@@ -28,12 +28,20 @@ jobs:
           use-cache: false
       - name: Python checks
         # Vision HTTP cases skip unless the external tokenizer fixture is supplied.
-        run: python3 -m unittest discover -s tools/dsv41-hip -p 'test_*.py' -v
+        # test_make_edit_ou.py needs numpy.
+        run: |
+          python3 -m pip install --quiet numpy
+          python3 -m unittest discover -s tools/dsv41-hip -p 'test_*.py' -v
       - name: Launcher checks
         shell: bash
         run: |
           shopt -s nullglob
+          # Some host tests call the pinned Zig at $HOME/opt/zig-<version>/zig.
+          mkdir -p "$HOME/opt/zig-$(< .zig-version)"
+          ln -sf "$(command -v zig)" "$HOME/opt/zig-$(< .zig-version)/zig"
           for test in tools/dsv41-hip/test_*.sh tools/dsv41-hip/tier-s/test_*.sh; do
+            # Needs a built gfx1151 HSACO as its argument; not available on a ROCm-free runner.
+            [ "$test" = tools/dsv41-hip/test_strix_decode_attn_host.sh ] && continue
             printf '\n==> %s\n' "$test"
             bash "$test"
           done
@@ -47,6 +55,10 @@ jobs:
         run: |
           bash zig/tests/server/build.sh
           python3 zig/tests/server/shutdown_test.py -v
+          # Production's build.sh does not build the follower fixture; build it here.
+          zig build-exe -lc -O ReleaseSafe --dep link --dep follower_stop \
+            -Mroot=zig/tests/server/follower_stop_fixture.zig -Mlink=zig/src/families/dsv41/link.zig \
+            -Mfollower_stop=zig/src/families/dsv41/follower_stop.zig -femit-bin=zig-out/server/follower_stop_fixture
           python3 zig/tests/server/follower_stop_test.py zig-out/server/follower_stop_fixture
       - name: Zig host unit tests
         # The full test target hits the CUDA facade; test-dsv41-hip-host builds HIP objects.
