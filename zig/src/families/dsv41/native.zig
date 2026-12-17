@@ -23,6 +23,12 @@
 //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
 //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT
 //!   TF_DS_FIX_K=K                               a measurement: every drafted stream verifies K drafts a round
+//!   TF_DS_R9700_WARMUP_US=N                     rank 0 with TF_DS_R9700=shared (default 2000000; 0: none): before it
+//!                                               serves, every request the slab carries runs once against the helper
+//!                                               with this deadline, its results dropped, a failure no trip
+//!   TF_DS_R9700_GRACE_S=N, TF_DS_R9700_GRACE_US=N  rank 0 (defaults 120 and 50000; 0 s: none): the await's deadline
+//!                                               for N seconds from the first round or pass after the offload opens
+//!                                               and after each re-arm
 //!   TF_DS_R9700_REPORT=N                        a measurement (each rank its own; unset: off): rank 0 logs the
 //!                                               offload's report (by request class and rows) every N replies, and
 //!                                               each rank its drafter passes' times with it (rank 1: every N passes)
@@ -230,6 +236,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     });
     errdefer st.m.close();
     st.lanes = lanes_mod.Lanes.init(gpa, st.m);
+    st.lanes.copy_width = lanes_mod.CopyWidth.select(gpu.backend == .hip, getenv("TF_DS_COPY_ADAPTIVE_DEPTH"), getenv("TF_DS_COPY_WIDTH"));
+    if (st.lanes.copy_width == .width16) std.log.info("TF_DS_COPY_WIDTH=16: effective adaptive greedy suffix-copy cap {d} rows (pending row included; multi-window scheduling may use fewer)", .{st.lanes.adaptiveCopyRows()});
     // sf-disk: this rank's tier, reconciled with rank 1's before the server takes a request (off: nothing changes)
     try st.lanes.attachDisk();
     if (getenv("TF_DS_FIX_K")) |t| st.lanes.fix_k = std.fmt.parseInt(usize, t, 10) catch return error.BadFixK;
@@ -351,6 +359,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.PromptTooLong => "the prompt and its max_tokens do not fit the context window",
         error.NoVisionKit => if (gpu.backend == .hip) "text_image needs the image routing biases: TF_DS_KIT's vision/gate_bias_vl.safetensors (tools/dsv41-zig/kit/make_bias_vl.py)" else "this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors",
         error.NoVisionKernels => "text_image on HIP needs the AMD kit's vision.* kernels (vision.hip): a kit built before them",
+        error.TailEditMismatch => "P14 helper edit does not match TF_DS_EDIT: stage the tail pack with the same edit file and use the matching helper build",
         error.NoVisionWeights => "text_image on HIP needs the vision tower's weights: TF_DS_VISION_DIR (a sidecar made by tools/dsv41-zig/kit/make_vision_sidecar.py) with model.safetensors.index.json",
         error.MissingVisionTensor, error.BadVisionTensor => "the vision weights (TF_DS_VISION_DIR) lack a tower tensor or hold one of another dtype or shape",
         error.TooManyImageRows => "a request's images take more image tokens than this engine reserved (TF_DS_IMAGE_TOKENS, 4096 unless set; serve.conf MAX_IMAGE_TOKENS): send fewer or smaller images",

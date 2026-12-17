@@ -136,7 +136,8 @@ pub const PassGraphs = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, gpu.graph.Exec) = .empty,
 
-    pub const Key = struct { streams: u32, steps: u32, race: bool = false };
+    /// grace: captured while the offload's grace deadline ran (its awaits hold that deadline; TF_DS_DRAFT_EXPERTS=r9700).
+    pub const Key = struct { streams: u32, steps: u32, race: bool = false, grace: bool = false };
 
     pub fn init(gpa: std.mem.Allocator) PassGraphs {
         return .{ .gpa = gpa };
@@ -153,8 +154,28 @@ pub const PassGraphs = struct {
         return g.map.count();
     }
 
+    /// The offload's grace period ended: the passes captured under it go (round.Graphs.dropGrace). How many went.
+    pub fn dropGrace(g: *PassGraphs, s: gpu.Stream) !usize {
+        var n: usize = 0;
+        while (true) {
+            var found: ?Key = null;
+            var it = g.map.keyIterator();
+            while (it.next()) |key| if (key.grace) {
+                found = key.*;
+                break;
+            };
+            const k = found orelse break;
+            if (n == 0) try s.synchronize();
+            var gone = g.map.fetchRemove(k).?;
+            gone.value.deinit();
+            n += 1;
+        }
+        return n;
+    }
+
     fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, race: bool) !void {
-        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps), .race = race };
+        const graced = if (dr.ds.blocks.len > 0 and dr.ds.blocks[0].no_experts) (if (e.r9) |r| r.grace.on else false) else false;
+        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps), .race = race, .grace = graced };
         if (g.map.getPtr(key)) |x| return x.launchOn(e.s);
         try gpu.graph.beginCapture(e.s, .thread_local);
         dr.body(e, ch, pool, N, steps, race, null) catch |err| {

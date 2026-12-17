@@ -11,6 +11,8 @@ const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
+const loop_mod = @import("loop.zig");
+const tri_basic = @import("tri_basic.zig");
 const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
@@ -21,6 +23,7 @@ const exl3_prefill = @import("exl3_prefill.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const r9700 = @import("r9700.zig");
+const cotenant = @import("cotenant.zig");
 const edit_mod = @import("edit.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const ops_mod = @import("ops.zig");
@@ -56,11 +59,12 @@ pub const chunk_rows = 2048;
 /// multiple of N at or before its replay cut instead of the chunk end before it, so the conversation's next turn
 /// runs again at most N + the window rows of this prompt instead of up to a chunk. N divides chunk_rows and is a
 /// multiple of 16 (the compressors' ratio 2 and the candidates' blocks of 8 stay whole at a chunk's start). The pass
-/// normally cuts at that point, then realigns a resume. TF_DS_INLINE_KEEP instead executes up to exec_rows from
+/// normally cuts at that point, then realigns a resume. TF_DS_INLINE_KEEP instead executes up to chunk_rows from
 /// the resume and snapshots interior cuts while the per-layer rows are still live. Disk marks stay on their grid.
 pub var keep_grain: usize = chunk_rows;
 pub var inline_keep = false;
-// The execution width changes chunk_caps, not the 2048-row disk block, mark grid or pool allocation unit.
+// Only the execution buffers widen. A disk block, a mark and a pool
+// allocation unit remain 2048 rows; preRead and both peers use chunkLen.
 var exec_rows: usize = chunk_rows;
 
 test "wide ZIP preserves grid and fine saves with off-grid starts" {
@@ -172,7 +176,28 @@ pub fn interiorCuts(start: usize, end: usize, replay: usize) [2]usize {
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
 pub const frame_protocol = 7;
 
-/// Prompt buffer capacities: chunk_rows for an unsplit chunk, or two halves of exec_rows for split prefill.
+/// Negotiated before verify: OFF keeps the legacy frame; enabled modes add a mode byte, and check needs an ACK.
+pub const HeadArgmax = enum { off, on, check };
+
+pub fn headArgmaxFrom(v: ?[]const u8) error{BadSetting}!HeadArgmax {
+    const s = v orelse return .off;
+    if (s.len == 0 or std.mem.eql(u8, s, "0")) return .off;
+    if (std.mem.eql(u8, s, "1")) return .on;
+    if (std.mem.eql(u8, s, "check")) return .check;
+    return error.BadSetting;
+}
+
+/// Only an unconstrained, all-greedy round can use the compact head. Check still supplies full logits.
+pub fn decodeHead(setting: HeadArgmax, greedy: bool, constrained: bool, full_logits: bool) round.HeadMode {
+    if (!greedy or constrained) return .full;
+    return switch (setting) {
+        .off => .full,
+        .on => if (full_logits) .full else .argmax,
+        .check => .check,
+    };
+}
+
+/// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
 pub fn chunkCaps(split_min: usize) [2]usize {
     return if (split_min > 0) .{ exec_rows / 2, exec_rows / 2 } else .{ chunk_rows, 0 };
 }
@@ -293,6 +318,7 @@ pub const Model = struct {
     aux_which: tri_aux.Which = tri_aux.Which.triton, // HIP: TF_DS_AUX, which Triton launches take w-tri's HIP kernels
     aux: tri_aux.Aux = .{}, // their kernels (Engine.t.aux)
     prompt_aux: tri_aux.Aux = .{},
+    r3_aux: ?@import("r3_aux.zig").Plugin = null,
     dk: ?dense.Kernels = null, // HIP: dense.hip's kernels, when the kit has them (Engine.dk)
     r9: ?r9700.R9700 = null, // HIP rank 0 with TF_DS_R9700=shared (Engine.r9)
     r9_want: bool = false, // rank 0 with TF_DS_R9700=shared: an offloaded round needs r9
@@ -303,12 +329,20 @@ pub const Model = struct {
     pf: exl3_prefill.Kernels,
     lg: exl3_linear.Kernels,
     exk: exl3_experts.Kernels,
+    gu_b2: ?@import("gu_b2.zig").Plugin = null,
+    decode_sweep: ?@import("decode_sweep.zig").Plugin = null,
+    decode_attn: ?@import("strix_decode_attn.zig").Plugin = null,
+    dense_verify: ?@import("dense_verify.zig").Plugin = null,
     ops: ops_mod.Ops,
     ex: exact.Exact,
     rope_buf: gpu.DeviceBuffer,
     arena: prompt.Arena,
     eng: prompt.Engine,
+    loop: ?*loop_mod.State = null,
+    fill_loop: bool = false,
     ch: prompt.Chunk,
+    prompt_batch: bool = false,
+    pair_gather: u64 = 0, // [rank, batch_max_rows, D] fp32, one segment at a time
     // TF_DS_PREFILL_SPLIT: a chunk's second half (fillSplit; ch then holds the first), and the fewest rows of a first
     // half worth splitting for (0: off)
     ch2: ?prompt.Chunk = null,
@@ -343,8 +377,16 @@ pub const Model = struct {
     logits: []f32, // round.max_rows rows of logits on the host
     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
     amax_host: [round.max_rows]u32 = undefined,
+    head_argmax: HeadArgmax = .off, // negotiated TF_DS_HEAD_ARGMAX
+    amax_ref: u64 = 0, // check only: argmax of the full logits, for comparison with the merged IDs
+    amax_ref_host: [round.max_rows]u32 = undefined,
+    head_counts: [3]HeadCounts = @splat(.{}),
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
     fill_slot: usize = 0,
+    zip_trace: @import("zip_trace.zig").Trace,
+    tail: @import("tail_state.zig").State,
+    tail_dump: ?[]const u8,
+    tail_next: ?usize,
     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
     // Engram rows during this one (fillChunk), joined before the prompt can change (joinAhead)
     fill_seq: []const i32 = &.{},
@@ -403,16 +445,20 @@ pub const Model = struct {
         errdefer gpa.destroy(m);
         m.* = undefined;
         m.gpa = gpa;
+        m.loop = null;
+        m.fill_loop = false;
         m.aux_which = tri_aux.Which.triton;
         m.aux = .{};
         m.dk = null;
         m.r9 = null;
         m.r9_want = false;
+        cotenant.directory = null;
         round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch return error.BadSetting else 0;
         if (round_twice > 2) return error.BadSetting;
         if (round_twice != 0) std.log.info("dsv41: TF_DS_ROUND_TWICE={d}: every decode round runs twice (a replay test)", .{round_twice});
         r9700.shared = if (std.c.getenv("TF_DS_R9700")) |v| (if (std.mem.eql(u8, std.mem.span(v), "shared")) true else if (std.mem.span(v).len == 0) false else return error.BadSetting) else false; // every rank alike
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
+        m.prompt_batch = gpu.backend == .hip and o.world == 2 and o.streams >= 2 and prompt.envBatch();
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         weights.fuse_shared = if (std.c.getenv("TF_DS_SHARED_FUSE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
         weights.embed_link = if (std.c.getenv("TF_DS_EMBED_LINK")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
@@ -440,6 +486,14 @@ pub const Model = struct {
         }; // every rank alike
         inline_keep = gpu.backend == .hip and o.world == 2 and keep_grain == 256 and
             (if (std.c.getenv("TF_DS_INLINE_KEEP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
+        // TF_DS_HEAD_ARGMAX (every rank alike; before identity puts it in the plan text): HIP TP2 only
+        m.head_argmax = try headArgmaxFrom(if (std.c.getenv("TF_DS_HEAD_ARGMAX")) |v| std.mem.span(v) else null);
+        m.amax_ref = 0;
+        m.head_counts = @splat(.{});
+        if (m.head_argmax != .off and (gpu.backend != .hip or o.world != 2)) {
+            std.log.err("dsv41: TF_DS_HEAD_ARGMAX needs a TP2 HIP build", .{});
+            return error.BadSetting;
+        }
         if (weights.fuse_shared) std.log.info("dsv41: TF_DS_SHARED_FUSE: an edited block's shared expert runs in the experts' table in decode rounds", .{});
         if (std.c.getenv("TF_DS_R9700_PROBE")) |v| if (std.mem.span(v).len > 0) {
             round.skip_file = v;
@@ -505,6 +559,7 @@ pub const Model = struct {
         // every rank alike (the plan text carries it)
         m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        const split_blas_ws = try prompt.splitBlasWorkspaceSetting(if (std.c.getenv("TF_DS_SPLIT_BLAS_WS")) |v| std.mem.span(v) else null);
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
@@ -521,6 +576,25 @@ pub const Model = struct {
         const c = &m.cfg;
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
+        m.zip_trace = .{};
+        m.tail = .{};
+        m.tail.enabled = if (std.c.getenv("TF_DS_TAIL_LIVE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (m.tail.enabled and (gpu.backend != .hip or o.world != 2 or exec_rows != 4096 or keep_grain != 256 or o.open_coll == null or
+            std.c.getenv("TF_DS_TAIL_CAPTURE") != null or std.c.getenv("TF_DS_ZIP_TAIL_TRACE") != null)) return error.BadSetting;
+        const tail_socket = if (m.tail.enabled and o.rank == 0)
+            std.c.getenv("TF_DS_TAIL_SOCKET") orelse return error.BadSetting
+        else
+            null;
+        errdefer m.tail.client.close();
+        m.tail_dump = if (gpu.backend == .hip and o.rank == 0 and exec_rows == 4096)
+            (if (std.c.getenv("TF_DS_TAIL_CAPTURE")) |v| std.mem.span(v) else null) else null;
+        m.tail_next = null;
+        if (gpu.backend == .hip and exec_rows == 4096) {
+            if (std.c.getenv("TF_DS_ZIP_TAIL_TRACE")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+                m.zip_trace = try @import("zip_trace.zig").Trace.init(a, d, m.context_cap);
+            };
+        }
+        errdefer m.zip_trace.deinit();
         // 32 MiB: a split prompt half's Engram rows (n x the projection's K bf16, 6 MiB at 1,024 rows) go up in one
         // piece behind the queued GPU work; a 4 MiB ring cut them into 2 MiB pieces whose third waited for the first to be
         // copied, i.e. for the whole queued step, with the host blocked and the GPU then idle (rank 1 trace on 7aa9b40:
@@ -555,8 +629,21 @@ pub const Model = struct {
             try edits.?.check(c.layers, c.hidden);
             m.edit_id = try a.dupe(u8, edits.?.sha256[0..16]);
         };
+        const loop_cfg = if (gpu.backend == .hip) loop_mod.EnvConfig.fromEnv() else loop_mod.EnvConfig{};
+        weights.loop_shared_layers = try loop_mod.sharedLayerMask(gpa, io, c.layers, loop_cfg);
+        defer weights.loop_shared_layers = 0;
         m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
         errdefer m.w.deinit();
+        var r9_edit: r9700.EditIdentity = .{};
+        if (m.edit_id.len != 0) {
+            r9_edit.id = try std.fmt.parseInt(u64, m.edit_id, 16);
+            for (m.w.layers) |lay| for ([_]?weights.Edit{ lay.wo_b_edit, if (lay.shared) |sh| sh.edit else null }) |maybe| {
+                if (maybe) |ed| r9_edit.require_bound = r9_edit.require_bound or ed.rank > 1;
+            };
+        }
+        if (tail_socket) |socket| {
+            try m.tail.client.claim(std.mem.span(socket), if (r9_edit.require_bound) r9_edit.id else null);
+        }
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
         if (weights.draft_experts_r9700) {
             const ds = m.w.dspark.?;
@@ -571,16 +658,17 @@ pub const Model = struct {
         m.fan = try fan_mod.Fan.open(io, o.master, o.port, o.rank, o.world);
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
-            var plan: [512]u8 = undefined;
+            var plan: [768]u8 = undefined;
             var id = try m.identity(o, &plan);
-            // The disk plan retains chunk_caps, but not the handshake-only flags appended below.
-            m.plan_text = try a.dupe(u8, id.plan);
+            // Never seed the ordinary disk namespace with experimental tail state.
+            m.plan_text = if (m.tail.enabled) try std.fmt.allocPrint(a, "{s} r9_tail_v2=1", .{id.plan}) else try a.dupe(u8, id.plan);
             // Refuse mixed binaries at the identity handshake; the startup frame does not change the disk plan.
             const ready_flag = " engram_startup=1";
             const keep_flag = " inline_keep=1"; // snap_save also carries the absolute cut; disk layout unchanged
-            const wide_flag = " prefill_wide=1";
-            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + wide_flag.len]u8 = undefined;
-            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (exec_rows > chunk_rows) wide_flag else "" });
+            const tail_flag = " r9_tail_v2=1";
+            const pair_flag = " prompt_batch=1"; // handshake only: no change to the ordinary prompt-cache namespace
+            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len + pair_flag.len]u8 = undefined;
+            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "", if (m.prompt_batch) pair_flag else "" });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
@@ -644,6 +732,9 @@ pub const Model = struct {
             m.dk = try hip_load.dense(m.kit);
             if (r9700.shared and o.rank == 0) {
                 m.r9_want = true;
+                if (std.c.getenv("TF_DS_R9700_YIELD_DIR")) |path| {
+                    if (path[0] != 0) cotenant.directory = path;
+                }
                 if (std.c.getenv("TF_DS_R9700_ROWS")) |v| {
                     const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting;
                     if (n == 0 or n > r9700.rows_max) return error.BadSetting;
@@ -651,10 +742,20 @@ pub const Model = struct {
                 }
                 if (std.c.getenv("TF_DS_R9700_REARM_S")) |v| r9700.rearm_ns = (std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting) * std.time.ns_per_s;
                 if (std.c.getenv("TF_DS_R9700_REARM_MAX")) |v| r9700.rearm_max = std.fmt.parseInt(u32, std.mem.span(v), 10) catch return error.BadSetting;
+                const seconds = if (std.c.getenv("TF_DS_R9700_REARM_WINDOW_S")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch blk: {
+                    std.log.warn("r9700: invalid re-arm window; retaining lifetime budget", .{});
+                    break :blk 0;
+                } else 0;
+                r9700.configureWindow(seconds);
+                if (seconds != 0) std.log.info("r9700: budget of {d} successful re-arms per rolling {d} s", .{ r9700.rearm_max, seconds });
+                r9700.fast_draft_rearm = if (std.c.getenv("TF_DS_R9700_FAST_DRAFT_REARM")) |v|
+                    std.mem.eql(u8, std.mem.span(v), "1")
+                else
+                    false;
                 // no slab or no ready helper: the model starts all the same; the first round finds the offload
                 // unavailable (Model.r9Usable), trips the breaker and both ranks run as without TF_DS_R9700
-                m.r9 = r9700.R9700.open(d, m.kit, caps.wall_clock_hz) catch |err| switch (err) {
-                    error.R9700NoSlab, error.R9700HelperNotReady, error.R9700SlabSize => blk: {
+                m.r9 = r9700.R9700.open(d, m.kit, caps.wall_clock_hz, r9_edit) catch |err| switch (err) {
+                    error.R9700NoSlab, error.R9700HelperNotReady, error.R9700SlabSize, error.R9700EditMismatch => blk: {
                         std.log.warn("dsv41: TF_DS_R9700=shared but the helper is not usable ({t}): serving without the offload", .{err});
                         break :blk null;
                     },
@@ -667,7 +768,16 @@ pub const Model = struct {
         if (r9700.shared and (gpu.backend != .hip or sp.world != 2)) return error.NotPortedYet;
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
+        if (gpu.backend == .hip and loop_cfg.enabled()) {
+            var arch_buf: [256]u8 = undefined;
+            const path = std.c.getenv("LOOP_MODULE") orelse return error.MissingLoopModule;
+            const arch = try ctx.arch(&arch_buf);
+            try m.ops.loadLoop(gpa, io, d, std.mem.sliceTo(arch, ':'), std.mem.span(path));
+        }
+        errdefer if (gpu.backend == .hip) m.ops.unloadLoop();
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
+        // TF_DS_HEAD_ARGMAX needs the kit's glue.argmax_half and glue.head_merge (a kit without them refuses it here)
+        if (m.head_argmax != .off and (m.ops.argmax_half == null or m.ops.head_merge == null)) return error.NoHeadArgmaxKernel;
         // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2) needs dense.hip's kernels: refused
         // here, not at its first round (a CUDA build has none)
         for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0)) and m.dk == null) {
@@ -730,7 +840,8 @@ pub const Model = struct {
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null };
         m.eng.round_rows = o.round_rows;
         m.eng.wide_zip = exec_rows > chunk_rows;
-        // Split prefill is TP2 only and does not support Engram layers past the replay cut.
+        // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
+        // need fillSplit's Engram steps after it)
         if (m.split_min > 0) {
             if (m.two != null) return error.SplitNeedsTp2;
             for (c.engram_layers.slice()) |l| if (l >= c.layers / 2) return error.SplitEngramPastCut;
@@ -750,10 +861,12 @@ pub const Model = struct {
             std.log.info("dsv41: TF_DS_EMBED_LINK: rank 0's embedding rows reach this rank over the collective (rows a launch at most {d}; this rank {s} the table)", .{ cap, if (o.rank == 0) "keeps" else "does not load" });
         }
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
-        if (caps[1] > 0) m.ch2 = if (m.eng.wide_zip)
-            try prompt.Chunk.initWideHalf(&m.eng, &m.arena, caps[1], m.context_cap, &m.ch)
-        else
-            try prompt.Chunk.init(&m.eng, &m.arena, caps[1], m.context_cap);
+        m.pair_gather = 0;
+        if (m.prompt_batch) {
+            m.pair_gather = try m.arena.take(o.world * prompt.batch_max_rows * c.hidden * 4);
+            m.ch.head_b = try m.arena.take(o.world * m.w.head.n * 4);
+        }
+        m.ch2 = try prompt.Chunk.initSplitHalf(&m.eng, &m.arena, caps[1], m.context_cap, &m.ch, split_blas_ws, m.split_zip, m.phase_timer);
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
         m.blas = try blas.Blas.open(m.stream, m.ch.blas_ws);
         errdefer m.blas.close();
@@ -764,9 +877,24 @@ pub const Model = struct {
             r.* = try m.arena.take(m.streams * m.eng.ringBytes());
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
+        if (gpu.backend == .hip) {
+            // replayCut at L20 precedes the recurrent core. Only the final
+            // sliding window reaches L24, even on wide, split or P14 fills.
+            m.loop = try loop_mod.State.open(gpa, io, d, &m.eng, &m.arena, m.rings, m.streams, sp, c.window);
+            m.eng.loop = m.loop;
+        }
+        errdefer if (m.loop) |lp| lp.deinit();
         if (inline_keep) m.bindCuts(try m.arena.take(2 * m.snapBytes()));
+        if (m.tail.enabled) try m.tail.reserve(m, a);
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
+        m.rd.enableSharedOverlap(&m.eng);
+        errdefer m.rd.dropSharedSide();
         m.amax = try m.arena.take(round.max_rows * 4);
+        // Reserve the pair gather and, for check, the reference output. OFF keeps the stock arena layout.
+        if (m.head_argmax != .off) {
+            try m.rd.useHeadArgmax(&m.eng, &m.arena, m.amax);
+            if (m.head_argmax == .check) m.amax_ref = try m.arena.take(o.round_rows * @sizeOf(u32));
+        }
         if (o.graphs) {
             m.graphs = round.Graphs.init(gpa);
             if (std.c.getenv("TF_DS_GRAPHS_EAGER")) |v| m.graphs.?.eager_every = std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting;
@@ -796,6 +924,14 @@ pub const Model = struct {
         }
         try m.stream.synchronize();
         try ctx.synchronize(); // the setup's legacy-stream copies too
+        // Tier S on rank 0, before it serves: every request the slab carries once against the helper, then the grace
+        // deadline from here (r9Warm; rank 1 has no part in a request)
+        // (a warm-up that cannot run fails no start: the rank serves as it would have without one; the grace deadline
+        // begins either way)
+        if (m.r9_want) {
+            m.r9Warm() catch |err| std.log.warn("dsv41: TF_DS_R9700=shared: the warm-up could not run ({t}); the rank serves without it", .{err});
+            if (m.r9) |*x| if (x.grace.begin(r9700.monoNow())) std.log.info("dsv41: TF_DS_R9700=shared: the grace deadline of {d:.0} us holds from here, until its span has passed from the first round or pass", .{x.us(x.grace.ticks())});
+        }
 
         // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers
         errdefer if (m.tables) |*t| t.close();
@@ -876,12 +1012,48 @@ pub const Model = struct {
         m.ids64 = try a.alloc(i64, exec_rows);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+        m.r3_aux = null;
+        if (gpu.backend == .hip and (m.prompt_aux.attn != null)) {
+            m.r3_aux = try @import("r3_aux.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch);
+            m.eng.t.r3_aux = if (m.r3_aux) |*plugin| plugin else null;
+        }
+        errdefer if (m.r3_aux) |*p| p.module.unload();
+        m.gu_b2 = null;
+        m.decode_sweep = null;
+        m.decode_attn = null;
+        m.dense_verify = null;
+        if (gpu.backend == .hip and o.rank == 1 and o.world == 2) {
+            if (std.c.getenv("TF_DS_JM_MOE")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+                if (m.exk.pf) |*pf| {
+                    m.gu_b2 = try @import("gu_b2.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch);
+                    if (m.gu_b2) |*plugin| pf.b2 = plugin;
+                }
+            };
+            errdefer if (m.gu_b2) |*p| p.module.unload();
+            m.decode_sweep = try @import("decode_sweep.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch, o.rank, o.world);
+            errdefer if (m.decode_sweep) |*p| p.module.unload();
+            if (m.aux.attn != null) m.decode_attn = try @import("strix_decode_attn.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch);
+            errdefer if (m.decode_attn) |*p| p.module.unload();
+            m.dense_verify = try @import("dense_verify.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch, o.rank, o.world);
+            m.eng.decode_sweep = if (m.decode_sweep) |*p| p else null;
+            m.eng.t.strix_decode_attn = if (m.decode_attn) |*p| p else null;
+            m.eng.dense_verify = if (m.dense_verify) |*p| p else null;
+        }
         return m;
     }
 
     pub fn close(m: *Model) void {
+        if (m.r9_want) r9700.configureWindow(0);
         m.joinAhead();
-        m.stream.synchronize() catch {};
+        m.rd.drainSharedSide() catch |err| {
+            // A failed eager join may have left the side stream using the arena independently of the main stream.
+            std.log.err("dsv41: retaining model after failed shared side drain ({t})", .{err});
+            return;
+        };
+        const drained = if (m.stream.synchronize()) |_| true else |_| false;
+        m.tail.client.close();
+        m.zip_trace.flush();
+        m.zip_trace.deinit();
         if (m.eh) |*eh| if (eh.prefetch) |ring| ring.deinit();
         if (m.img_buf) |*b| b.free();
         if (m.window_l) |*b| b.free();
@@ -889,6 +1061,17 @@ pub const Model = struct {
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();
         if (m.pgraphs) |*g| g.deinit();
+        m.rd.dropSharedSide();
+        if (drained) {
+            if (gpu.backend == .hip) m.ops.unloadLoop();
+            if (m.r3_aux) |*p| p.module.unload();
+            if (m.gu_b2) |*p| p.module.unload();
+            if (m.decode_sweep) |*p| p.module.unload();
+            if (m.decode_attn) |*p| p.module.unload();
+            if (m.dense_verify) |*p| p.module.unload();
+        } else if (m.r3_aux != null or m.gu_b2 != null or m.decode_sweep != null or m.decode_attn != null or m.dense_verify != null) {
+            std.log.warn("dsv41: retaining external modules after failed stream drain", .{});
+        }
         if (m.timer) |t| {
             t.deinit();
             m.gpa.destroy(t);
@@ -906,6 +1089,7 @@ pub const Model = struct {
         if (m.epool) |p| p.deinit(m.gpa);
         if (m.tables) |*t| t.close();
         if (gpu.features.world4 and gpu.features.verbs_rdma) if (m.rdma_rings) |*r| r.close(m.gpa);
+        if (m.loop) |lp| lp.deinit();
         m.blas.close();
         m.arena.deinit();
         m.rope_buf.free();
@@ -956,7 +1140,9 @@ pub const Model = struct {
         // rank caches) and serve.conf's hash, each a 16-hex prefix; the KV caches' formats; strict mode
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [128]u8 = undefined;
+        var loop_buf: [144]u8 = undefined;
         id.plan = try planText(buf, .{
+            .loop_key = if (gpu.backend == .hip) try loopIdentity(m.gpa, m.io, &loop_buf) else "",
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
             .graphs = o.graphs,
@@ -981,6 +1167,7 @@ pub const Model = struct {
             .embed_link = weights.embed_link,
             .draft_experts = weights.draft_experts_r9700,
             .keep_grain = keep_grain,
+            .head_argmax = m.head_argmax,
         });
         return id;
     }
@@ -991,7 +1178,40 @@ pub const Model = struct {
         return tri_hc.inline_mix;
     }
 
+    // Hash the contents, not the local name: the two ranks can stage the
+    // same export in different paths. OFF never opens an adapter file.
+    fn loopIdentity(a: std.mem.Allocator, io: std.Io, buf: []u8) ![]const u8 {
+        const cfg = loop_mod.EnvConfig.fromEnv();
+        if (!cfg.enabled()) return "";
+        const dir = cfg.dir orelse return error.MissingLoopDir;
+        const mode = @tagName(cfg.mode);
+        const Sha = std.crypto.hash.sha2.Sha256;
+        var digest = Sha.init(.{});
+        for ([_][]const u8{ "loop.json", "entry.safetensors", "core/adapter_config.json", "core/adapter.safetensors", "coda/adapter_config.json", "coda/adapter.safetensors" }) |leaf| {
+            const path = try std.fs.path.join(a, &.{ dir, leaf });
+            defer a.free(path);
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            var buffer: [16384]u8 = undefined;
+            var reader = file.readerStreaming(io, &buffer);
+            var chunk: [32768]u8 = undefined;
+            var h = Sha.init(.{});
+            while (true) {
+                const n = try reader.interface.readSliceShort(&chunk);
+                h.update(chunk[0..n]);
+                if (n != chunk.len) break;
+            }
+            digest.update(&h.finalResult());
+        }
+        return loopKey(buf, mode, cfg.omega, digest.finalResult());
+    }
+
+    fn loopKey(buf: []u8, mode: []const u8, omega: f32, digest: [32]u8) ![]const u8 {
+        return std.fmt.bufPrint(buf, " loop=2:{s}:{x}:{s}", .{ mode, @as(u32, @bitCast(omega)), std.fmt.bytesToHex(digest, .lower) });
+    }
+
     pub const PlanParts = struct {
+        loop_key: []const u8 = "",
         drafts: bool,
         engram: bool,
         graphs: bool,
@@ -1015,7 +1235,8 @@ pub const Model = struct {
         r9700: bool = false, // TF_DS_R9700=shared (r9700.shared): " r9700=shared", only when on
         embed_link: bool = false, // TF_DS_EMBED_LINK (weights.embed_link): " embed_link=1", only when on
         draft_experts: bool = false, // TF_DS_DRAFT_EXPERTS=r9700 (weights.draft_experts_r9700): " draft_experts=r9700", only when on
-        keep_grain: usize = chunk_rows, // TF_DS_KEEP_GRAIN: " keep_grain=N" last, only when not the chunk
+        keep_grain: usize = chunk_rows, // TF_DS_KEEP_GRAIN: " keep_grain=N", only when not the chunk
+        head_argmax: HeadArgmax = .off, // TF_DS_HEAD_ARGMAX: " head_argmax=1|check" last, only when on
     };
 
     /// The handshake's plan text (identity), in `buf`.
@@ -1026,7 +1247,12 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const ha = switch (p.head_argmax) {
+            .off => "",
+            .on => " head_argmax=1",
+            .check => " head_argmax=check head_ack=1",
+        };
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -1037,6 +1263,8 @@ pub const Model = struct {
             if (p.embed_link) " embed_link=1" else "",
             if (p.draft_experts) " draft_experts=r9700" else "",
             grain,
+            ha,
+            p.loop_key,
         });
     }
 
@@ -1167,6 +1395,7 @@ pub const Model = struct {
     }
 
     pub fn saveAt(m: *Model, slot: usize, buf: u64, at: usize) !void {
+        if (m.tail.saved(slot, at)) |image| return m.copyState(image, buf, m.snapBytes(), true);
         if (inline_keep) for (&m.eng.cuts) |*cut| {
             if (cut.at == at and at != 0) return m.copyState(cut.buf, buf, m.snapBytes(), true);
         };
@@ -1278,7 +1507,10 @@ pub const Model = struct {
         m.ch.spans = &.{};
         m.view = try m.caches.view(&m.eng, slot, base);
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
+        if (m.loop) |lp| lp.setFillSlot(slot, m.rings, m.eng.ringBytes());
         m.fill_slot = slot;
+        m.tail.cursor = .{};
+        m.tail_next = if (m.tail_dump != null) 0 else null;
     }
 
     /// The prompt's chunk of n rows from position `start` (seq: the stream's ids through the chunk's end) through every
@@ -1311,6 +1543,87 @@ pub const Model = struct {
         return m.fillWhole(seq, start, n, replay);
     }
 
+    /// One layer pass over two fresh text prompts. The caller owns distinct live slots and extents.
+    /// A's last-row logits are in ch.head_b, B's are in ch.head_g.
+    pub fn fillMerged(m: *Model, a: []const i32, b: []const i32, slot_a: usize, base_a: usize, slot_b: usize, base_b: usize) !void {
+        if (!m.prompt_batch) return error.NeedsPromptBatch;
+        const e = &m.eng;
+        const c = e.c;
+        const ch = &m.ch;
+        const n = a.len;
+        if (n == 0 or b.len != n or n > @min(c.window, prompt.batch_max_rows) or 2 * n > ch.cap or n > m.caches.cap) return error.BadChunk;
+        if (slot_a == slot_b or slot_a >= m.streams or slot_b >= m.streams) return error.BadSlot;
+        const gap = @max(base_a, base_b) - @min(base_a, base_b);
+        if (gap < n or @max(base_a, base_b) > m.caches.cap -| n) return error.BadView;
+        for ([_][]const i32{ a, b }, 0..) |seq, i| for (seq, m.ids64[i * n ..][0..n]) |id, *out| {
+            if (id < 0 or @as(u32, @intCast(id)) >= c.vocab or c.image_token == @as(u32, @intCast(id))) return error.MergeNeedsText;
+            out.* = id;
+        };
+        const views = [2]prompt.Caches{ try m.caches.view(e, slot_a, base_a), try m.caches.view(e, slot_b, base_b) };
+
+        m.joinAhead(); // no single-sequence reader may own the AIO lane while this pair reads
+        const saved_aux = e.t.aux;
+        e.t.aux = &m.prompt_aux;
+        defer e.t.aux = saved_aux;
+        const saved_spans = ch.spans;
+        ch.spans = &.{};
+        defer ch.spans = saved_spans;
+        // These short prompts have no interior keep cut. Don't patch the state of a paused long prompt.
+        const saved_cuts = e.cuts;
+        for (&e.cuts) |*cut| cut.at = 0;
+        defer e.cuts = saved_cuts;
+
+        try prompt.beginMerged(e, ch, m.ids64[0 .. 2 * n], n, m.host_pos);
+        var seg = ch.*;
+        seg.n = n;
+        seg.ga = m.pair_gather;
+        seg.gm = m.pair_gather;
+        const slots = [2]usize{ slot_a, slot_b };
+        var shared: [2]prompt.Shared = .{ .{}, .{} };
+        for (e.w.layers, 0..) |lay, li| {
+            const kv_done = li == c.layers / 2;
+            if (kv_done) {
+                // As in fillWhole's replay=0, post/mix once here to make the decoder's initial keys,
+                // then do its normal attention mix below. Only the compressor is segment-local.
+                try prompt.attnMixes(e, ch, li);
+                for (&views, &shared, 0..) |*cs, *sh, i| {
+                    prompt.placeSegment(e, ch, &seg, i);
+                    try prompt.replayKeys(e, &seg, cs, sh, li);
+                }
+            }
+            if (lay.engram_wkv != null) try prompt.engramApplyMerged(e, ch, if (m.eh) |*eh| eh else return error.NoEngramTables, li, a, b);
+            try prompt.attnMixes(e, ch, li);
+            if (m.dr != null) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+            for (&views, &shared, slots, 0..) |*cs, *sh, slot, i| {
+                prompt.placeSegment(e, ch, &seg, i);
+                try prompt.attention(e, &seg, cs, sh, li, m.rings[li] + slot * e.ringBytes(), 0, kv_done);
+                try prompt.gather(e, &seg, seg.attnOut(e), seg.ga, .at(.prompt_attn, li));
+                try prompt.placeGather(e, n, i, seg.ga, ch.ga);
+            }
+            try prompt.ffnMixes(e, ch, li);
+            for (0..2) |i| {
+                prompt.placeSegment(e, ch, &seg, i);
+                try prompt.moe(e, &seg, li);
+                try prompt.gather(e, &seg, seg.moeOut(e), seg.gm, .at(.prompt_moe, li));
+                try prompt.placeGather(e, n, i, seg.gm, ch.gm);
+            }
+            prompt.endLayer(ch);
+        }
+        ch.upload_cache = seg.upload_cache; // one cache tracks the same device tables for both equal segment shapes
+        try prompt.headAt(e, ch, n - 1);
+        try gpu.copyD2DAsync(e.d, e.s.handle, ch.head_b, ch.head_g, e.world * e.w.head.n * 4);
+        try prompt.headAt(e, ch, 2 * n - 1);
+        if (m.dr) |*dr| {
+            const dw = c.hidden;
+            for (slots, 0..) |slot, i| {
+                for (0..c.dspark_taps.slice().len) |j| {
+                    try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j) + i * n * dw * 2, dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, n);
+                }
+                try dr.absorb(e, ch, &m.dpool.?, slot, dr.at, n, 0);
+            }
+        }
+    }
+
     /// Where fillSplit cuts a chunk of n rows whose first `enc` rows are before the replay cut: near n / 2, the first
     /// half encoder-only (<= enc) and each half within its chunk's rows; on a multiple of 128 rows (the window) when
     /// one fits, else of 4 (the compressor's ratio; even, so the second half's cut keeps its parity and the positions
@@ -1326,6 +1639,62 @@ pub const Model = struct {
     }
 
     /// fillChunk on one Chunk (m.ch), every gather in place.
+    // P14 and the inline disk cuts end at the L20 replay boundary. Nothing
+    // past that cut can appear in a reusable prefix. Both the split and whole
+    // final chunk rebuild all recurrent rings from the same bounded suffix.
+    fn fillRecurrent(m: *Model, lp: *loop_mod.State, ch: *prompt.Chunk, shared: *prompt.Shared, floor: usize) !void {
+        const e = &m.eng;
+        const c = e.c;
+        const n = ch.n;
+        if (n > lp.ch_cap) return error.ChunkTooLong;
+        const row_h = c.hc * c.hidden * 2;
+        const row_p = c.hc * 4;
+        try postBoundary(e, ch);
+        try e.ops.copyRows(e.s, ch.h, row_h, lp.ch_anchor_h, row_h, row_h, n);
+        try e.ops.copyRows(e.s, ch.pre, row_p, lp.ch_anchor_pre, row_p, row_p, n);
+        for (0..lp.cfg.depth) |pass_index| {
+            if (pass_index != 0) {
+                try lp.applyWorkspaceEntry(e, pass_index, lp.ch_anchor_h, ch.h, ch.h_alt, n);
+                std.mem.swap(u64, &ch.h, &ch.h_alt);
+                try e.ops.copyRows(e.s, lp.ch_anchor_pre, row_p, ch.pre, row_p, row_p, n);
+            }
+            const rings = lp.ringViewForPass(m.ring_view, pass_index);
+            for (lp.core_start..lp.core_end) |li| {
+                try m.loopLayer(ch, shared, floor, li, rings[li], lp.coreLoraActive(pass_index));
+            }
+            try postBoundary(e, ch);
+            if (pass_index == 0 and lp.cfg.omega != 0) {
+                try e.ops.copyRows(e.s, ch.h, row_h, lp.ch_s_prev, row_h, row_h, n);
+            }
+        }
+        if (lp.cfg.omega != 0) {
+            try lp.applyLoopCd(e, ch.h, lp.ch_s_prev, ch.h_alt, n);
+            std.mem.swap(u64, &ch.h, &ch.h_alt);
+        }
+        for (lp.core_end..c.layers) |li| {
+            try m.loopLayer(ch, shared, floor, li, m.ring_view[li], lp.codaLoraActiveForLayer(li));
+        }
+    }
+
+    fn postBoundary(e: *const prompt.Engine, ch: *prompt.Chunk) !void {
+        if (!ch.pending) return;
+        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, e.c.hidden);
+        ch.pending = false;
+    }
+
+    fn loopLayer(m: *Model, ch: *prompt.Chunk, shared: *prompt.Shared, floor: usize, li: usize, ring_ptr: u64, lora: bool) !void {
+        const e = &m.eng;
+        try prompt.attnMixes(e, ch, li);
+        // U52: taps see the same fused post as stock, not a separately rounded post.
+        if (m.dr != null) if (std.mem.indexOfScalar(u16, e.c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+        try prompt.attentionLoop(e, ch, &m.view, shared, li, ring_ptr, floor, false, lora);
+        try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+        try prompt.ffnMixes(e, ch, li);
+        try prompt.moeLoop(e, ch, li, lora);
+        try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+        prompt.endLayer(ch);
+    }
+
     fn fillWhole(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
         const e = &m.eng;
         const c = e.c;
@@ -1366,6 +1735,10 @@ pub const Model = struct {
             }
         };
         for (0..c.layers) |li| {
+            if (m.fill_loop and li == m.loop.?.core_start) {
+                try m.fillRecurrent(m.loop.?, ch, &shared, floor);
+                break;
+            }
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
@@ -1469,6 +1842,10 @@ pub const Model = struct {
     fn fillSplit(m: *Model, seq: []const i32, start: usize, n: usize, s: usize, replay: usize, pre_read: bool) !bool {
         const e = &m.eng;
         const c = e.c;
+        const trace = m.zip_trace.take(m.rank, m.fill_slot, start, n, s, replay);
+        const capture = m.tail_next == start and n == 4096 and s == 2048 and start+n <= replay and m.ch.spans.len == 0;
+        m.tail_next = if (capture) start+n else null;
+        if (trace) |r| try r.stamp(e.s, .begin);
         const hs = [2]*prompt.Chunk{ &m.ch, &m.ch2.? };
         const image_id: i64 = if (c.image_token) |t| t else 0;
         for (0..n) |j| m.ids64[j] = if (seq[start + j] < 0) image_id else seq[start + j];
@@ -1529,7 +1906,8 @@ pub const Model = struct {
             }
         };
         var early_rows: usize = std.math.maxInt(usize); // the Engram layer whose rows the layer before read early
-        for (0..cut) |li| {
+        const stop: usize = if (m.tail.running) 18 else cut;
+        for (0..stop) |li| {
             const lay = e.w.layers[li];
             // halves: the next layer's Engram projections and phase-0 gathers ride in this layer, A's after B's attention
             // step, B's after A's MoE step (each gather then moves while a MoE step runs); its sums and phase-1 gathers
@@ -1569,8 +1947,21 @@ pub const Model = struct {
                 }
                 try prompt.attnMixes(e, ch, li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
+                // At this point the fused L18 mix posted L17 exactly once; pre is
+                // still the FFN carry. The independent replay repeats only the mix.
+                if (capture and li == 18) try m.dumpTail(ch.start, "in", &.{
+                    .{ch.h, ch.n*4*5120*2}, .{ch.pre, ch.n*4*4}, .{ch.cidx, ch.n*512*8},
+                    .{m.view.comp_codes[14] + ch.start/2*256, ch.n/2*256},
+                    .{m.view.comp_scales[14] + ch.start/2*32, ch.n/2*32},
+                });
+                // Indexer scratch may alias: both attention calls use e.s, and Zip sees only private gather buffers.
                 try prompt.attention(e, ch, &m.view, shh, li, m.ring_view[li], 0, false);
                 try Zip.next(e, &pend, .at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * c.hidden, .f32);
+                if (trace) |r| {
+                    // A18's Zip.next completes B17; A18 compute overlaps that transfer.
+                    if (li == 18) try r.stamp(e.s, if (ch == hs[0]) .b17 else .a18);
+                    if (li == 19 and ch == hs[1]) try r.stamp(e.s, .a19);
+                }
             }
             if (early) {
                 try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[0], li + 1, seq, &tq[0], &pend);
@@ -1580,6 +1971,12 @@ pub const Model = struct {
                 try prompt.ffnMixes(e, ch, li);
                 try prompt.moe(e, ch, li);
                 try Zip.next(e, &pend, .at(.prompt_moe, li), ch.moeOut(e), ch.gm, ch.n * c.hidden, .f32);
+                if (trace) |r| if (hi == 1) switch (li) {
+                    17 => try r.stamp(e.s, .a17),
+                    18 => try r.stamp(e.s, .m18),
+                    19 => try r.stamp(e.s, .m19),
+                    else => {},
+                };
                 prompt.endLayer(ch);
                 if (early and hi == 0) {
                     try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[1], li + 1, seq, &tq[1], &pend);
@@ -1587,13 +1984,46 @@ pub const Model = struct {
                 }
             }
         }
+        if (m.tail.running) {
+            // A17 is already complete, B17 is still pending. Fuse the post with
+            // the normal mix on the producer, and send only h and carried pre.
+            // The helper reconstructs the L18 mix without posting a second time.
+            if (n != 4096 or s != 2048 or start + n > replay or sh[0].kv_layer != 14 or sh[1].kv_layer != 14 or
+                sh[0].kk != 512 or sh[1].kk != 512) return error.OutOfStep;
+            try prompt.attnMixes(e, hs[0], 18);
+            if (pend) |q| try e.comm.gatherEnd(q, e.s);
+            try prompt.attnMixes(e, hs[1], 18);
+            try m.tail.stage(m, hs, start);
+            return false;
+        }
         // A's cut (its layer-cut mixes and kv source: A's own gathered rows only) while B's last MoE gather moves
         const a_past = try prompt.replayCut(e, hs[0], &m.view, &sh[0], cut, replay, m.host_pos[0..s]);
         if (pend) |q| try e.comm.gatherEnd(q, e.s);
         if (a_past) return error.SplitPastReplay;
         const ch = hs[1];
-        if (!try prompt.replayCut(e, ch, &m.view, &sh[1], cut, replay, m.host_pos[s..n])) return false;
+        const past = try prompt.replayCut(e, ch, &m.view, &sh[1], cut, replay, m.host_pos[s..n]);
+        if (trace) |r| try r.stamp(e.s, .kv20);
+        if (capture) {
+            // The disk cut at A's end and the full B boundary. No cache writes.
+            for (hs, 0..) |half, i| {
+                const rb = e.ringBytes();
+                const rings = if (i == 0) e.cuts[0].buf else 0;
+                try m.dumpTail(half.start, "out", &.{
+                    .{m.view.comp_codes[20]+half.start*256, half.n*256},
+                    .{m.view.comp_scales[20]+half.start*32, half.n*32},
+                    .{m.view.idx_codes[20]+half.start*64, half.n*64},
+                    .{m.view.idx_scales[20]+half.start*4, half.n*4},
+                    .{if (i == 0) rings + 18*rb else m.ring_view[18], rb},
+                    .{if (i == 0) rings + 19*rb else m.ring_view[19], rb},
+                });
+            }
+        }
+        if (!past) return false;
         for (cut..c.layers) |li| {
+            if (m.fill_loop and li == m.loop.?.core_start) {
+                try m.fillRecurrent(m.loop.?, ch, &sh[1], replay);
+                break;
+            }
             try prompt.attnMixes(e, ch, li);
             if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
             try prompt.attention(e, ch, &m.view, &sh[1], li, m.ring_view[li], replay, li == cut);
@@ -1613,6 +2043,24 @@ pub const Model = struct {
             try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
         }
         return true;
+    }
+
+    // Diagnostic replay only, never for scored runs. Capture one synthetic cold
+    // request in a fresh private directory. No file is read by a serving rank.
+    fn dumpTail(m: *Model, start: usize, kind: []const u8, planes: []const struct {u64,usize}) !void {
+        var size: usize = 0;
+        for (planes) |plane| size += plane[1];
+        const bytes = try m.gpa.alloc(u8, size);
+        defer m.gpa.free(bytes);
+        try m.stream.synchronize();
+        var off: usize = 0;
+        for (planes) |plane| {
+            try gpu.copyD2H(m.ctx.d, bytes[off..][0..plane[1]], plane[0]);
+            off += plane[1];
+        }
+        var name: [512]u8 = undefined;
+        const path = try std.fmt.bufPrint(&name, "{s}/{d}.{s}", .{m.tail_dump.?,start,kind});
+        try std.Io.Dir.cwd().writeFile(m.io, .{ .sub_path = path, .data = bytes });
     }
 
     /// TF_DS_WINDOW_LOGITS=DIR: before the head, every row the chunk took through the decoder (the replay window) gets
@@ -1676,7 +2124,8 @@ pub const Model = struct {
             try m.verifyOnce(rows, absorb);
         }
         round.force_skip = false;
-        return m.verifyOnce(rows, absorb);
+        try m.verifyOnce(rows, absorb);
+        if (m.head_argmax != .off) m.noteHead(rows.ids.len);
     }
 
     fn verifyOnce(m: *Model, rows: round.Rows, absorb: []const bool) !void {
@@ -1690,6 +2139,8 @@ pub const Model = struct {
         // TF_DS_ROUND_TWICE=1 (a test, every rank alike): each round runs again at once, the first run's results
         // dropped: a replayed round must leave what a single one does (the replies' bytes are the single run's)
         if (round_twice == 1) try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        // In check mode, compute the full-logit reference after the round's head work.
+        if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, rows.ids.len, m.amax_ref);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
             try m.stream.synchronize();
@@ -1721,6 +2172,7 @@ pub const Model = struct {
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
         }
         try m.stream.synchronize();
+        m.zip_trace.flush();
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
@@ -1729,7 +2181,52 @@ pub const Model = struct {
         if (m.r9) |*x| x.harvest(.shared);
         defer m.passLinesWithReport();
         if (r9700.active()) if (m.r9) |*x| try x.check();
+        if (m.rd.head == .check) try m.checkHeadArgmax(rows.ids.len);
         if (m.prof) m.t_absorb = m.now() - t1;
+    }
+
+    /// Fail the checked round if merged and full-logit argmax IDs differ after synchronization.
+    fn checkHeadArgmax(m: *Model, R: usize) !void {
+        const d = m.ctx.d;
+        const merged = m.amax_host[0..R];
+        const full = m.amax_ref_host[0..R];
+        try gpu.copyD2H(d, std.mem.sliceAsBytes(merged), m.amax);
+        try gpu.copyD2H(d, std.mem.sliceAsBytes(full), m.amax_ref);
+        try compareHeadIds(m.rank, merged, full);
+    }
+
+    fn compareHeadIds(rank: u32, merged: []const u32, full: []const u32) error{HeadArgmaxMismatch}!void {
+        std.debug.assert(merged.len == full.len); // both buffers are sliced to this round's row count
+        if (std.mem.findDiff(u32, merged, full)) |r| {
+            std.log.warn("dsv41: HeadArgmaxMismatch rank {d}, row {d}/{d}: merged {d}, full {d}", .{ rank, r + 1, full.len, merged[r], full[r] });
+            return error.HeadArgmaxMismatch;
+        }
+    }
+
+    const HeadCounts = struct {
+        calls: u64 = 0,
+        rows: u64 = 0,
+        pairs_bytes: u64 = 0,
+        full_bytes: u64 = 0,
+        widths: std.StaticBitSet(round.max_rows) = .empty,
+    };
+
+    /// After successful verify, record the final forward's actual gather sizes, including graph replays.
+    fn noteHead(m: *Model, rows: usize) void {
+        const payload = m.rd.head_payload;
+        const mode = m.rd.head;
+        const n = &m.head_counts[@backingInt(mode)];
+        n.calls += 1;
+        n.rows += rows;
+        n.pairs_bytes += payload.pairs;
+        n.full_bytes += payload.full;
+        // Log the first observation per width and mode, then every hundred, regardless of tracing.
+        if (!n.widths.isSet(rows - 1) or n.calls % 100 == 0) {
+            n.widths.set(rows - 1);
+            std.log.info("dsv41: head rank={d} mode={s} rows={d} pairs_bytes={d} full_bytes={d} calls_total={d} rows_total={d} pairs_bytes_total={d} full_bytes_total={d}", .{
+                m.rank, @tagName(mode), rows, payload.pairs, payload.full, n.calls, n.rows, n.pairs_bytes, n.full_bytes,
+            });
+        }
     }
 
     /// The scheduler's cost profile (lane admission and draft depth): the measured one when TF_DS_ROUND_MS /
@@ -1768,6 +2265,111 @@ pub const Model = struct {
         return r.alive(monoNs() orelse return true);
     }
 
+    /// Rank 0 with the offload opened, once before it serves (Model.open): the first requests after a start were seen
+    /// late on this rank's side (one reply 53.9 ms after its publish, against a helper that took 3.6 ms), and one late
+    /// request trips the offload and, with TF_DS_DRAFT_EXPERTS=r9700, drafting with it. So for every row count a
+    /// request carries (1 .. TF_DS_R9700_ROWS) each shared-expert layer, and then each drafter stage the helper runs
+    /// (a pass's three, in a pass's order), is sent and awaited once with r9700.send and r9700.await as the rounds and
+    /// passes launch them (the same stream, slab and state): zero rows in, the reply added to a scratch buffer and
+    /// dropped, a deadline of TF_DS_R9700_WARMUP_US (2 s; 0: no warm-up). That pays here what a first request pays:
+    /// the two kernels' first launches, the slab's and the state's first use from this GPU, every row count's launch
+    /// geometry, and on the helper each graph's first launch against a real request. Rank 1 takes no part (it sends
+    /// and awaits nothing), so no frame goes out and the ranks stay in step: nothing of the model's state is read or
+    /// written.
+    /// A failure trips nothing: it is logged, that part of the warm-up ends, and the helper is asked whether it takes
+    /// requests again (as a re-arm asks); if it does not, the first round finds the failure as before. A stale
+    /// heartbeat: skipped with a line (the first round then serves without the offload, as before).
+    /// Model.open then begins the grace deadline (r9700.Grace): what a warm-up cannot reach (the rounds' and passes'
+    /// captured graphs, which are made as their shapes come up) gets TF_DS_R9700_GRACE_US for TF_DS_R9700_GRACE_S.
+    fn r9Warm(m: *Model) !void {
+        if (cotenant.busy()) return;
+        const decision = if (m.r9) |*h| r9700.warmDecision(h.warm_ticks != 0, true, h.alive(r9700.monoNow())) else r9700.warmDecision(true, false, false);
+        if (decision == .no_helper) {
+            std.log.warn("dsv41: TF_DS_R9700=shared: no warm-up: no helper was opened (the rank serves without the offload{s})", .{if (weights.draft_experts_r9700) " and without drafts" else ""});
+            return;
+        }
+        const r = &m.r9.?;
+        const c = &m.cfg;
+        const stages: usize = if (weights.draft_experts_r9700) c.draft_layers else 0;
+        const rows: usize = @min(r9700.rows_cap, r9700.rows_max);
+        switch (decision) {
+            .off => std.log.info("dsv41: TF_DS_R9700=shared: no warm-up (TF_DS_R9700_WARMUP_US=0)", .{}),
+            .stale => std.log.warn("dsv41: TF_DS_R9700=shared: no warm-up: the helper's heartbeat is stale (the first round finds it and serves without the offload)", .{}),
+            .no_helper => {},
+            .run => {
+                const d = m.ctx.d;
+                var x = try gpu.DeviceBuffer.alloc(d, r9700.rows_max * r9700.dims * 2);
+                defer x.free();
+                var y = try gpu.DeviceBuffer.alloc(d, r9700.rows_max * r9700.dims * 4);
+                defer y.free();
+                try gpu.fill8Async(d, m.stream.handle, x.ptr, 0, x.len);
+                try gpu.fill8Async(d, m.stream.handle, y.ptr, 0, y.len);
+                try m.stream.synchronize();
+                const t0 = m.now();
+                var w: Warmed = .{};
+                // the shared-expert layers first, then the drafter stages: a helper without the drafter's pack refuses
+                // those, which must not cut the layers' warm-up short
+                const shared_ok = try m.r9WarmPart(r, x.ptr, y.ptr, rows, 0, c.layers, &w);
+                if (shared_ok and stages > 0) _ = try m.r9WarmPart(r, x.ptr, y.ptr, rows, c.layers, stages, &w);
+                r.harvest(.warm);
+                const wm = r.by[@intFromEnum(r9700.Class.warm)];
+                std.log.info("dsv41: TF_DS_R9700=shared: warm-up: {d} of {d} requests ({d} row counts x {d} shared-expert layers and {d} drafter stages) in {d:.0} ms; the first request {d:.2} ms, the first drafter one {d:.2} ms, the slowest {d:.2} ms; publish-to-seen at most {d:.0} us", .{
+                    w.sent,                                      r9700.warmRequests(rows, c.layers, stages), rows,                                       c.layers,           stages,
+                    @as(f64, @floatFromInt(m.now() - t0)) / 1e6, @as(f64, @floatFromInt(w.first)) / 1e6,     @as(f64, @floatFromInt(w.first_draft)) / 1e6,
+                    @as(f64, @floatFromInt(w.slowest)) / 1e6,    r.us(wm.total_max),
+                });
+                if (w.failed) {
+                    if (r.warmClear()) {
+                        std.log.info("dsv41: TF_DS_R9700=shared: the helper takes requests again after the warm-up's failure: the offload starts on", .{});
+                    } else std.log.warn("dsv41: TF_DS_R9700=shared: the helper takes no requests after the warm-up's failure: the first round ends the offload", .{});
+                }
+            },
+        }
+    }
+
+    /// What the warm-up's requests took on this rank (ns: a request's send, await and the wait for both).
+    const Warmed = struct { sent: usize = 0, first: u64 = 0, first_draft: u64 = 0, slowest: u64 = 0, failed: bool = false };
+
+    /// The warm-up's requests of layers [layer0, layer0 + count) for 1 .. rows rows, a row count after the other and
+    /// its layers in order. False at the first failure (logged; the rest of this part is left out).
+    fn r9WarmPart(m: *Model, r: *r9700.R9700, x: u64, y: u64, rows: usize, layer0: usize, count: usize, w: *Warmed) !bool {
+        for (1..rows + 1) |n| {
+            for (layer0..layer0 + count) |layer| {
+                if (cotenant.busy()) return false;
+                const q0 = m.now();
+                try r.sendX(m.stream, x, n, layer);
+                try r.awaitAddWithin(m.stream, y, n, r.warm_ticks);
+                try m.stream.synchronize();
+                const took = m.now() - q0;
+                w.sent += 1;
+                if (w.sent == 1) w.first = took;
+                if (layer >= m.cfg.layers and w.first_draft == 0) w.first_draft = took;
+                w.slowest = @max(w.slowest, took);
+                if (r.failedWhy()) |why| {
+                    w.failed = true;
+                    std.log.warn("dsv41: TF_DS_R9700=shared: the warm-up's request {d} (layer {d}, {d} rows) failed ({s}) after {d:.1} ms: no trip, this part of the warm-up ends here", .{ w.sent, layer, n, why, @as(f64, @floatFromInt(took)) / 1e6 });
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Rank 0, between rounds (lanes.zig, before a round's frame): the grace deadline's span and its end. From then the awaits carry
+    /// the normal deadline; the stretches and passes captured under the grace one are dropped (they hold it as a kernel
+    /// argument) and are captured again when they next come up. True when it ended now.
+    pub fn r9GraceTick(m: *Model) !bool {
+        const r = if (m.r9) |*x| x else return false;
+        const mono = r9700.monoNow();
+        const ended = r.grace.tick(mono);
+        r.grace.use(mono); // (a round follows: the first one after a begin starts the span)
+        if (!ended) return false;
+        const stretches = if (m.graphs) |*g| try g.dropGrace(m.stream) else 0;
+        const passes = if (m.pgraphs) |*g| try g.dropGrace(m.stream) else 0;
+        std.log.info("dsv41: TF_DS_R9700=shared: the grace deadline ended: the deadline is {d:.0} us from here ({d} round stretches and {d} drafter passes captured under it are captured again)", .{ r.us(r.grace.ticks()), stretches, passes });
+        return true;
+    }
+
     /// Rank 0 with TF_DS_DRAFT_EXPERTS=r9700: whether a drafter pass can be asked now: the offload is on and not
     /// tripped, a helper was there at start and its heartbeat is fresh. (Rank 1 runs no round loop and never asks.)
     pub fn draftOffloadUsable(m: *const Model) bool {
@@ -1776,15 +2378,24 @@ pub const Model = struct {
 
     /// Rank 0, after a drafter pass (its stream synchronized): why a request of it to the helper failed, null when none
     /// did (r9700.R9700.passFailure). The pass itself ended as any other; the caller trips the breaker.
-    pub fn draftOffloadFailure(m: *Model) ?[]const u8 {
+    pub fn draftOffloadFailure(m: *Model) ?r9700.PassFailure {
         const r = if (m.r9) |*x| x else return null;
         return r.passFailure();
     }
 
-    /// Rank 0, tripped: the helper is asked to take requests again (r9700.R9700.rearm); false without a helper.
+    /// Rank 0, tripped: the helper is asked to take requests again (r9700.R9700.rearmWhy): null when the offload is
+    /// armed again (a grace period then begins), else why not.
+    pub fn r9RearmWhy(m: *Model, mode: r9700.Rearm) ?[]const u8 {
+        const r = if (m.r9) |*x| x else return "no helper was there at start";
+        const mono = monoNs() orelse return "the monotonic clock cannot be read";
+        if (r.rearmWhy(mono, mode)) |why| return why;
+        _ = r.grace.begin(mono);
+        return null;
+    }
+
+    /// r9RearmWhy as a yes or no.
     pub fn r9Rearm(m: *Model) bool {
-        const r = if (m.r9) |*x| x else return false;
-        return r.rearm(monoNs() orelse return false);
+        return m.r9RearmWhy(.normal) == null;
     }
 
     /// CLOCK_MONOTONIC in ns (the helper's heartbeat clock).
@@ -1802,14 +2413,16 @@ pub const Model = struct {
     /// The round's logits, R rows of the vocabulary, on the host (after verify).
     /// The round's greedy tokens, R rows (the device's argmax of the round's logits, as sampling.argmax), on the host.
     pub fn roundArgmax(m: *Model, R: usize) ![]const u32 {
+        if (m.rd.head == .check) return m.amax_host[0..R]; // already compared and copied by verify
         const d = m.ctx.d;
-        try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
+        if (m.rd.head == .full) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
         try m.stream.synchronize();
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.amax_host[0..R]), m.amax);
         return m.amax_host[0..R];
     }
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
+        if (m.rd.head == .argmax) return error.NoFullLogits;
         const d = m.ctx.d;
         try m.stream.synchronize();
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logits);
@@ -1818,6 +2431,7 @@ pub const Model = struct {
 
     /// Row `r` of the round's logits on the host (after verify): a constrained greedy row whose argmax its grammar refused.
     pub fn roundLogitsRow(m: *Model, r: usize) ![]const f32 {
+        if (m.rd.head == .argmax) return error.NoFullLogits;
         const d = m.ctx.d;
         try m.stream.synchronize();
         const V = m.vocab;
@@ -1827,10 +2441,16 @@ pub const Model = struct {
 
     /// The prompt's logits on the host (after a fill's last chunk).
     pub fn promptLogitsHost(m: *Model) ![]const f32 {
+        return m.promptLogitsHostAt(m.ch.head_g);
+    }
+
+    /// Last-row logits at a prompt head buffer. The next read reuses the same host slice.
+    pub fn promptLogitsHostAt(m: *Model, src: u64) ![]const f32 {
         const d = m.ctx.d;
         try m.stream.synchronize();
+        m.zip_trace.flush();
         try m.coll.check();
-        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0..m.vocab]), m.ch.head_g);
+        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0..m.vocab]), src);
         return m.logits[0..m.vocab];
     }
 
@@ -1846,6 +2466,7 @@ pub const Model = struct {
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
+        if (m.r9) |*x| x.grace.use(r9700.monoNow()); // (a stream's first pass comes before its first round)
         const t0 = m.now();
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, keys, null);
         m.passTimed(tokens.len, m.now() - t0);
@@ -1886,6 +2507,34 @@ pub const Model = struct {
     }
 };
 
+test "merged prompt rejects ineligible requests before launching" {
+    var m: Model = undefined;
+    m.prompt_batch = false;
+    try std.testing.expectError(error.NeedsPromptBatch, m.fillMerged(&.{1}, &.{2}, 0, 0, 1, 8));
+
+    var c: Config = undefined;
+    c.window = 128;
+    c.vocab = 16;
+    c.image_token = 15;
+    m.eng.c = &c;
+    m.ch.cap = 16;
+    m.caches.cap = 32;
+    m.prompt_batch = true;
+    m.streams = 2;
+    var ids: [16]i64 = undefined;
+    m.ids64 = &ids;
+    try std.testing.expectError(error.BadChunk, m.fillMerged(&.{}, &.{}, 0, 0, 1, 8));
+    try std.testing.expectError(error.BadChunk, m.fillMerged(&.{1}, &.{ 2, 3 }, 0, 0, 1, 8));
+    const long: [prompt.batch_max_rows + 1]i32 = @splat(1);
+    try std.testing.expectError(error.BadChunk, m.fillMerged(&long, &long, 0, 0, 1, 16));
+    try std.testing.expectError(error.BadSlot, m.fillMerged(&.{1}, &.{2}, 0, 0, 0, 8));
+    try std.testing.expectError(error.BadView, m.fillMerged(&.{ 1, 2 }, &.{ 2, 3 }, 0, 0, 1, 1));
+    try std.testing.expectError(error.BadView, m.fillMerged(&.{ 1, 2 }, &.{ 2, 3 }, 0, 0, 1, 31));
+    try std.testing.expectError(error.MergeNeedsText, m.fillMerged(&.{1}, &.{-2}, 0, 0, 1, 8));
+    try std.testing.expectError(error.MergeNeedsText, m.fillMerged(&.{1}, &.{15}, 0, 0, 1, 8));
+    try std.testing.expectError(error.MergeNeedsText, m.fillMerged(&.{1}, &.{16}, 0, 0, 1, 8));
+}
+
 test "inline keep restores only prefix rows across both ZIP halves and the disk grid" {
     if (gpu.backend != .hip) return error.SkipZigTest;
     const Host = struct {
@@ -1916,6 +2565,7 @@ test "inline keep restores only prefix rows across both ZIP halves and the disk 
     m.cfg.head_dim = 1;
     m.eng.c = &m.cfg;
     m.fill_slot = 0;
+    m.tail = .{};
     const ring = 128 + prompt.ring_extra;
     const raw = prompt.raw_rows;
     const Image = extern struct { enc: [ring]u16, dec: [ring]u16, kv: [raw]u32, score: [raw]u32 };
@@ -1965,6 +2615,56 @@ test "inline keep restores only prefix rows across both ZIP halves and the disk 
             try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&live));
         }
     }
+}
+
+test "tail live commit saves previous A and B while next L0-17 already advanced" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const Host = struct {
+        fn copy(dst: ?*anyopaque, src: ?*anyopaque, n: usize, _: gpu.abi.Stream) callconv(.c) c_int {
+            @memcpy(@as([*]u8, @ptrCast(dst.?))[0..n], @as([*]const u8, @ptrCast(src.?))[0..n]);
+            return 0;
+        }
+    };
+    var d: gpu.Driver = undefined;
+    d.api.hipMemcpyDtoDAsync = Host.copy;
+    const ctx: gpu.Context = .{ .d = &d, .device = 0 };
+    const m = try std.testing.allocator.create(Model);
+    defer std.testing.allocator.destroy(m);
+    m.ctx = &ctx;
+    m.stream = .{ .d = &d, .handle = null };
+    m.eng.d = &d;
+    m.eng.s = m.stream;
+    m.cfg.layers = 1;
+    m.cfg.window = 128;
+    m.cfg.head_dim = 1;
+    m.eng.c = &m.cfg;
+    m.fill_slot = 0;
+    m.eh = null;
+    m.ahead = null;
+    m.caches = .{};
+    const Image = [(128 + prompt.ring_extra) * 2]u8;
+    var live: Image = @splat(0);
+    var rings = [_]u64{@intFromPtr(&live)};
+    m.rings = &rings;
+    var images: [5]Image = undefined;
+    m.tail = .{ .enabled = true, .snapshots = @intFromPtr(&images), .stride = @sizeOf(Image) };
+    try m.tail.begin(m, 77);
+    for (0..4) |i| {
+        try m.tail.cursor.produce(i * 4096);
+        const index = 1 + 2 * (i % 2);
+        @memset(&images[index], @intCast(2 * i + 1));
+        @memset(&images[index + 1], @intCast(2 * i + 2));
+        live = images[index + 1];
+        if (i == 0) continue;
+        try m.tail.commit(m, (i - 1) * 4096);
+        for (0..2) |half| {
+            var kept: Image = undefined;
+            try m.saveAt(0, @intFromPtr(&kept), (i - 1) * 4096 + (half + 1) * 2048);
+            try std.testing.expect(std.mem.allEqual(u8, &kept, @intCast(2 * i - 1 + half)));
+        }
+    }
+    try m.tail.rewind(m, 3 * 4096);
+    try std.testing.expect(std.mem.allEqual(u8, &live, 6));
 }
 
 test "JM prefetch follows off-grid resume, cache cut, final tail and pause" {
@@ -2075,6 +2775,29 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     try std.testing.expect(!@hasField(Options, "disk") or (Options{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = .{ 0, 0, 0, 0 }, .port = 0 }).disk == false);
 }
 
+test "loop plan separates the sf-disk namespace and chain by actual adapter, omega and mode" {
+    const di = @import("disk_identity.zig");
+    var host = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer host.deinit();
+    const a = host.allocator();
+    var plan_buf: [768]u8 = undefined;
+    var key: [144]u8 = undefined;
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 524288, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = "prefill_zip=true", .engram_rows = true, .deploy = "a", .bundle = "b", .conf = "c", .strict = true, .disk = true, .edit = "xyz" };
+    var parts: di.Parts = .{ .rank = 0, .world = 2, .deploy = "a", .bundle = "b", .kit_sha256 = "k", .hip_runtime = 1, .arch = "gfx1151", .plan = "", .engram = "e", .token_map = "t", .ds_kit = "d", .window = 128, .snap_bytes = 1, .planes = "" };
+    var ids: [5][]const u8 = undefined;
+    var seeds: [5][]const u8 = undefined;
+    for (0..5) |i| {
+        if (i != 0) p.loop_key = try Model.loopKey(&key, if (i == 3) "effort_think" else "think", if (i == 2) 0.15 else 0, @splat(if (i == 4) 1 else 0));
+        parts.plan = try Model.planText(&plan_buf, p);
+        ids[i] = try di.identityText(a, parts);
+        seeds[i] = try di.seedText(a, parts);
+        for (0..i) |j| {
+            try std.testing.expect(!std.mem.eql(u8, ids[i], ids[j]));
+            try std.testing.expect(!std.mem.eql(u8, seeds[i], seeds[j]));
+        }
+    }
+}
+
 test "TF_DS_DRAFT_EXPERTS=r9700 is in the handshake's plan and in neither sf-disk's namespace nor its chain seed" {
     const di = @import("disk_identity.zig");
     var gb: [128]u8 = undefined;
@@ -2101,6 +2824,64 @@ test "TF_DS_DRAFT_EXPERTS=r9700 is in the handshake's plan and in neither sf-dis
     defer a.free(seed_on);
     try std.testing.expectEqualStrings(id_off, id_on);
     try std.testing.expectEqualStrings(seed_off, seed_on);
+}
+
+test "HEAD_ARGMAX check refuses a tie resolved to the wrong rank on a later row" {
+    const lower: u32 = 64639;
+    const upper: u32 = 64640;
+    const full = [_]u32{ 17, lower, 23 };
+    try Model.compareHeadIds(1, &full, &full);
+    try std.testing.expectError(error.HeadArgmaxMismatch, Model.compareHeadIds(1, &.{ 17, upper, 23 }, &full));
+}
+
+test "HEAD_ARGMAX only uses compact pairs for all-greedy unconstrained windows" {
+    const expect = std.testing.expectEqual;
+    try expect(round.HeadMode.full, decodeHead(.off, true, false, false));
+    try expect(round.HeadMode.argmax, decodeHead(.on, true, false, false));
+    try expect(round.HeadMode.full, decodeHead(.on, true, false, true));
+    try expect(round.HeadMode.check, decodeHead(.check, true, false, true));
+    for ([_]HeadArgmax{ .on, .check }) |setting| {
+        try expect(round.HeadMode.full, decodeHead(setting, false, false, false));
+        try expect(round.HeadMode.full, decodeHead(setting, true, true, false));
+    }
+}
+
+test "HEAD_ARGMAX: unset/empty/0 keeps the stock plan; 1 and check alter the handshake but not sf-disk" {
+    try std.testing.expectEqual(HeadArgmax.off, try headArgmaxFrom(null));
+    try std.testing.expectEqual(HeadArgmax.off, try headArgmaxFrom(""));
+    try std.testing.expectEqual(HeadArgmax.off, try headArgmaxFrom("0"));
+    try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom("1"));
+    try std.testing.expectEqual(HeadArgmax.check, try headArgmaxFrom("check"));
+    try std.testing.expectError(error.BadSetting, headArgmaxFrom("2"));
+    try std.testing.expectError(error.BadSetting, headArgmaxFrom("on"));
+    try std.testing.expect(frame_protocol == 7); // the off layout's number, as before
+    const di = @import("disk_identity.zig");
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=7" ++
+        " engram_rows=true deploy=fixture bundle=bundle conf=conf kv=win-fp8qd,cmp-fp4,idx-fp4 strict=false disk=1";
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "fixture", .bundle = "bundle", .conf = "conf", .strict = false, .disk = true };
+    var ob: [512]u8 = undefined;
+    const off = try Model.planText(&ob, p);
+    try std.testing.expectEqualStrings(stock, off); // off: today's text, byte for byte
+    var nb: [512]u8 = undefined;
+    const a = std.testing.allocator;
+    var parts: di.Parts = .{ .rank = 0, .world = 2, .deploy = "fixture", .bundle = "bundle", .kit_sha256 = "k", .hip_runtime = 1, .arch = "gfx1151", .plan = off, .engram = "none", .token_map = "none", .ds_kit = "d", .window = 128, .snap_bytes = 1, .planes = "" };
+    const id_off = try di.identityText(a, parts);
+    defer a.free(id_off);
+    const seed_off = try di.seedText(a, parts);
+    defer a.free(seed_off);
+    inline for (.{ .{ HeadArgmax.on, stock ++ " head_argmax=1" }, .{ HeadArgmax.check, stock ++ " head_argmax=check head_ack=1" } }) |c| {
+        p.head_argmax = c[0];
+        parts.plan = try Model.planText(&nb, p);
+        try std.testing.expectEqualStrings(c[1], parts.plan);
+        const id = try di.identityText(a, parts);
+        defer a.free(id);
+        const seed = try di.seedText(a, parts);
+        defer a.free(seed);
+        try std.testing.expectEqualStrings(id_off, id);
+        try std.testing.expectEqualStrings(seed_off, seed);
+    }
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

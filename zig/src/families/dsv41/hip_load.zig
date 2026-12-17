@@ -38,6 +38,8 @@ pub const params = struct {
     pub const GatherRows = extern struct { src: u64, dst: u64, idx: u64, rows: u64, src_rows: u64, bytes: u64, invalid: u64 };
     pub const CopyRows16 = extern struct { src: u64, src_ld: u64, dst: u64, dst_ld: u64, n16: u64 };
     pub const ArgmaxRows = extern struct { logits: u64, ld: u64, n: i32, out: u64 };
+    pub const ArgmaxHalf = extern struct { logits: u64, ld: u64, n: i32, first: i32, out: u64 };
+    pub const HeadMerge = extern struct { pairs: u64, rows: u32, world: u32, half: u32, out: u64 };
     pub const Clock = extern struct { buf: u64, tag: u32, reset: u32, cap: u32, ns_q32: u64 };
     pub const L2Prefetch = extern struct { pf: ops_mod.Prefetch, delay_ns: i64, wave_ns: i64 };
     pub const RmsNorm = extern struct { x: u64, ldx: i64, w: u64, out: u64, ldo: i64, rows: i32, d: i32, factor: f32, eps: f32 };
@@ -184,6 +186,8 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .gather = try bind(kit, "glue.gather_rows", p.GatherRows),
         .copy16 = try bind(kit, "glue.copy_rows16", p.CopyRows16),
         .argmax_rows = try bind(kit, "glue.argmax_rows", p.ArgmaxRows),
+        .argmax_half = try optional(kit, "glue.argmax_half", p.ArgmaxHalf), // TF_DS_HEAD_ARGMAX only
+        .head_merge = try optional(kit, "glue.head_merge", p.HeadMerge),
         .gpu_clock = try optional(kit, "glue.clock", p.Clock), // profiles only
         .clock_ns_q32 = nsPerTickQ32(wall_clock_hz),
     };
@@ -558,7 +562,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
         .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = null, .block_max = fake(&n),
         .pool_pick = fake(&n), .apply_pool = fake(&n), .to_bf16 = null, .strided = fake(&n), .gather = fake(&n),
-        .copy16 = fake(&n), .argmax_rows = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
+        .copy16 = fake(&n), .argmax_rows = fake(&n), .argmax_half = fake(&n), .head_merge = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
     };
     const x: exact_mod.Exact = .{
         .module = undefined, .kit_owned = true, .k_rms_norm = fake(&n), .k_compress2 = fake(&n), .k_rope = fake(&n),
@@ -580,6 +584,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(o.copyRows(s, 16, 1024, 32, 2048, 1024, 4), .{.{ o.copy16, p.CopyRows16 }});
     try expectPacked(o.copyRows(s, 16, 1000, 32, 2000, 1000, 4), .{.{ o.strided, p.StridedCopy }});
     try expectPacked(o.argmaxRows(s, 16, 129280, 129280, 2, 32), .{.{ o.argmax_rows, p.ArgmaxRows }});
+    try expectPacked(o.argmaxHalf(s, 16, 64640, 64640, 2, 32, true), .{.{ o.argmax_half.?, p.ArgmaxHalf }});
+    try expectPacked(o.headMerge(s, 16, 64640, 2, 2, 64640), .{.{ o.head_merge.?, p.HeadMerge }});
     try expectPacked(o.gpuClock(s, 16, 7, true, 512), .{.{ o.gpu_clock.?, p.Clock }});
     try expectPacked(o.gatherRows(s, 16, 100, 32, 48, 512, 4, 64), .{.{ o.gather, p.GatherRows }});
     try expectPacked(x.rmsNorm(s, 16, 5120, 32, 48, 5120, 4, 5120, 1e-6), .{.{ x.k_rms_norm, p.RmsNorm }});
@@ -703,6 +709,13 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .{ pfk.count, P },          .{ pfk.place, P },          .{ pfk.rot_jobs.?, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
         .{ pfk.down[0][4].?, P },   .{ pfk.down[0][6].?, P },   .{ pfk.combine, P },
     });
+    // Real prompt dispatch: only the two GU launches bypass the stock kit hook.
+    var small: @import("gu_b2.zig").Plugin = .{ .module = undefined, .gu = .{ fake(&n), fake(&n), fake(&n) } };
+    xk.pf.?.b2 = &small;
+    try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 2048, 10.0), .{
+        .{ pfk.count, P }, .{ pfk.place, P }, .{ pfk.rot_jobs.?, P }, .{ pfk.down[0][4].?, P }, .{ pfk.down[0][6].?, P }, .{ pfk.combine, P },
+    });
+    try std.testing.expect(small.submitted);
     xk.pf = null;
     const dsc: exl3_experts.DecodeScratch = .{ .rows = 16, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .y = 0x240000, .cnt_gu = 0x250000, .cnt_d = 0x260000, .epoch = 0x270000, .ready = 0x280000, .ready_cnt = 0x290000, .ids = 0x2a0000, .count = 0x2b0000, .members = 0x2c0000 };
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{

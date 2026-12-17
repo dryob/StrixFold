@@ -1,4 +1,4 @@
-//! sf-disk's rank-local namespace and shared prompt-chain seed for dsv41.
+//! sf-disk's identity for dsv41: the namespace text (what a kept state's bytes depend on) and the chain's seed text.
 const std = @import("std");
 const gpu = @import("gpu");
 const core = @import("core");
@@ -10,7 +10,7 @@ const block_tokens = disk.block_tokens;
 const Plane = disk.Plane;
 const envVar = disk.envVar;
 
-/// A rank's namespace text (pd.namespaceOf names its directory), including conservative plan boundaries.
+/// A rank's namespace text (pd.namespaceOf names its directory): what its states' bytes depend on, less conf=/disk=.
 /// kit_sha256 is the kit manifest's: its hand-written objects' bytes depend on the build directory's path (12-10: the
 /// same commit built in two directories gave two manifests, in one directory twice the same), so builds for one
 /// deployment come from one directory or every build starts a new namespace.
@@ -73,12 +73,13 @@ pub fn seedText(a: std.mem.Allocator, parts: Parts) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
-// Wide ZIP's chunk_caps stays in both identities; the shared disk grid does not prove byte compatibility.
 /// Plan tokens that change no kept state's bytes, so a pair that turns them on or off keeps its states on disk:
 /// embed_link (the same embedding rows by another way), keep_grain (the disk's states are chunk ends either way) and
 /// draft_experts (where the drafter's experts run: drafts are proposals, a kept state holds nothing of the drafter).
 fn noStateBytes(tok: []const u8) bool {
-    return std.mem.startsWith(u8, tok, "embed_link=") or std.mem.startsWith(u8, tok, "keep_grain=") or std.mem.startsWith(u8, tok, "draft_experts=");
+    // Kept states also contain neither the decode head output nor its verdict.
+    return std.mem.startsWith(u8, tok, "embed_link=") or std.mem.startsWith(u8, tok, "keep_grain=") or
+        std.mem.startsWith(u8, tok, "draft_experts=") or std.mem.startsWith(u8, tok, "head_argmax=") or std.mem.startsWith(u8, tok, "head_ack=");
 }
 
 pub const Parts = struct {
