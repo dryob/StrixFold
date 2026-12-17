@@ -37,28 +37,34 @@ The scripts contain no host name, address, path or service name: everything come
 ## Setup (once)
 
 1. Build the engine (`tools/dsv41-hip/zig_build.sh native-hip …`) for **both** ranks and put the result in `$TIER_S_DIR/bin` (`tf-dsv41-lanes`, `tensorfold-native`) and `$TIER_S_DIR/kit` (the kernel kit), on both hosts. Both ranks must carry the same build: the handshake compares the kit manifest.
-2. Build the helper: `helper/build.sh OUTDIR` inside the container the ranks run in; copy `OUTDIR/helper` and the `*.hsaco` to `$TIER_S_DIR/run/` on the rank 0 host. Prepare `weights.bin` (the shared experts) in `$TIER_S_WEIGHTS_DIR`.
+2. Build the helper: `helper/build.sh OUTDIR` inside the container the ranks run in; copy `OUTDIR/helper` and the `*.hsaco` to `$TIER_S_DIR/run/` on the rank 0 host. Prepare `weights.bin` (the shared experts) in `$TIER_S_WEIGHTS_DIR`. For a new pack, stage it offline:
+
+   ```sh
+   python3 -I helper/stage_shared.py weights.bin --base /path/to/exl3-checkpoint \
+     --base-id 'REPO@REV' --edit /path/to/ranks-edit.safetensors
+   ```
+
+   Run the command from `tools/dsv41-hip/tier-s`. Omit `--edit` for a plain pack. The helper's shared kernels
+   require K2 8 or 10. Existing `TFP5WG01` packs still load; rank-k edits use `TFP5WG02` and a rebuilt helper kit.
+   The rank compares the helper's pack edit ID before using it.
 3. Rank 0 host, as root: copy `tier-s.env.example` to `/etc/tier-s/tier-s.env`, fill it in; copy `rank.sh`, `install.sh`, `tier-s.sh`, `r9-pin.sh`, `ups.py` to `$TIER_S_DIR/ops/` (`rank.sh` also to `$TIER_S_DIR/`); `install.sh stage`; `install.sh enable`; reboot (or `systemctl start tier-s-boot tier-s-rank0`).
 4. Rank 1 host: copy `rank.sh`, `rank1-stop.sh` to `$TIER_S_DIR/`; install `rank1-drop-in.conf` as `~/.config/systemd/user/<rank1 unit>.service.d/50-tier-s.conf`; `systemctl --user daemon-reload`; restart the unit.
 5. `tier-s.sh status` on the rank 0 host.
 
 You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9700-attach.sh`): a fail-closed script that authorizes the dock, resizes BAR0 to 32 GiB and probes amdgpu, refusing while a non-isolated GPU process exists. It is host-specific (dock UUID) and not part of this directory.
 
-The sample rank 1 drop-in uses `%h/tier-s`. For a different directory, update both script paths in that drop-in and pass `-e TIER_S_DIR=/path/to/tier-s` to `podman exec` in `ExecStart`. The directory must be mounted in the container.
-
 ## What it does
 
 - **Boot** (`tier-s-boot`, before rank 0): attach the card, pin `profile_peak` and `power/control=on` on the whole PCIe path, check ASPM is off on the path, the MES firmware is the tested one, no driver alert is in the kernel log, then start the isolated helper unit and wait for `READY`. Any failure: no helper, rank 0 still starts and serves **plain** (the same build with the offload off: production's bytes).
 - **Settle rule**: a card that Linux used less than `TIER_S_SETTLE` (13 min) ago is not attached at boot: an attach 30 s after a restart left the card without a driver (MES `SET_HW_RSRC` failed), while every attach after 13+ min idle worked. The boot then starts plain; the guard attaches by itself once the card has settled (stops rank 0, attach, helper, starts rank 0: one pair restart), at most twice. A failed attach is not retried in place.
-- **Guard** (`tier-s-guard`, every 20 s): writes `profile_peak` again if it ever changes; on a new kernel driver alert, a missing helper or an UPS not on line power (two polls) it **degrades**: the helper is stopped, rank 0 replays the round and serves plain, nothing restarts, the card stays untouched. The guard advances through the kernel journal even while degraded; `recycle` skips the old backlog, but alerts from the new start still trip the guard. Telemetry every 60 s.
-- **Preserved slab:** when a helper starts on the same slab, it retires an abandoned request with a failure status, not a reply. Rank 0 can reopen or take its normal cooldown re-arm against the new epoch; this does not clear the guard's degraded latch.
+- **Guard** (`tier-s-guard`, every 20 s): writes `profile_peak` again if it ever changes; on a kernel driver alert, a missing helper or an UPS not on line power (two polls) it **degrades**: the helper is stopped, rank 0 replays the round and serves plain, nothing restarts, the card stays untouched. Telemetry every 60 s.
 - **In the engine** (`TF_DS_R9700_*`): per-round deadline (5 ms) with a replay without the offload, a non-finite reply refuses the round, a sticky breaker that re-arms after `TF_DS_R9700_REARM_S` (30 s, at most 20 times), a helper heartbeat (`TF_DS_R9700_STALE_MS`), rounds above `TF_DS_R9700_ROWS` rows (16) run plain.
 - **Power**: see rule 3 (`peak` or `auto`).
 - **Idle helper**: the helper spins for 30 ms after the last request, then sleeps 200 µs per poll (`TF_P5_IDLE_SPIN_US`, `TF_P5_IDLE_SLEEP_US`; 0 = always spin): −3.5 W package power idle, helper CPU 99.8% → 0.3%, speed unchanged.
 
 ## Rules (each one is there because of a failure)
 
-1. **No GPU process outside the two isolated units may exist while the card is attached.** A rank 0 that was not device-cgroup isolated (`DevicePolicy=closed`) beside an attached card hung the MES twice. This includes any watcher or fallback service that can start a GPU process (a drop-in on such a unit with `ConditionPathExists=!/run/tier-s/attached` is what `install.sh enable` writes for an optional `fn-halogen`-style unit).
+1. **Keep GPU processes isolated.** Apart from explicitly enabled co-tenants with their own device isolation, no GPU process outside the two isolated units may exist while the card is attached. A rank 0 that was not device-cgroup isolated (`DevicePolicy=closed`) beside an attached card hung the MES twice. This includes any watcher or fallback service that can start a GPU process (a drop-in on such a unit with `ConditionPathExists=!/run/tier-s/attached` is what `install.sh enable` writes for an optional `fn-halogen`-style unit).
 2. **Detach = restart the host.** Never de-authorize the dock, unbind the driver or reset the card while anything uses the GPUs.
 3. **Power setting** (`/etc/tier-s/power`, `tier-s.sh power-auto|power-peak`, read at every attach). `peak` (the default and the known-good setting): `profile_peak`, ASPM off and `power/control=on` on the path; the card draws 126–148 W idle or busy. `auto`: the card's own power management (default DPM, runtime PM, ASPM policy untouched): idle 7 W, 25–30 W under light load, decode 2–3% slower than `peak` (code 72.2 vs 74.5 tok/s), replies and prefill unchanged, no trips. `auto` ran 1.7 h with idle-to-load transitions (LINE traffic plus probes) without any driver alert, hang or trip; drm/amd #5100/#5909 report hangs in this state on a non-isolated setup, so keep a watchdog that can power-cycle the host and flips the setting back to `peak` after a hang. A power cap does not help: this card's `power1_cap` range is 210–300 W.
 4. Packaged firmware only (the guard refuses another MES version).
@@ -76,31 +82,33 @@ The sample rank 1 drop-in uses `%h/tier-s`. For a different directory, update bo
 | file | rank | setting |
 |---|---|---|
 | `keep-grain` (a number) | both, the same | `TF_DS_KEEP_GRAIN`: a prompt pass also keeps a state at a multiple of N rows (256 measured: the next turn of a 50K-token conversation 1.6–2.5 s → 1.4–1.6 s, prefill unchanged; 128 and 64 gave no more) |
-| `prefill-wide` | both, the same | `TF_DS_PREFILL_WIDE=1` opts in to HIP TP2 ZIP batches of up to 4096 rows; see the cache note below |
 | `embed-link` | both, the same | `TF_DS_EMBED_LINK=1` (only rank 0 keeps the embedding table) |
 | `graphs-max` (a number) | each its own | `TF_DS_GRAPHS_MAX` |
 | `prefix-root` (a path) | each its own | the parent of the prompt-cache directory (see rule 6) |
 | `engram-dir` (a path) | each its own | the Engram tables elsewhere; keep the directory's name (a symlink of the same name does), the prompt cache's identity has it |
 | `engram-readers` (a number), `engram-early` | each its own | `TF_DS_ENGRAM_READERS`, `TF_DS_ENGRAM_EARLY=1` (measured: no gain on never-seen 11K / 22K / 50K-token prompts, bytes identical; off) |
-| `draft-experts` | both, the same | `TF_DS_DRAFT_EXPERTS=r9700`: no rank loads the DSpark drafter's expert tables; the helper computes each drafter stage's whole MoE (needs the helper started with `TF_P5_DRAFTER_PACK`, a file made by `helper/stage_draft.py`, and `helper/build.sh`'s `drx-*.hsaco`). Measured: 3.2 GiB less GPU memory on each rank, replies byte-identical, prompt cache kept, prefill not slower. Drafted single-stream decode cost: 2–3 % (about 1.3 ms a round) with the first helper; 1.3–1.5 % after the drafter stage went from 7 launches to 5; −0.65 % (code) / −0.81 % (prose), within run-to-run noise, with the stage's own work moved into the wait and the helper's armed head (`TF_P5_DRX_ARM=1` in the helper's environment, see `helper/README.md`). Without a usable helper, and for 30 s after every offload trip, the pair drafts nothing (single-stream decode about 30 instead of 74 tok/s). Off by default |
+| `draft-experts` | both, the same | `TF_DS_DRAFT_EXPERTS=r9700`: no rank loads the DSpark drafter's expert tables; the helper computes each drafter stage's whole MoE (needs the helper started with `TF_P5_DRAFTER_PACK`, a file made by `helper/stage_draft.py`, and `helper/build.sh`'s `drx-*.hsaco`). Measured: 3.2 GiB less GPU memory on each rank, replies byte-identical, prompt cache kept, prefill not slower. Drafted single-stream decode cost: 2–3 % (about 1.3 ms a round) with the first helper; 1.3–1.5 % after the drafter stage went from 7 launches to 5; −0.65 % (code) / −0.81 % (prose), within run-to-run noise, with the stage's own work moved into the wait and the helper's armed head (`TF_P5_DRX_ARM=1` in the helper's environment, see `helper/README.md`). Without a usable helper or while the breaker is tripped, the pair drafts nothing (single-stream decode about 30 instead of 74 tok/s). Off by default |
+| `head-argmax` | both, the same | First line overrides `HEAD_ARGMAX` in the serve config (`0`, `1`, `check`, or empty for OFF). See [greedy head parity](../../../docs/TUNING.md#greedy-decode-head-exchange). |
 | `logits-sha`, `coll-time` | rank 0 | test gates (`TF_DS_LOGITS_SHA=1`; `TF_DS_COLL_TIME=1`, see rule 7) |
 | `engine-cpus` (a CPU list, `taskset -c` syntax) | each its own | replaces the conf's `ENGINE_CPUS` for this rank. On the helper's machine, leave out the helper's CPU: an engine thread on it delays the helper's poll, and a late reply trips the offload's deadline. Pin the machine's other busy services off that CPU as well (e.g. `systemctl set-property <unit> AllowedCPUs=...`) |
 | `load-ring`, `link-threads`, `prompt-wait` (`spin`, `mwaitx` or `block`) | each its own | for builds that have them: `TF_DS_LOAD_RING=1`, `TF_COLL_LINK_THREADS=1`, `TF_COLL_PROMPT_WAIT`; other builds ignore the variables |
 | `copy-corpus` (a number of tokens), `copy-no-head`, `fill-rounds` (a number), `tokenizer-thread`, `models-capabilities` | rank 0 | for builds that have them: `TENSORFOLD_COPY_CORPUS`, `TF_LANES_COPY_NO_HEAD=1`, `TF_FILL_ROUNDS`, `TF_TOKENIZER_THREAD=1`, `TENSORFOLD_MODELS_CAPABILITIES=1` |
 
-Set `TF_DS_R9700_ROWS`, `TF_DS_R9700_REARM_S`, `TF_DS_R9700_REARM_MAX`, `TF_DS_R9700_STALE_MS`, `TF_DS_R9700_GRACE_S`, `TF_DS_R9700_GRACE_US` and `TF_DS_R9700_WARMUP_US` for rank 0 in `/etc/tier-s/rank0.env` (optional), or in the rank 0 unit's environment. Only these optional settings are forwarded into Podman; `rank.sh` passes nonempty values (builds without a setting ignore it).
+The unit's environment may also set `TF_DS_R9700_ROWS`, `_REARM_S`, `_REARM_MAX`, `_STALE_MS`, `_GRACE_S`, `_GRACE_US` and `_WARMUP_US` for rank 0; `rank.sh` passes the ones that are set (builds without a setting ignore it).
 
-### Wide ZIP and the on-disk prompt cache
+### Optional co-tenancy (rank 0 only)
 
-Wide ZIP is off by default. It takes effect on HIP TP2 with `inline-keep`, `keep-grain` set to 256, split prefill
-enabled in ZIP mode, and phase timing off. Use the same setting on both ranks.
+`TF_DS_R9700_REARM_WINDOW_S=3600` applies `TF_DS_R9700_REARM_MAX` (default 20) to successful re-arms in the preceding hour. Each credit returns separately at expiry. An unset or zero window retains the lifetime policy. `_REARM_MAX=0` or `_REARM_S=0` still disables re-arming. Readiness refusals and voluntary yields spend nothing. A full window defers recovery until the oldest success expires and a verify boundary finds the helper ready. Existing cooldown, fast drafter eligibility and slab ownership checks still apply.
 
-Disk blocks and disk save points still use the 2048-row grid. Enabling wide ZIP changes the negotiated `chunk_caps` from
-`1024/1024` to `2048/2048`. That field is part of both the disk namespace identity and the prompt-chain seed, so
-the two modes deliberately do not reuse each other's disk entries. The common grid does not establish byte
-compatibility. Treat a mode switch as a cold-cache change unless the destination mode already has its own usable
-entries. Do not copy or rename entries between modes; unused namespaces under a shared root can be evicted by the
-cache budget (see rule 6 before changing a running pair's cache settings).
+`TF_DS_R9700_YIELD_DIR` names a shared local directory. No setting means no directory probes. Use a directory on the same Linux host and monotonic clock, mounted read-only for rank 0 and writable for approved holders, not a bind mount of an individual file. `cotenant_lease.py` provides `with lease(directory, name, seconds=duration) as renew:`. Cover model load and actual work, not idle residency; call `renew()` before expiration during longer jobs. Choose the duration at the caller. Each invocation uses its own filename, even for identical names. The engine has no service list.
+
+An active lease is a regular `*.lease` file with a live exclusive `flock` and an eight-byte little-endian unsigned `CLOCK_MONOTONIC` expiry in nanoseconds. Write or renew with one positional write at offset zero. Unlink only your file and close its non-inherited descriptor on exit. An unlocked orphan or expired lease does not count; a holder in a separate PID namespace needs no host PID access. Do not pass the descriptor to children. Use a shared group and readable files. Rank 0 never removes entries. A missing directory is logged and treated as idle.
+
+One or more live leases suppress remote draft proposals, send the existing plain-round control to the follower, and defer breaker recovery without spending credit. In-flight operations finish under the original fault handling; this is cooperative scheduling, not preemption. P14 drains pending replies, discards an unsent staged prefix if necessary and completes that prompt on TP2. Only a fresh eligible prompt can start the next P14 generation. Busy startup skips rank warm-up requests, not the helper boot handshake. A lease cannot clear a real trip. The shared-expert and prompt backends need not produce identical output bits across modes.
+
+`TF_DS_R9700_FAST_DRAFT_REARM=1` opts rank 0 into trying to re-arm at the first verify boundary at least 1 s after a drafter deadline trip, instead of waiting for the normal cooldown. Early re-arm requires a fresh helper heartbeat, a ready slab header, and a successful reply with `done_seq == req_seq` for that same epoch and request. The late reply is discarded; only subsequent requests use the offload. Other trips and the normal re-arm path are unchanged, including `_REARM_S=0` and `_REARM_MAX`. Leave the setting unset to keep the default behavior.
+
+An orphaned slab request (`done_seq != req_seq`) prevents either re-arm. Restarting just the helper can report `READY` without completing that request. Use the existing Tier S `recycle` for an orphan; do not replace a live slab or edit sequence words.
 
 ## Rollback (no card)
 

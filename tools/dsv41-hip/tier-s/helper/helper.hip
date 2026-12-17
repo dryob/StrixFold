@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -184,6 +185,8 @@ struct Prep {U64 x;int32_t stride;U64 pick,sg,su,xg,xu;int32_t k,slots,e,r;U64 i
 struct Group {U64 xa,xb,wa,wb,ka,kb,ids,count,members,z;int32_t k,n,p,sk,maxm,slots;tf_ds_exl3_decode_epi ep;};
 struct Swiglu {U64 g,u;int64_t ld;U64 h;int64_t ldh;int32_t rows,width;float limit;};
 struct Edit {U64 r,g;float alpha;U64 y;int64_t ldy;U64 out;int64_t ldo;int32_t n,accumulate;};
+struct EditK {U64 r,g;float alpha;U64 y;int64_t ldy;U64 out;int64_t ldo;int32_t n,accumulate;uint32_t rank;};
+static_assert(offsetof(EditK,rank)==sizeof(Edit));
 static_assert(sizeof(Prep)==152 && offsetof(Prep,epoch)==144);
 static_assert(sizeof(Group)==248 && offsetof(Group,ep)==104);
 static_assert(offsetof(Edit,y)==24 && offsetof(Swiglu,limit)==48);
@@ -320,14 +323,14 @@ __global__ void __launch_bounds__(FT) drx_front(const uint4* src,uint4* xdst,con
 
 struct Engine {
     struct Linear {U64 t,su,sv,tp,kp;int k2;};
-    struct Layer {Linear w[3];U64 r=0,g=0;float alpha=0;};
+    struct Layer {Linear w[3];U64 r=0,g=0;float alpha=0;uint32_t rank=0;};
     // a drafter stage: exl3_experts' tables (weights.zig Experts) of its 129 whole experts, the gate and its bias
     struct Stage {U64 tp[3],k2[3],suh_g,suh_u,svh_g,svh_u,suh_d,svh_d,gate_w,gate_b;};
     hipStream_t stream{};
     hipStream_t dstream{};   // the drafter graphs' (and armed heads') own stream: a head's no-op chain after a request of
                              // another class never sits in front of a shared-expert graph
     hipModule_t ex{},dense{},drx{};
-    hipFunction_t prep{},gu{},down{},rot{},gl[2]{},swi{},edit{};
+    hipFunction_t prep{},gu{},down{},rot{},gl[2]{},swi{},edit{},edit_k{};
     hipFunction_t dprep{},dgu{},ddown{};
     // drafter options (environment, read at start; the defaults keep cadb5fd's computation):
     //  TF_P5_DRX_SKG (4): gate / up's K splits (4, 8, 16 or 20: 320 k tiles over SKG splits x 4 waves)
@@ -360,6 +363,8 @@ struct Engine {
     // the drafter graphs' GPU stamps (drx_front, drx_reply): host-mapped, coherent; the server reads them after each graph
     volatile U64* stamps=nullptr;U64* stamps_dev=nullptr;
     int W=tier_s::W;
+    U64 edit_id=0;
+    bool bound_edit=false;
     U64 alloc(size_t n,const void* p=nullptr){
         void* q;HIP(hipMalloc(&q,n));memory.push_back(q);
         if(p)HIP(hipMemcpy(q,p,n,hipMemcpyHostToDevice));else HIP(hipMemset(q,0,n));
@@ -380,21 +385,24 @@ struct Engine {
         std::ifstream f(weights,std::ios::binary);
         auto read=[&](void* to,size_t n){require(bool(f.read(static_cast<char*>(to),n)),"truncated weights");};
         char tag[8];uint32_t dims[4];read(tag,8);read(dims,16);
-        require(!memcmp(tag,"TFP5WG01",8)&&dims[0]==L&&dims[1]==D&&(dims[2]==tier_s::W||(!slab&&dims[2]==tier_s::W/2))&&!dims[3],"wrong weight pack format");
+        const bool v1=!memcmp(tag,"TFP5WG01",8),v2=!memcmp(tag,"TFP5WG02",8);
+        require((v1||v2)&&dims[0]==L&&dims[1]==D&&(dims[2]==tier_s::W||(!slab&&dims[2]==tier_s::W/2))&&!dims[3],"wrong weight pack format");
         W=dims[2];
+        if(v2){read(&edit_id,8);bound_edit=true;}
         std::vector<char> buf(size_t(D)*W*10/16);
-        auto dev=[&](size_t n){read(buf.data(),n);return alloc(n,buf.data());};
+        auto dev=[&](size_t n){if(n>buf.size())buf.resize(n);read(buf.data(),n);return alloc(n,buf.data());};
         for(int l=0;l<L;++l){
-            auto& a=layers[l];uint32_t edited;read(&edited,4);
-            require(edited==uint32_t(l>=10 && l<=36),"wrong edit layer set");
+            auto& a=layers[l];read(&a.rank,4);
+            require(a.rank<=uint32_t(v1?1:D),"invalid shared edit rank");
+            if(a.rank>1&&!edit_k)fn(&edit_k,dense,"dense_edit_k");
             for(int j=0;j<3;++j){
                 auto& w=a.w[j];read(&w.k2,4);require(w.k2==8||w.k2==10,"invalid K2");
                 int k=j==2?W:D,n=j==2?D:W;
                 w.t=dev(size_t(k)*n*w.k2/16);w.su=dev(2*k);w.sv=dev(2*n);
-                if(!edited){w.tp=upload(w.t);w.kp=upload(w.k2);}
+                if(!a.rank){w.tp=upload(w.t);w.kp=upload(w.k2);}
             }
             require(a.w[0].k2==a.w[1].k2,"gate/up K2 mismatch");
-            if(edited){a.r=dev(4*D);a.g=dev(4*D);read(&a.alpha,4);require(std::isfinite(a.alpha),"nonfinite alpha");}
+            if(a.rank){a.r=dev(4*size_t(a.rank)*D);a.g=dev(4*D);read(&a.alpha,4);require(std::isfinite(a.alpha),"nonfinite alpha");}
         }
         require(f.peek()==std::char_traits<char>::eof()&&!f.bad(),"trailing weight data");
         x=alloc(2*R*D);y=alloc(4*R*D);xg=alloc(2*R*D);xu=alloc(2*R*D);xd=alloc(2*R*W);
@@ -549,11 +557,12 @@ struct Engine {
     }
     void compute(int layer,int r){
         const auto& a=layers[layer];
-        if(!a.r){plain(a,r);return;}
+        if(!a.rank){plain(a,r);return;}
         linear(r,a,false);
         launch(swi,dim3((r*W+255)/256),256,0,stream,Swiglu{g,u,W,h,W,r,W,10});
         linear(r,a,true);
-        launch(edit,dim3(r),256,0,stream,Edit{a.r,a.g,a.alpha,raw,D,y,D,D,0});
+        if(a.rank==1)launch(edit,dim3(r),256,0,stream,Edit{a.r,a.g,a.alpha,raw,D,y,D,D,0});
+        else launch(edit_k,dim3(r),256,4*a.rank,stream,EditK{a.r,a.g,a.alpha,raw,D,y,D,D,0,a.rank});
     }
     // a request's layer: 0 .. L-1 the target's shared experts (as before), L .. L+DS-1 a drafter stage's whole MoE
     // layers L .. L+DS-1: stage l-L whole; L+DS .. L+2DS-1 (TF_P5_DRX_ROUTED_ONLY): stage l-L-DS, routed slots only
@@ -632,10 +641,18 @@ struct Stats {
     Seg gpu[R][NS], other[R], rows_in[R], fine[R][3]; U64 gpu_n[R]{},places[R]{},bytes[R]{},fine_n[R]{};
     U64 hit[2*DS][R]{},miss_other[2]{},miss_cancel=0,arm_timeout=0;
     U64 bad=0,since=0,start=ns(); int rate_khz=1;
+    U64 finish_5_10ms[2]{},finish_gt10ms[2]{};
+    void count_slow_finish(int c, U64 elapsed_ns) {
+        if(elapsed_ns>10000000ULL)__atomic_fetch_add(&finish_gt10ms[c],1ULL,__ATOMIC_RELAXED);
+        else if(elapsed_ns>=5000000ULL)__atomic_fetch_add(&finish_5_10ms[c],1ULL,__ATOMIC_RELAXED);
+    }
     void print(const char* why) const {
         U64 n[2]={0,0};for(int c=0;c<2;++c)for(int r=0;r<R;++r)n[c]+=total[c][r].n;
         printf("STATS %s uptime_s=%.1f shared=%llu drafter=%llu bad=%llu (us; seen->done mean p50 p99 max | launch mean max | slept)\n",why,
                (ns()-start)/1e9,(unsigned long long)n[0],(unsigned long long)n[1],(unsigned long long)bad);
+        for(int c=0;c<2;++c)printf("STATS finish %s %s seen_to_done_5_10ms=%llu seen_to_done_gt10ms=%llu\n",why,c?"drafter":"shared",
+               (unsigned long long)__atomic_load_n(&finish_5_10ms[c],__ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&finish_gt10ms[c],__ATOMIC_RELAXED));
         for(int c=0;c<2;++c)for(int r=0;r<R;++r){
             const Hist& h=total[c][r];if(!h.n)continue;
             const Hist& q=pub[c][r];
@@ -664,11 +681,18 @@ struct Stats {
 };
 static Stats stats;
 
-void server(Mapping& m,Engine& e,int rate_khz){
+#include <memory>
+#include "p14_backend.hpp"
+#include "p14_server.hpp"
+
+void server(Mapping& m,Engine& e,int rate_khz,const char* kit){
     stats.rate_khz=rate_khz;
     struct AtExit {~AtExit(){stats.print("exit");}} at_exit;   // SIGTERM / SIGINT end the loop below; errors too
     // an armed head must not outlive the loop (an error included): its drx_wait would spin until the next request
-    struct Cancel {Engine& e;~Cancel(){if(e.arm){__atomic_store_n(&e.arm->cancel,1u,__ATOMIC_RELEASE);hipStreamSynchronize(e.dstream);}}} cancel_on_exit{e};
+    struct Cancel {Engine& e;~Cancel(){if(e.arm){__atomic_store_n(&e.arm->cancel,1u,__ATOMIC_RELEASE);hipStreamSynchronize(e.dstream);}}};
+    std::unique_ptr<p14::Backend> tail;
+    std::unique_ptr<p14::Server<p14::Backend>> listener;
+    Cancel cancel_on_exit{e}; // disarm before a tail destructor can call hipFree
     const char* every_env=getenv("TF_P5_STATS_EVERY");
     const U64 every=every_env?strtoull(every_env,nullptr,10):0;
     // Materialize every graph before announcing a usable epoch. Pre-run against no slab
@@ -686,9 +710,24 @@ void server(Mapping& m,Engine& e,int rate_khz){
     for(int l:{0,10,11,29})for(int r=1;r<=R;++r)e.compute(l,r);
     for(int l=L;l<layers;++l)for(int r=1;r<=R;++r)e.run(l,r);
     HIP(hipStreamSynchronize(e.stream));
-    U64 last=start_epoch(*m.cpu,ns());
-    printf("READY pid=%d helper epoch=%u last=%llu graphs=%d\n",getpid(),acquire(&m.cpu->epoch),
-           (unsigned long long)last,layers*R);fflush(stdout);
+    // Start only after graph capture has ended. The socket is a second in-process
+    // opcode lane, not a second GPU owner. Reverse destruction joins the lane
+    // before freeing its resources or returning to the decode engine destructor.
+    if(const char* file=getenv("TF_P5_PREFILL_PACK"); file && *file) {
+        const char* socket=getenv("TF_P5_PREFILL_SOCKET");
+        require(socket && *socket,"missing TF_P5_PREFILL_SOCKET");
+        const U64 t0=ns();
+        tail=std::make_unique<p14::Backend>(file,std::string(kit)+"/p14");
+        listener=std::make_unique<p14::Server<p14::Backend>>(*tail,socket,tail->pack.limit,tail->pack.edit_id);
+        struct rusage usage{};
+        const long peak=getrusage(RUSAGE_SELF,&usage)==0 ? usage.ru_maxrss : -1;
+        printf("P14 same-owner pid=%d capacity=%llu loaded+warm_ms=%.2f\n",getpid(),
+               (unsigned long long)tail->pack.limit,double(ns()-t0)/1e6);
+        fprintf(stderr,"P14 ready streams=%d peak_rss_kib=%ld\n",tail->mem.copy ? 2 : 1,peak);
+    }
+    U64 last=start_epoch(*m.cpu,ns(),e.edit_id,e.bound_edit);
+    const uint32_t epoch=acquire(&m.cpu->epoch);
+    printf("READY pid=%d helper epoch=%u last=%llu graphs=%d\n",getpid(),epoch,(unsigned long long)last,layers*R);fflush(stdout);
     // Idle backoff (helper4): spin only while traffic is recent. After TF_P5_IDLE_SPIN_US (default 30000) without a request the loop
     // sleeps TF_P5_IDLE_SLEEP_US (default 200) between polls, so an idle helper no longer holds a core at 100 % (a few watts of
     // package power, measured with RAPL). The first request after an idle spell waits at most one sleep (+ timer slack) once; the helper spins
@@ -734,7 +773,18 @@ void server(Mapping& m,Engine& e,int rate_khz){
         if(acquire(&e.arm->result)==1)head_took=true;else ++stats.miss_cancel;
         if(!head_took)armed_l=-1;
     };
-    while(!stopping){
+    // Retain the last publication until the next completion: a deadline can become visible after the helper
+    // has already seen done_seq. Poll once on the existing idle-heartbeat path too; no timer or wait to log it.
+    U64 reply_seq=0,reply_mono_ns=0,reply_seen_ns=0;
+    auto report_deadline_reply=[&](){
+        if(!reply_mono_ns||acquire(&m.cpu->deadline_seq)!=reply_seq)return;
+        fprintf(stderr,"r9700: deadline reply epoch=%u seq=%llu reply_observed_mono_ns=%llu helper_seen_to_reply_us=%.3f\n",
+                epoch,(unsigned long long)reply_seq,(unsigned long long)reply_mono_ns,(reply_mono_ns-reply_seen_ns)/1e3);
+        reply_mono_ns=0; // once, even when offload remains tripped
+    };
+    // Only the main thread retires the engine: cancel the armed head, join
+    // IPC, then destroy pinned slots, captured graphs and the registered slab.
+    while(!stopping && !(listener && listener->ended())){
         const U64 until=ns()+1000000;
         U64 seq;
         do {
@@ -748,8 +798,8 @@ void server(Mapping& m,Engine& e,int rate_khz){
             }
             else for(int i=0;i<16;++i)_mm_pause();
         } while(ns()<until);
-        if(stopping){if(!head_took)disarm();break;}
-        if(seq<=last){release(&m.cpu->heartbeat_ns,ns());continue;}
+        if(stopping || (listener && listener->ended())){if(!head_took)disarm();report_deadline_reply();break;}
+        if(seq<=last){release(&m.cpu->heartbeat_ns,ns());report_deadline_reply();continue;}
         const U64 seen=ns();
         uint32_t l=m.cpu->layer,r=m.cpu->rows;
         U64 launched=seen,published=0;
@@ -796,10 +846,15 @@ void server(Mapping& m,Engine& e,int rate_khz){
         if(good && l>=uint32_t(L))last_draft=last_active;
         const bool met_sleep=slept;slept=false;
         release(&m.cpu->heartbeat_ns,last_active);
+        report_deadline_reply(); // check a marker for the previous reply before replacing it
+        reply_seq=seq;
+        reply_mono_ns=good?published:last_active;reply_seen_ns=seen;
+        report_deadline_reply();
         // the counters: after the reply is published and its completion seen
         if(!good)++stats.bad;
         else {
             const int c=l>=uint32_t(L),k=r-1;
+            stats.count_slow_finish(c,last_active-seen);
             stats.total[c][k].add(last_active-seen);stats.launch[c][k].add(launched-seen);stats.slept[c][k]+=met_sleep;
             stats.pub[c][k].add(published-seen);stats.tail[c][k].add(last_active-published);
             if(c&&e.stamped){
@@ -837,6 +892,19 @@ void server(Mapping& m,Engine& e,int rate_khz){
                 } else if(rc!=hipErrorNotReady)HIP(rc);
             }
         }
+    }
+    if(listener){
+        // No new slab graphs from this point. Disarm the pre-launched wait
+        // before joining the P14 owner. Never reset a live primary context.
+        if(e.arm) release(&e.arm->cancel,1u);
+        listener->stop_and_join();
+        HIP(hipStreamSynchronize(e.dstream));
+        HIP(hipStreamSynchronize(e.stream));
+        HIP(hipDeviceSynchronize());
+        require(!listener->failed(),"P14 backend or drain failed");
+        struct rusage usage{};
+        const long peak=getrusage(RUSAGE_SELF,&usage)==0 ? usage.ru_maxrss : -1;
+        fprintf(stderr,"P14 drained pid=%d mono_ns=%llu peak_rss_kib=%ld\n",getpid(),(unsigned long long)ns(),peak);
     }
 }
 
@@ -952,7 +1020,7 @@ void run_client(Mapping& m,Engine& e,int rate,const std::string& mode){
             expected[l].assign(ref.begin(),ref.begin()+r*D);
         }
         for(int rep=0;rep<=24;++rep)for(int j=0;j<L;++j){
-            int l=(j*17+rep*3)%L, type=l>=10&&l<=36;
+            int l=(j*17+rep*3)%L, type=e.layers[l].rank!=0;
             auto q=c.send(l,r,20000);
             if(q.code!=ok){fprintf(stderr,"verify reply r=%d layer=%d rep=%d code=%u us=%.2f\n",r,l,rep,q.code,q.us);require(false,"missing or rejected verify reply");}
             if(rep){times[type].push_back(q.us);over[type]+=q.us>=300;}
@@ -966,7 +1034,7 @@ void run_client(Mapping& m,Engine& e,int rate,const std::string& mode){
             }
         }
         for(int t=0;t<2;++t){
-            auto& v=times[t];std::sort(v.begin(),v.end());
+            auto& v=times[t];if(v.empty())continue;std::sort(v.begin(),v.end());
             auto pct=[&](int p){return v[(v.size()*p+99)/100-1];};
             printf("PASS %s r=%d n=%zu p50_us=%.3f p99_us=%.3f max_us=%.3f cold_max_us=%.3f over300=%zu max_abs=%.9g rmse=%.9g\n",t?"edited":"plain",r,v.size(),pct(50),pct(99),v.back(),coldmax[t],over[t],maxerr[t],std::sqrt(sse[t]/count[t]));
         }
@@ -982,6 +1050,15 @@ int main(int argc,char** argv){try {
     // TF_P5_ARCH: the helper on another architecture (a loopback protocol test on the main GPU: gfx1151)
     const char* arch_env=getenv("TF_P5_ARCH");
     const char* arch=arch_env&&*arch_env?arch_env:(serve?"gfx1201":"gfx1151");
+    const bool prefill=serve && getenv("TF_P5_PREFILL_PACK") && *getenv("TF_P5_PREFILL_PACK");
+    if(prefill){
+        // The host pins the device and all bridges. Do not load a P14 pack
+        // on a boot where the actual amdgpu level could not be confirmed.
+        std::string level;
+        std::ifstream("/sys/bus/pci/devices/0000:05:00.0/power_dpm_force_performance_level") >> level;
+        fprintf(stderr,"P14 boot pid=%d level=%s mono_ns=%llu\n",getpid(),level.empty()?"unavailable":level.c_str(),(unsigned long long)ns());
+        require(level=="profile_peak","P14 needs host R9700 profile_peak");
+    }
     int num=0,rate=0;hipDeviceProp_t prop{};
     HIP(hipGetDeviceCount(&num));require(num==1,"expected one isolated HIP device");
     HIP(hipSetDevice(0));HIP(hipGetDeviceProperties(&prop,0));
@@ -989,6 +1066,8 @@ int main(int argc,char** argv){try {
     HIP(hipDeviceGetAttribute(&rate,hipDeviceAttributeWallClockRate,0));require(rate>0,"unavailable wall clock");
     auto path=getenv("TF_DS_R9700_SLAB");
     const char* slab_path=path&&*path?path:"/dev/shm/tf-r9700-slab";
+    if (prefill)
+        require(!strncmp(prop.gcnArchName,"gfx1201",7) && prop.pciDomainID==0 && prop.pciBusID==5 && prop.pciDeviceID==0,"P14 requires the isolated R9700 at 0000:05:00.0");
     Mapping m(slab_path,serve);
     const bool compute_weights=serve||mode=="verify";
     if(compute_weights){
@@ -996,7 +1075,7 @@ int main(int argc,char** argv){try {
         // drafter stages' whole MoE, with KIT_DIR/drx-ARCH.hsaco. Unset or empty: exactly the 40 layers as before.
         const char* pack=getenv("TF_P5_DRAFTER_PACK");
         Engine e(arch,argv[2],argv[3],m.gpu,pack);
-        if(serve){signal(SIGTERM,stop);signal(SIGINT,stop);server(m,e,rate);}else run_client(m,e,rate,mode);
+        if(serve){signal(SIGTERM,stop);signal(SIGINT,stop);server(m,e,rate,argv[3]);}else run_client(m,e,rate,mode);
     }else{
         auto epoch=acquire(&m.cpu->epoch);require(epoch&&acquire(&m.cpu->magic)==magic,"no previously ready helper");
         hipStream_t s;HIP(hipStreamCreateWithFlags(&s,hipStreamNonBlocking));

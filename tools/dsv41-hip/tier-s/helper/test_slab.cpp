@@ -13,13 +13,17 @@ int main(){
     // A stopped helper left sequence 7 outstanding and sequence 6's successful payload in place.
     slab.req_seq=7;
     slab.done_seq=6;
+    slab.deadline_seq=7;
+    slab.status=ok;
+    slab.x[0]=123;
     slab.y[0]=42.0f;
     assert(start_epoch(slab,200)==7);
     assert(acquire(&slab.done_seq)==7);
     assert(acquire(&slab.status)==hip_failure && acquire(&slab.epoch)==2);
-    assert(acquire(&slab.req_seq)==7 && acquire(&slab.heartbeat_ns)==200 && slab.y[0]==42.0f);
+    assert(acquire(&slab.req_seq)==7 && acquire(&slab.heartbeat_ns)==200);
+    assert(acquire(&slab.deadline_seq)==0 && slab.x[0]==123 && slab.y[0]==42.0f);
 
-    // A subsequent idle restart must leave an actual completed reply alone.
+    // An idle restart leaves a genuinely completed reply alone.
     slab.req_seq=slab.done_seq=8;
     slab.status=ok;
     assert(start_epoch(slab,300)==8);

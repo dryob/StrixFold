@@ -6,12 +6,11 @@ set -euo pipefail
 umask 077
 RANK=$1
 MODE=${2:-plain}
-here=${TIER_S_DIR:-$HOME/tier-s}
+here=$HOME/tier-s
 cd "$HOME/tfp/deploy/current/tools/dsv41-hip"
 export TF_SERVE_CONF=$HOME/tfp/run/conf/my.conf
 source ./serve_lib.sh
 serve_load "$RANK"
-serve_check_shutdown_grace
 # this host's Engram tables elsewhere (a faster disk the container mounts): the directory's path in $here/engram-dir. Keep the
 # directory's NAME (the sf-disk identity has it): a symlink of the same name does.
 [ -s "$here/engram-dir" ] && ENGRAM_DIR=$(head -n 1 "$here/engram-dir")
@@ -22,6 +21,11 @@ case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; esac
 pd=$here/prefix-$MODE${R9_L2:+-l2$R9_L2}
 # this host's prompt-cache directory elsewhere (a roomier filesystem the container mounts): its parent's path in $here/prefix-root
 [ -s "$here/prefix-root" ] && pd=$(head -n 1 "$here/prefix-root")/prefix-$MODE${R9_L2:+-l2$R9_L2}
+# The first line overrides serve.conf. Use the same mode on both ranks; the engine handshake checks it.
+if [ -e "$here/head-argmax" ]; then
+  HEAD_ARGMAX=$(head -n 1 "$here/head-argmax")
+  serve_head_argmax_check
+fi
 serve_env
 serve_cmd
 extra=(TF_DS_R9700_PROBE="$here/skip" TF_DS_PROMPT_DISK_DIR="$pd")
@@ -58,6 +62,12 @@ ulimit -c 0
 [ -n "${R9_SLAB:-}" ] && extra+=(TF_DS_R9700_SLAB="$R9_SLAB")
 # the safety branch's settings, when the caller passes them (rank 0)
 for v in TF_DS_R9700_ROWS TF_DS_R9700_REARM_S TF_DS_R9700_REARM_MAX TF_DS_R9700_STALE_MS TF_DS_R9700_GRACE_S TF_DS_R9700_GRACE_US TF_DS_R9700_WARMUP_US; do [ -n "${!v:-}" ] && extra+=("$v=${!v}"); done
+if [ "$RANK" = 0 ]; then
+    for v in TF_DS_R9700_YIELD_DIR TF_DS_R9700_REARM_WINDOW_S; do
+        [ -n "${!v:-}" ] && extra+=("$v=${!v}")
+    done
+fi
+if [[ $RANK == 0 && ${TF_DS_R9700_FAST_DRAFT_REARM:-} == 1 ]]; then extra+=(TF_DS_R9700_FAST_DRAFT_REARM=1); fi
 # the graph cache's bound (TF_DS_GRAPHS_MAX, each rank its own): the number in $here/graphs-max when that file exists
 # (builds without the setting ignore it; no file = unbounded, as before)
 if [ -s "$here/graphs-max" ]; then gm=$(tr -cd 0-9 < "$here/graphs-max" | head -c 9); [ -n "$gm" ] && extra+=(TF_DS_GRAPHS_MAX="$gm"); fi
@@ -68,6 +78,12 @@ if [ -s "$here/graphs-max" ]; then gm=$(tr -cd 0-9 < "$here/graphs-max" | head -
 # last state at a multiple of N rows instead of the 2048-row chunk end (a conversation's next turn runs less again)
 if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -c 5); [ -n "$kg" ] && extra+=(TF_DS_KEEP_GRAIN="$kg"); fi
 [ -e "$here/inline-keep" ] && extra+=(TF_DS_INLINE_KEEP=1)
+[ -e "$here/zip-tail-trace" ] && extra+=(TF_DS_ZIP_TAIL_TRACE=1)
+# Both ranks opt in. Only rank 0 connects to the separately isolated worker.
+if [[ -e "$here/tail-live" ]]; then
+  extra+=(TF_DS_TAIL_LIVE=1)
+  [[ $RANK != 0 ]] || extra+=(TF_DS_TAIL_SOCKET="$here/p14/tail.sock")
+fi
 [ -e "$here/prefill-wide" ] && extra+=(TF_DS_PREFILL_WIDE=1)
 # JM prefill: isolated staged launchers only; individual switches also work via extra.
 for jm in DENSE MOE ROT HC INDEX FADV PREFETCH; do
@@ -76,6 +92,9 @@ done
 # the drafter's experts on the card (TF_DS_DRAFT_EXPERTS=r9700, EVERY rank alike: the file on both hosts or on neither; needs the
 # helper started with its drafter pack): no rank loads the DSpark stages' experts; without a usable helper the pair drafts nothing
 [ -e "$here/draft-experts" ] && extra+=(TF_DS_DRAFT_EXPERTS=r9700)
+# split-prefill scratch experiments (each rank its own; no file = no export)
+[ -e "$here/split-blas-ws" ] && extra+=(TF_DS_SPLIT_BLAS_WS=1)
+[ -e "$here/prefill-share-indexer" ] && extra+=(TF_DS_PREFILL_SHARE_INDEXER=1)
 # Engram host settings, each rank its own: the reader threads (TF_DS_ENGRAM_READERS=N; 64 without the file) and the earlier
 # read-ahead (TF_DS_ENGRAM_EARLY=1: the next chunk's rows are read from this chunk's first Engram layer on)
 if [ -s "$here/engram-readers" ]; then er=$(tr -cd 0-9 < "$here/engram-readers" | head -c 4); [ -n "$er" ] && extra+=(TF_DS_ENGRAM_READERS="$er"); fi
