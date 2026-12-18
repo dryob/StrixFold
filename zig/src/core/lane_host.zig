@@ -98,20 +98,20 @@ pub const LaneHost = struct {
 
         /// Whether the cache may serve this request: text, or images with their key made (makeKey).
         fn cacheable(job: *const Job) bool {
-            return job.request.images.len == 0 or job.key != null;
+            return (!job.request.edited and job.request.images.len == 0) or job.key != null;
         }
 
         /// At submit (the request's thread): a prompt with images, when the backend keeps them, gets its key.
-        fn makeKey(job: *Job) void {
+        fn makeKey(job: *Job) !void {
             const h = job.host;
             const r = job.request;
-            if (r.images.len == 0 or !h.cache_images or h.cache == null) return;
-            const spans = pc.image_key.spansOf(h.gpa, r.images) catch return;
-            job.key = pc.keyIds(h.gpa, r.prompt, spans) catch {
-                h.gpa.free(spans);
-                return;
-            };
+            if (r.images.len == 0 and !r.edited) return;
+            if (r.images.len > 0 and (!h.cache_images or (!r.edited and h.cache == null))) return;
+            const spans = try pc.image_key.spansOf(h.gpa, r.images);
+            errdefer h.gpa.free(spans);
+            job.key = try pc.keyIds(h.gpa, r.prompt, spans);
             job.spans = spans;
+            if (r.edited) pc.image_key.tagEdit(job.key.?);
         }
 
         fn freeKey(job: *Job) void {
@@ -125,7 +125,7 @@ pub const LaneHost = struct {
         fn kept(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
             const job: *Job = @ptrCast(@alignCast(ptr));
             job.reported(); // before a keep can evict the entry the pass restored
-            if (job.request.images.len > 0 and job.key == null) return; // keyed by tokens: an image's are its placeholder's
+            if (!job.cacheable()) return;
             const store = job.host.cache orelse return;
             job.host.cache_lock.lockUncancelable(job.host.io);
             defer job.host.cache_lock.unlock(job.host.io);
@@ -207,7 +207,10 @@ pub const LaneHost = struct {
         const h = self(ctx);
         const job = h.gpa.create(Job) catch return error.Busy;
         job.* = .{ .host = h, .id = id, .request = request, .sink = sink };
-        job.makeKey();
+        job.makeKey() catch if (request.edited) {
+            h.gpa.destroy(job);
+            return error.Busy;
+        };
         if (h.encoder(request)) |x| x.start(x.ctx, request.images, h.resumeHint(job), .{ .ctx = h, .call = woken });
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
@@ -501,23 +504,24 @@ pub const LaneHost = struct {
     fn pairWith(h: *LaneHost, at: usize, most: usize) ?usize {
         if (!h.info_.prompt_batch or h.core.backend.vtable.prefill_pair == null or
             h.info_.lanes - h.admitted.items.len < 2 or h.closing or h.cancels.items.len != 0) return null;
-        const a = h.queued.items[at].request;
-        if (a.prompt.len == 0 or a.prompt.len > @min(most, 8) or !h.freshText(a)) return null;
+        const a = h.queued.items[at];
+        if (a.request.prompt.len == 0 or a.request.prompt.len > @min(most, 8) or !h.freshText(a)) return null;
         for (h.queued.items[at + 1 ..], at + 1..) |j, i| {
             const b = j.request;
-            if (b.background != a.background) break;
-            if (j.waits_pass != h.passes and b.prompt.len == a.prompt.len and h.freshText(b)) return i;
+            if (b.background != a.request.background) break;
+            if (b.edited == a.request.edited and j.waits_pass != h.passes and b.prompt.len == a.request.prompt.len and h.freshText(j)) return i;
         }
         return null;
     }
 
-    fn freshText(h: *LaneHost, r: *const Request) bool {
-        if (r.images.len != 0) return false;
+    fn freshText(h: *LaneHost, job: *const Job) bool {
+        const r = job.request;
+        if (r.images.len != 0 or !job.cacheable()) return false;
         const store = h.cache orelse return true;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
-        if (readSize(store, r) != r.prompt.len) return false;
-        if (store.imprint) |im| if (store.family.vtable.read != null and im.best(r.prompt, r.chunks, store.rules.planned, 0) != null) return false;
+        if (store.peekSealed(job.ids(), job.spans, r.chunks) != 0) return false;
+        if (store.imprint) |im| if (store.family.vtable.read != null and im.best(job.ids(), r.chunks, store.rules.planned, 0) != null) return false;
         return true;
     }
 
@@ -594,7 +598,7 @@ pub const LaneHost = struct {
             if (admitted != 0 and (h.closing or h.cancels.items.len != 0)) return h.unlock();
             const at = for (h.queued.items, 0..) |job, i| {
                 if (job.waits_pass == h.passes) continue;
-                if (job.request.images.len == 0 and h.cutInSize(job.request) <= most) break i;
+                if (job.request.images.len == 0 and h.cutInSize(job.request, job.key) <= most) break i;
             } else h.queued.items.len;
             if (at == h.queued.items.len or h.admitted.items.len >= h.info_.lanes or h.waitsForRoom()) return h.unlock();
             if (pair and limit - admitted >= 2) if (h.pairWith(at, most)) |other| {
@@ -634,10 +638,11 @@ pub const LaneHost = struct {
     }
 
     /// A text cut-in's read: the prompt past the longest state it would resume (peeked: no family call).
-    fn cutInSize(h: *LaneHost, r: *const Request) usize {
+    fn cutInSize(h: *LaneHost, r: *const Request, key: ?[]const u32) usize {
         const store = h.cache orelse return r.prompt.len;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
+        if (key) |ids| return r.prompt.len - store.peekSealed(ids, &.{}, r.chunks);
         return readSize(store, r);
     }
 
@@ -647,12 +652,14 @@ pub const LaneHost = struct {
         const store = h.cache orelse return r.prompt.len;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
-        const e = store.findSealed(r.prompt, &.{}, r.chunks) orelse return r.prompt.len;
+        if (!job.cacheable()) return r.prompt.len;
+        const e = store.findSealed(job.ids(), job.spans, r.chunks) orelse return r.prompt.len;
         return r.prompt.len - e.at;
     }
 
     /// The prompt past the longest state `store` keeps that the request would resume.
     pub fn readSize(store: *const pc.Store, r: *const Request) usize {
+        if (r.edited) return r.prompt.len; // no variant key available to this hint
         return r.prompt.len - store.peekSealed(r.prompt, &.{}, r.chunks);
     }
 
@@ -685,6 +692,7 @@ pub const LaneHost = struct {
         const r = job.request;
         job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .corpus = h.corpus, .copy_proposer_fixes = h.copy_proposer_fixes }) catch return "the drafter could not start";
         job.stream = lanes.Stream.init(h.gpa, .{
+            .edited = r.edited,
             .id = "request",
             .prompt = r.prompt,
             .max_new = r.max_tokens,

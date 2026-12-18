@@ -309,6 +309,9 @@ pub const Model = struct {
     cache_file: std.Io.File,
     ix: rank_cache.Index,
     w: weights.Weights,
+    base_view: ?weights.Weights = null,
+    edit_model: ?[]const u8 = null,
+    slot_edits: [max_streams]bool = @splat(false),
     fan: fan_mod.Fan,
     nccl: Nccl, // CUDA: the communicator behind `coll`
     coll: coll.Coll, // the TP collectives the engine calls
@@ -456,8 +459,17 @@ pub const Model = struct {
         round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch return error.BadSetting else 0;
         if (round_twice > 2) return error.BadSetting;
         if (round_twice != 0) std.log.info("dsv41: TF_DS_ROUND_TWICE={d}: every decode round runs twice (a replay test)", .{round_twice});
-        r9700.shared = if (std.c.getenv("TF_DS_R9700")) |v| (if (std.mem.eql(u8, std.mem.span(v), "shared")) true else if (std.mem.span(v).len == 0) false else return error.BadSetting) else false; // every rank alike
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
+        m.base_view = null;
+        m.slot_edits = @splat(false);
+        m.edit_model = if (std.c.getenv("TF_DS_EDIT_MODEL")) |v| std.mem.span(v) else null;
+        if (m.edit_model) |id| {
+            if (id.len == 0 or gpu.backend != .hip or o.world != 2 or std.mem.indexOfAny(u8, id, " \t\r\n") != null) return error.BadEditModel;
+        }
+        // The first dual route is TP2-only. The helper's shared and tail packs bind one edit;
+        // if drafts are enabled, both ranks load their own MTP experts from the rank cache.
+        const allow_helper = m.edit_model == null;
+        r9700.shared = allow_helper and (if (std.c.getenv("TF_DS_R9700")) |v| (if (std.mem.eql(u8, std.mem.span(v), "shared")) true else if (std.mem.span(v).len == 0) false else return error.BadSetting) else false);
         m.prompt_batch = gpu.backend == .hip and o.world == 2 and o.streams >= 2 and prompt.envBatch();
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         weights.fuse_shared = if (std.c.getenv("TF_DS_SHARED_FUSE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
@@ -466,7 +478,7 @@ pub const Model = struct {
         // TF_DS_DRAFT_EXPERTS=r9700 (every rank alike): the drafter blocks' expert tables are not loaded and rank 0 sends
         // each block's MoE rows to the R9700 helper (draft.zig moeRemote). Unset or empty: off, the drafter as before
         weights.draft_experts_r9700 = false;
-        if (std.c.getenv("TF_DS_DRAFT_EXPERTS")) |v| if (std.mem.span(v).len > 0) {
+        if (std.c.getenv("TF_DS_DRAFT_EXPERTS")) |v| if (allow_helper and std.mem.span(v).len > 0) {
             if (!std.mem.eql(u8, std.mem.span(v), "r9700")) {
                 std.log.err("dsv41: TF_DS_DRAFT_EXPERTS={s}: the one value is r9700 (unset or empty: off)", .{std.mem.span(v)});
                 return error.BadSetting;
@@ -578,7 +590,7 @@ pub const Model = struct {
         errdefer m.stream.deinit();
         m.zip_trace = .{};
         m.tail = .{};
-        m.tail.enabled = if (std.c.getenv("TF_DS_TAIL_LIVE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        m.tail.enabled = allow_helper and (if (std.c.getenv("TF_DS_TAIL_LIVE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
         if (m.tail.enabled and (gpu.backend != .hip or o.world != 2 or exec_rows != 4096 or keep_grain != 256 or o.open_coll == null or
             std.c.getenv("TF_DS_TAIL_CAPTURE") != null or std.c.getenv("TF_DS_ZIP_TAIL_TRACE") != null)) return error.BadSetting;
         const tail_socket = if (m.tail.enabled and o.rank == 0)
@@ -634,12 +646,16 @@ pub const Model = struct {
             if (sp.pair != null) return error.NotPortedYet;
             edits = try edit_mod.File.open(gpa, io, std.mem.span(v));
             try edits.?.check(c.layers, c.hidden);
+            if (m.edit_model != null) if (std.c.getenv("TF_DS_EDIT_SHA256")) |hash| {
+                if (!std.mem.eql(u8, std.mem.span(hash), &edits.?.sha256)) return error.EditHashMismatch;
+            };
             m.edit_id = try a.dupe(u8, edits.?.sha256[0..16]);
         };
         const loop_cfg = if (gpu.backend == .hip) loop_mod.EnvConfig.fromEnv() else loop_mod.EnvConfig{};
         weights.loop_shared_layers = try loop_mod.sharedLayerMask(gpa, io, c.layers, loop_cfg);
         defer weights.loop_shared_layers = 0;
-        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
+        if (m.edit_model != null and edits == null) return error.MissingEdit;
+        m.w = try weights.loadVariants(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null, m.edit_model != null);
         errdefer m.w.deinit();
         var r9_edit: r9700.EditIdentity = .{};
         if (m.edit_id.len != 0) {
@@ -1046,7 +1062,20 @@ pub const Model = struct {
             m.eng.t.strix_decode_attn = if (m.decode_attn) |*p| p else null;
             m.eng.dense_verify = if (m.dense_verify) |*p| p else null;
         }
+        if (m.edit_model != null) {
+            // Copy after all layer descriptors, including vision biases, are initialized.
+            m.base_view = try weights.baseView(a, &m.w);
+            m.selectVariant(false);
+        }
         return m;
+    }
+
+    // Only the engine thread switches views. The default is the incumbent single view.
+    fn selectVariant(m: *Model, edited: bool) void {
+        if (m.base_view) |*base| {
+            m.eng.w = if (edited) &m.w else base;
+            m.eng.base_view = !edited;
+        }
     }
 
     pub fn close(m: *Model) void {
@@ -1148,6 +1177,7 @@ pub const Model = struct {
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [128]u8 = undefined;
         var loop_buf: [144]u8 = undefined;
+        var dual_buf: [22]u8 = undefined;
         id.plan = try planText(buf, .{
             .loop_key = if (gpu.backend == .hip) try loopIdentity(m.gpa, m.io, &loop_buf) else "",
             .drafts = o.drafts,
@@ -1166,7 +1196,7 @@ pub const Model = struct {
             .conf = launchId("TF_DS_CONF"),
             .strict = strict,
             .disk = o.disk,
-            .edit = m.edit_id,
+            .edit = if (m.edit_model != null) try std.fmt.bufPrint(&dual_buf, "dual1-{s}", .{m.edit_id}) else m.edit_id,
             .hc_inline = tri_hc.inline_mix,
             .image_rows = o.image_rows,
             .shared_fuse = weights.fuse_shared,
@@ -1527,6 +1557,7 @@ pub const Model = struct {
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > exec_rows or seq.len != start + n) return error.BadChunk;
+        m.selectVariant(m.slot_edits[m.fill_slot]);
         const saved_aux = m.eng.t.aux;
         if (gpu.backend == .hip) m.eng.t.aux = &m.prompt_aux;
         defer m.eng.t.aux = saved_aux;
@@ -1560,6 +1591,8 @@ pub const Model = struct {
         const n = a.len;
         if (n == 0 or b.len != n or n > @min(c.window, prompt.batch_max_rows) or 2 * n > ch.cap or n > m.caches.cap) return error.BadChunk;
         if (slot_a == slot_b or slot_a >= m.streams or slot_b >= m.streams) return error.BadSlot;
+        if (m.slot_edits[slot_a] != m.slot_edits[slot_b]) return error.MixedVariant;
+        m.selectVariant(m.slot_edits[slot_a]);
         const gap = @max(base_a, base_b) - @min(base_a, base_b);
         if (gap < n or @max(base_a, base_b) > m.caches.cap -| n) return error.BadView;
         for ([_][]const i32{ a, b }, 0..) |seq, i| for (seq, m.ids64[i * n ..][0..n]) |id, *out| {
@@ -2125,6 +2158,16 @@ pub const Model = struct {
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts.
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+        if (m.edit_model != null) {
+            const slots = rows.slots orelse return error.BadSlot;
+            if (slots.len == 0 or slots[0] < 0 or slots[0] >= m.streams) return error.BadSlot;
+            const edited = m.slot_edits[@intCast(slots[0])];
+            for (slots[1..]) |slot| {
+                if (slot < 0 or slot >= m.streams) return error.BadSlot;
+                if (m.slot_edits[@intCast(slot)] != edited) return error.MixedVariant;
+            }
+            m.selectVariant(edited);
+        }
         if (round_twice == 2) {
             round.force_skip = true;
             defer round.force_skip = false;

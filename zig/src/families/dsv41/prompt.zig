@@ -162,6 +162,7 @@ pub const Engine = struct {
     exact: *const exact.Exact,
     c: *const Config,
     w: *const weights.Weights,
+    base_view: bool = false,
     world: usize,
     plain: Rope,
     compressed: Rope,
@@ -459,7 +460,12 @@ pub const Chunk = struct {
         const hd = c.head_dim;
         const groups = l0.groups;
         const o_lora = l0.wo_a[0].n;
-        const ex = l0.experts;
+        var ex = l0.experts;
+        // Size shared scratch for the widest table, including a dual load's borrowed stock entry.
+        for (e.w.layers) |lay| {
+            const hidden_shared = lay.shared != null and !lay.shared_fused and lay.experts.shared_down[0] != 0;
+            ex.count = @max(ex.count, lay.experts.count + @intFromBool(hidden_shared));
+        }
         const sl = e.slots();
         var ch: Chunk = undefined;
         ch.spans = &.{};

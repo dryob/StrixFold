@@ -229,7 +229,7 @@ const Hint = struct {
 };
 
 /// Turn 1 with picture `first`, then turn 2 (turn 1, its reply, a tool result) with `second`: turn 2's cache counts.
-fn imageTurns(cache_images: bool, first: []const u8, second: []const u8, second_digest: ?pc.Digest) !struct { cached: ?u32, entries: usize, hits: u64, from: u32 } {
+fn imageTurns(cache_images: bool, first: []const u8, second: []const u8, second_digest: ?pc.Digest, edited: [2]bool) !struct { cached: ?u32, entries: usize, hits: u64, from: u32 } {
     const gpa = std.testing.allocator;
     var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
     defer cfg.deinit(gpa);
@@ -293,7 +293,7 @@ fn imageTurns(cache_images: bool, first: []const u8, second: []const u8, second_
     const im1 = [_]api.Image{.{ .at = 2, .tokens = 3, .bytes = first }};
     var b1: Box = .{};
     defer b1.tokens.deinit(gpa);
-    const r1: Request = .{ .prompt = &t1, .images = &im1, .max_tokens = 6, .history_len = 8 };
+    const r1: Request = .{ .edited = edited[0], .prompt = &t1, .images = &im1, .max_tokens = 6, .history_len = 8 };
     try e.submit(1, &r1, .{ .ctx = &b1, .event = Box.event });
     try std.testing.expectEqual(Reason.length, b1.wait());
     try std.testing.expectEqual(@as(?u32, 0), b1.cached);
@@ -305,7 +305,7 @@ fn imageTurns(cache_images: bool, first: []const u8, second: []const u8, second_
     const im2 = [_]api.Image{.{ .at = 2, .tokens = 3, .bytes = second, .digest = second_digest orelse pc.imageDigest(second) }}; // as the server sets it
     var b2: Box = .{};
     defer b2.tokens.deinit(gpa);
-    const r2: Request = .{ .prompt = t2.items, .images = &im2, .max_tokens = 12, .history_len = @intCast(t2.items.len - 2) };
+    const r2: Request = .{ .edited = edited[1], .prompt = t2.items, .images = &im2, .max_tokens = 12, .history_len = @intCast(t2.items.len - 2) };
     try e.submit(2, &r2, .{ .ctx = &b2, .event = Box.event });
     try std.testing.expectEqual(Reason.length, b2.wait());
     try std.testing.expectEqual(@as(u32, 0), hint.froms[0]);
@@ -313,21 +313,30 @@ fn imageTurns(cache_images: bool, first: []const u8, second: []const u8, second_
 }
 
 test "a conversation with a picture resumes past it when the next turn carries the same picture, and only then" {
-    const same = try imageTurns(true, "picture A", "picture A", null); // turn 1's digest taken by the host, turn 2's by the server
+    const same = try imageTurns(true, "picture A", "picture A", null, @splat(false)); // turn 1's digest taken by the host, turn 2's by the server
     try std.testing.expectEqual(@as(?u32, 8), same.cached);
     try std.testing.expectEqual(@as(u64, 1), same.hits);
     try std.testing.expectEqual(@as(u32, 8), same.from); // its encode skips the picture the resume covers
-    const other = try imageTurns(true, "picture A", "picture B", null); // the same tokens, another picture
+    const other = try imageTurns(true, "picture A", "picture B", null, @splat(false)); // the same tokens, another picture
     try std.testing.expectEqual(@as(?u32, 0), other.cached);
     try std.testing.expectEqual(@as(u64, 0), other.hits);
     try std.testing.expectEqual(@as(u32, 0), other.from);
     var near = pc.imageDigest("picture A");
     near[31] ^= 1; // a digest alike in its first 8 bytes (and all but its last bit)
-    const close = try imageTurns(true, "picture A", "picture A", near);
+    const close = try imageTurns(true, "picture A", "picture A", near, @splat(false));
     try std.testing.expectEqual(@as(?u32, 0), close.cached);
     try std.testing.expectEqual(@as(u64, 0), close.hits);
     try std.testing.expectEqual(@as(u32, 0), close.from);
-    const off = try imageTurns(false, "picture A", "picture A", null); // a backend that keys no pictures: nothing kept
+    const off = try imageTurns(false, "picture A", "picture A", null, @splat(false)); // a backend that keys no pictures: nothing kept
     try std.testing.expectEqual(@as(?u32, 0), off.cached);
     try std.testing.expectEqual(@as(usize, 0), off.entries);
+}
+
+test "a variant change cannot resume or skip an image using the other variant's state" {
+    for ([_][2]bool{ .{ true, false }, .{ false, true }, .{ true, true } }) |pair| {
+        const result = try imageTurns(true, "picture A", "picture A", null, pair);
+        const expected: u32 = if (pair[0] == pair[1]) 8 else 0;
+        try std.testing.expectEqual(expected, result.cached.?);
+        try std.testing.expectEqual(expected, result.from);
+    }
 }

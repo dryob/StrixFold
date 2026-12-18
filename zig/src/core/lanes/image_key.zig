@@ -16,6 +16,22 @@ pub fn imageDigest(bytes: []const u8) Digest {
 /// An image span as the caches see it: positions [at, at + len) made of the picture `digest`.
 pub const KeySpan = struct { at: u32, len: u32, digest: Digest };
 
+/// Tag every non-empty prefix without shifting positions or changing input tokens.
+/// Text ids use less than 30 bits. Image ids retain bit 31 and their full digest seal.
+pub fn tagEdit(ids: []u32) void {
+    if (ids.len != 0) ids[0] ^= 0x4000_0000;
+}
+
+test "edit keys separate every text or image prefix and never shift a position" {
+    for ([_]u32{ 0, 100000, imageKeyId(&imageDigest("test"), 0) }) |first| {
+        var key = [_]u32{ first, 99 };
+        tagEdit(&key);
+        try std.testing.expect(key[0] != first);
+        try std.testing.expectEqual(first >> 31, key[0] >> 31);
+        try std.testing.expectEqual(@as(u32, 99), key[1]);
+    }
+}
+
 /// The key id at offset `j` of a picture's span: bit 31 set (no vocabulary id), 31 bits of BLAKE3 keyed by the digest.
 pub fn imageKeyId(digest: *const Digest, j: u32) u32 {
     var b: [4]u8 = undefined;

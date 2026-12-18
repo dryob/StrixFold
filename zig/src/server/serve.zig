@@ -125,6 +125,13 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
             if (std.mem.eql(u8, seen, id)) break;
         } else ids.append(a, id) catch return 1;
     };
+    if (s.engine.info().edit_model) |id| {
+        for (ids.items) |seen| if (std.mem.eql(u8, id, seen)) {
+            log_time.print("tensorfold: TF_DS_EDIT_MODEL conflicts with a base name or alias\n", .{});
+            return 1;
+        };
+        ids.append(a, id) catch return 1;
+    }
     const salt = if (env(s, "TENSORFOLD_SEED_SALT")) |t| std.fmt.parseInt(i64, std.mem.trim(u8, t, " "), 10) catch {
         log_time.print("tensorfold: TENSORFOLD_SEED_SALT={s}: an integer\n", .{t});
         return 1;

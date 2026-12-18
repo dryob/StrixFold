@@ -24,6 +24,7 @@ pub const Prompt = union(enum) { text: []const u8, ids: []const u32 };
 
 /// What a route hands the reply: Python's chat() arguments.
 pub const Input = struct {
+    edited: bool = false,
     messages: Value = .{ .array = &.{} },
     tools: []const Value = &.{},
     prompt: ?Prompt = null,
@@ -250,6 +251,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     const draft_field = f.get("draft");
     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
     var request: api.Request = .{
+        .edited = input.edited,
         .prompt = rendered.ids,
         .images = rendered.images,
         .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
