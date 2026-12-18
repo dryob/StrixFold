@@ -1532,7 +1532,7 @@ pub const Lanes = struct {
         // One boot connection, one generation per cold pass. Resume only this
         // pass's acknowledged prefix, never a warm hit at the same position.
         // A pass whose next batch the helper cannot take (past its pack, or no connection) stays on TP2.
-        if (m.tail.enabled and self.peer != null and f.onCard() and m.tail.fits(f.start) and m.ptimer == null and !f.yieldTail()) {
+        if (m.tail.enabled and m.ouSlot(f.slot) and self.peer != null and f.onCard() and m.tail.fits(f.start) and m.ptimer == null and !f.yieldTail()) {
             if (f.away) try self.fillResume();
             const before = f.start;
             try self.tailPrefix(f, t0, budget_ns);
@@ -1695,7 +1695,7 @@ pub const Lanes = struct {
         if (f.away) try self.fillResume();
         const n = model.chunkLen(f.start, f.len, f.replay);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
-        self.m.fill_loop = self.m.loop != null and f.s.wantsLoop();
+        self.m.fill_loop = self.m.loop != null and self.m.ouSlot(f.slot) and f.s.wantsLoop();
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
             if (self.m.loop != null) try self.wire.int(self.gpa, u8, @intFromBool(self.m.fill_loop));
@@ -1875,8 +1875,10 @@ pub const Lanes = struct {
         defer r9700.plain_round = false;
         // Only adapted evaluations need local shared weights. The helper
         // sequences requests, not layer numbers; round.moe can skip them.
-        m.rd.loop_on = m.loop != null and windows[0].stream.wantsLoop();
-        if (!try self.yieldRound()) try self.prepareOffload(wins[0..windows.len]);
+        m.rd.loop_on = m.loop != null and m.ouSlot(wins[0].slot) and windows[0].stream.wantsLoop();
+        if (m.ouSlot(wins[0].slot)) {
+            if (!try self.yieldRound()) try self.prepareOffload(wins[0..windows.len]);
+        }
         const traced_source = tracedSource(greedy);
         const head = model.decodeHead(m.head_argmax, greedy, constrained, logits_sha or traced_source != .none);
         const t0 = m.now();
@@ -2036,7 +2038,7 @@ pub const Lanes = struct {
             if (r.lanes != null or r.early) return error.TreesNotBuilt;
             const l = self.streams.getPtr(r.stream) orelse return error.UnknownStream;
             l.nheld = 0;
-            if (r.depth == 0) continue;
+            if (r.depth == 0 or !m.ouSlot(l.slot)) continue;
             if (n == max_streams) return error.TooManyStreams;
             if (r.position != r.stream.cache_len + 1) return error.PositionMismatch;
             const token: u32 = if (r.rows == null) self.value(r.first orelse return error.NoFirstToken) else (if (r.follow.len > 0) r.follow[r.follow.len - 1] else return error.NoFollowToken);
@@ -3176,7 +3178,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const f = try ChunkFrame.read(&r);
                 try r.end();
                 const t = &m.tail;
-                if (!t.enabled or f.replay > seqs[slot].items.len or f.start > f.replay or
+                if (!t.enabled or !m.ouSlot(slot) or f.replay > seqs[slot].items.len or f.start > f.replay or
                     !tail.eligible(f.start, f.replay, f.n, false, m.ch.spans.len > 0)) return error.OutOfStep;
                 if (passes.paused or f.start == 0) {
                     if (passes.paused != (f.start != 0)) return error.OutOfStep;
@@ -3193,7 +3195,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const id = try r.int(u64);
                 const at = try r.int(u64);
                 try r.end();
-                if (!t.enabled or !t.cursor.active or id != t.request or slot != t.slot or at != t.cursor.committed) return error.OutOfStep;
+                if (!t.enabled or !m.ouSlot(slot) or !t.cursor.active or id != t.request or slot != t.slot or at != t.cursor.committed) return error.OutOfStep;
                 if (kind == .tail_rewind) {
                     try t.rewind(m, at);
                 } else {
