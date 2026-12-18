@@ -35,6 +35,36 @@ test "a lane host reports its backend's memory counts, and none without them" {
     try std.testing.expectEqual(@as(u32, 1), counts.resets);
 }
 
+test "a lane host's status carries its family's disk tier counts while the family has them, and none without" {
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{}, 1, 0);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 1 });
+    var st: api.Status = .{};
+    var streams: [1]u32 = undefined;
+    host.engine().status(&st, &streams);
+    try std.testing.expect(st.disk == null);
+    const Tier = struct {
+        var open = false;
+        fn read(out: *api.DiskCounts) bool {
+            if (!open) return false;
+            out.* = .{ .hits = 2, .saved = 3, .bytes = 4096 };
+            return true;
+        }
+    };
+    host.disk = Tier.read;
+    host.engine().status(&st, &streams);
+    try std.testing.expect(st.disk == null); // the tier not open yet
+    Tier.open = true;
+    host.engine().status(&st, &streams);
+    try std.testing.expectEqual(api.DiskCounts{ .hits = 2, .saved = 3, .bytes = 4096 }, st.disk.?);
+}
+
 test "a request the backend refuses fails alone, in the backend's words" {
     const gpa = std.testing.allocator;
     var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);

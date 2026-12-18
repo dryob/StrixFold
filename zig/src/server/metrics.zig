@@ -36,6 +36,7 @@ pub const Metrics = struct {
     gpa: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
     prompt: u64 = 0,
+    cached: u64 = 0,
     generation: u64 = 0,
     drafted: u64 = 0,
     accepted: u64 = 0,
@@ -48,10 +49,11 @@ pub const Metrics = struct {
     tpot: TpotHistogram = .{},
     requests: std.ArrayList(struct { key: []const u8, status: u16, count: u64 }) = .empty,
 
-    pub fn note(m: *Metrics, io: std.Io, prompt: usize, generation: usize, drafted: u64, accepted: u64, rounds: u64, latency: f64, ttft: ?f64, decode: ?f64, prefill: ?f64, tpot: ?f64) void {
+    pub fn note(m: *Metrics, io: std.Io, prompt: usize, cached: usize, generation: usize, drafted: u64, accepted: u64, rounds: u64, latency: f64, ttft: ?f64, decode: ?f64, prefill: ?f64, tpot: ?f64) void {
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
         m.prompt += prompt;
+        m.cached += cached;
         m.generation += generation;
         m.drafted += drafted;
         m.accepted += accepted;
@@ -113,6 +115,7 @@ pub const Metrics = struct {
         try gauge(w, "requests_waiting", "gauge", "Requests queued or held until a lane is free.", status.waiting);
         try gauge(w, "generation_tokens_running", "gauge", "Generated tokens held by live streams.", status.generation_tokens);
         try gauge(w, "prompt_tokens_total", "counter", "Prompt tokens of finished requests.", snap.prompt);
+        try gauge(w, "prompt_tokens_cached_total", "counter", "Prompt tokens of finished requests resumed from a kept prefix.", snap.cached);
         try gauge(w, "generation_tokens_total", "counter", "Generated tokens of finished requests.", snap.generation);
         const live = streams[0..@min(status.streams, streams.len)];
         try family(w, "kv_cache_usage_ratio", "gauge", "Tokens in a stream cache divided by that stream's context window.");
@@ -141,6 +144,23 @@ pub const Metrics = struct {
         try histogram(w, "request_prefill_time_seconds", "Seconds a finished request's prompt pass took, under vLLM's name.", snap.prefill);
         try gauge(w, "client_disconnections_total", "counter", "Requests a client left before the reply left the server.", snap.disconnects);
         if (status.preemptions) |p| try gauge(w, "preemptions_total", "counter", "Requests that had to give a lane up to a later one.", p);
+        if (status.cache) |c| {
+            try gauge(w, "prompt_cache_hits_total", "counter", "Prompt passes that resumed a kept state (as of the last prompt pass).", c.hits);
+            try gauge(w, "prompt_cache_misses_total", "counter", "Prompt passes that found no kept state in memory.", c.misses);
+            try gauge(w, "prompt_cache_kept_total", "counter", "Prompt states kept.", c.kept);
+            try gauge(w, "prompt_cache_evicted_total", "counter", "Kept prompt states evicted for room.", c.evicted);
+            try gauge(w, "prompt_cache_refused_total", "counter", "Prompt states not kept: larger than the cache.", c.refused);
+            try gauge(w, "prompt_cache_failed_total", "counter", "Prompt states that failed to be kept or to resume.", c.failed);
+        }
+        if (status.disk) |d| {
+            try gauge(w, "prompt_disk_hits_total", "counter", "Prompt passes that resumed a state from disk.", d.hits);
+            try gauge(w, "prompt_disk_misses_total", "counter", "Prompt passes that looked on disk and found no state.", d.misses);
+            try gauge(w, "prompt_disk_saved_total", "counter", "Prompt states written to disk (counted at the end of a prompt pass).", d.saved);
+            try gauge(w, "prompt_disk_skipped_total", "counter", "Disk write plans (a prompt state, or a streamed run of its blocks) refused for lack of room (queue, free-space floor or budget).", d.skipped);
+            try gauge(w, "prompt_disk_failed_total", "counter", "Prompt state writes that failed (counted at the end of a prompt pass).", d.failed);
+            try gauge(w, "prompt_disk_evicted_total", "counter", "Prompt states removed from disk for room.", d.evicted);
+            try gauge(w, "prompt_disk_bytes", "gauge", "Bytes of prompt state files on disk, pending writes included.", d.bytes);
+        }
     }
 };
 
@@ -209,7 +229,7 @@ test "edges and numbers" {
 test "metrics record rounds prefill and per-token timing" {
     const gpa = std.testing.allocator;
     var m: Metrics = .{ .gpa = gpa };
-    m.note(std.testing.io, 10, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 1_024_000_000, 3));
+    m.note(std.testing.io, 10, 4, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 1_024_000_000, 3));
     try std.testing.expectEqual(@as(u64, 2), m.rounds);
     try std.testing.expectEqual(@as(u64, 1), m.prefill.n);
     try std.testing.expectEqual(@as(u64, 1), m.tpot.n);
@@ -245,10 +265,10 @@ const RenderStub = struct {
     }
 };
 
-test "render exposes live counters, rounds, prefill and TPOT without cache family" {
+test "render exposes live counters, cached prompt tokens, rounds, prefill and TPOT" {
     const gpa = std.testing.allocator;
     var m: Metrics = .{ .gpa = gpa };
-    m.note(std.testing.io, 10, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 3_000_000_000, 3));
+    m.note(std.testing.io, 10, 4, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 3_000_000_000, 3));
     var stub: RenderStub = .{};
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -258,7 +278,8 @@ test "render exposes live counters, rounds, prefill and TPOT without cache famil
     try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:decode_rounds_total 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:request_prefill_seconds_sum 0.25") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:request_time_per_output_token_seconds_sum 1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "prompt_tokens_cached_total") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:prompt_tokens_cached_total 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "prompt_cache_hits_total") == null); // no prompt cache: no counts
     try std.testing.expect(std.mem.indexOf(u8, body, "device_memory_bytes") == null); // unknown memory: no gauge
     stub.memory_value = .{ .active = 7 << 30, .peak = 8 << 30 };
     var known: std.Io.Writer.Allocating = .init(gpa);
@@ -292,7 +313,7 @@ test "metrics snapshot allocation failure releases the mutex" {
     try std.testing.expect(failing.has_induced_failure);
     failing.fail_index = std.math.maxInt(usize);
     m.httpRequest(io, "client", 200);
-    m.note(io, 10, 3, 0, 0, 2, 1.0, null, null, 0.25, null);
+    m.note(io, 10, 4, 3, 0, 0, 2, 1.0, null, null, 0.25, null);
     try m.render(io, &out.writer, stub.engine(), 4096);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "requests_total{key=\"client\",status=\"200\"} 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "prompt_tokens_total 10") != null);
@@ -322,4 +343,26 @@ test "request counter append failure frees its label" {
     m.httpRequest(std.testing.io, "client", 200);
     try std.testing.expectEqual(@as(u64, 2), m.requests.items[0].count);
     try std.testing.expectEqual(allocations, failing.allocations);
+}
+
+test "render exposes the prompt cache's and the disk tier's counts when the engine has them" {
+    const gpa = std.testing.allocator;
+    var m: Metrics = .{ .gpa = gpa };
+    var stub: RenderStub = .{};
+    stub.status_value.cache = .{ .hits = 5, .misses = 6, .kept = 7, .evicted = 8, .refused = 9, .failed = 10 };
+    stub.status_value.disk = .{ .hits = 1, .misses = 2, .saved = 3, .skipped = 4, .failed = 0, .evicted = 6, .bytes = 7 };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try m.render(std.testing.io, &out.writer, stub.engine(), 4096);
+    const body = out.written();
+    for ([_][]const u8{ "hits_total 5", "misses_total 6", "kept_total 7", "evicted_total 8", "refused_total 9", "failed_total 10" }) |line| {
+        var buf: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "tensorfold:prompt_cache_{s}\n", .{line});
+        try std.testing.expect(std.mem.indexOf(u8, body, want) != null);
+    }
+    for ([_][]const u8{ "hits_total 1", "misses_total 2", "saved_total 3", "skipped_total 4", "failed_total 0", "evicted_total 6", "bytes 7" }) |line| {
+        var buf: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "tensorfold:prompt_disk_{s}\n", .{line});
+        try std.testing.expect(std.mem.indexOf(u8, body, want) != null);
+    }
 }
