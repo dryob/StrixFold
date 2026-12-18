@@ -119,7 +119,7 @@ pub const Effort = struct { name: []const u8, value: i64 };
 
 /// What the engine serves, fixed once it has loaded.
 pub const Info = struct {
-    edit_model: ?[]const u8 = null,
+    base_model: ?[]const u8 = null,
     name: []const u8 = "lanes",
     lanes: u32 = 1,
     /// Prompt plus reply tokens one request may use (0: no limit).

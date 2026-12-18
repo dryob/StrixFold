@@ -698,7 +698,7 @@ pub const LaneHost = struct {
             .max_new = r.max_tokens,
             .eos = r.eos,
             .sampling = r.sampling,
-            .drafts = r.drafts,
+            .drafts = r.drafts and h.info_.base_model == null,
             .proposer = job.proposer.proposer(),
             .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
             .cancel_check = .{ .ptr = job, .check = cancelled, .idle = fillIdle },

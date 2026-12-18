@@ -58,7 +58,7 @@ const Engine = struct {
     needs_top_k: bool = true,
     submitted: usize = 0,
     sampling: ?api.Sampling = null,
-    edit_model: ?[]const u8 = null,
+    base_model: ?[]const u8 = null,
     edited: bool = false,
 
     fn engine(e: *@This()) api.Engine {
@@ -67,7 +67,7 @@ const Engine = struct {
 
     fn info(ctx: *anyopaque) api.Info {
         const e: *Engine = @ptrCast(@alignCast(ctx));
-        return .{ .context_window = 64, .top_k_max = e.top_k_max, .needs_top_k = e.needs_top_k, .edit_model = e.edit_model };
+        return .{ .context_window = 64, .top_k_max = e.top_k_max, .needs_top_k = e.needs_top_k, .base_model = e.base_model };
     }
 
     fn submit(ctx: *anyopaque, id: api.Id, r: *const api.Request, sink: api.Sink) api.SubmitError!void {
@@ -139,7 +139,7 @@ fn sendWith(e: *Engine, body: []const u8, defaults: ?[]const u8) !Seen {
     const a = arena.allocator();
     var srv = try server.Server.init(std.testing.allocator, std.testing.io, e.engine(), text.text(), .{
         .served_name = "test-model",
-        .model_ids = if (e.edit_model != null) &.{ "test-model", "test-edit" } else &.{"test-model"},
+        .model_ids = if (e.base_model != null) &.{ "test-model", "test-alias", "test-base" } else &.{"test-model"},
         .enable_thinking = false,
         .use_drafts = false,
         .default_sampling = if (defaults) |d| (try json.parse(a, d)).ok else null,
@@ -153,16 +153,19 @@ fn sendWith(e: *Engine, body: []const u8, defaults: ?[]const u8) !Seen {
 
 const user = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":8";
 
-test "dual serving selects the exact edit ID per request and refuses unknown names before dispatch" {
-    var e: Engine = .{ .edit_model = "test-edit" };
-    const tail = "\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":0,\"max_tokens\":8}";
-    _ = try send(&e, "{\"model\":\"test-edit" ++ tail);
-    try std.testing.expect(e.edited);
-    _ = try send(&e, user ++ ",\"temperature\":0,\"stream\":true}");
+test "only the exact base ID switches a dual server away from OU" {
+    var e: Engine = .{ .base_model = "test-base" };
+    const tail = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":0,\"max_tokens\":8}";
+    _ = try send(&e, "{\"model\":\"test-base\"," ++ tail);
     try std.testing.expect(!e.edited);
-    const refused = try send(&e, "{\"model\":\"test-edi" ++ tail);
-    try std.testing.expectEqual(@as(?u16, 400), refused.status);
-    try std.testing.expectEqual(@as(usize, 2), e.submitted);
+    for ([_][]const u8{ "test-model", "test-alias", "test-bas" }) |name| {
+        var buf: [256]u8 = undefined;
+        _ = try send(&e, try std.fmt.bufPrint(&buf, "{{\"model\":\"{s}\",{s}", .{ name, tail }));
+        try std.testing.expect(e.edited);
+    }
+    _ = try send(&e, "{" ++ tail);
+    try std.testing.expect(e.edited);
+    try std.testing.expectEqual(@as(usize, 5), e.submitted);
 }
 
 test "a sampled request without top_k is a 400 that names top_k, not a failure in the engine" {

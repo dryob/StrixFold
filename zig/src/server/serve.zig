@@ -125,9 +125,9 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
             if (std.mem.eql(u8, seen, id)) break;
         } else ids.append(a, id) catch return 1;
     };
-    if (s.engine.info().edit_model) |id| {
+    if (s.engine.info().base_model) |id| {
         for (ids.items) |seen| if (std.mem.eql(u8, id, seen)) {
-            log_time.print("tensorfold: TF_DS_EDIT_MODEL conflicts with a base name or alias\n", .{});
+            log_time.print("tensorfold: TF_DS_BASE_MODEL conflicts with a base name or alias\n", .{});
             return 1;
         };
         ids.append(a, id) catch return 1;

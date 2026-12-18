@@ -1184,7 +1184,7 @@ pub const Lanes = struct {
         const gpa = self.gpa;
         const n = a.prompt_len;
         if (a.edited != b.edited) return false;
-        if (a.edited and m.edit_model == null) return error.MissingEdit;
+        if (a.edited and m.base_model == null) return error.MissingEdit;
         // The merged path has only one set of layer views per segment.
         if (m.loop != null and (a.wantsLoop() or b.wantsLoop())) return false;
         if (!m.prompt_batch or n == 0 or n > @min(8, m.cfg.window) or b.prompt_len != n or n * 2 > m.ch.cap or self.held != null) return false;
@@ -1306,7 +1306,7 @@ pub const Lanes = struct {
         const ids = s.prompt();
         const len = ids.len;
         if (len == 0) return error.EmptyPrompt;
-        if (s.edited and m.edit_model == null) return error.MissingEdit;
+        if (s.edited and m.base_model == null) return error.MissingEdit;
         // one stream's context (its extent goes anywhere in the pool by placement)
         if (len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return error.PromptTooLong;
         if (!imageRowsFit(m.imageRowsCap(), spanRows(s.images))) return error.TooManyImageRows;
@@ -3137,7 +3137,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .fill_begin => {
                 const b = try followBegin(gpa, &r, &seqs, held.disk, &passes, &pictures);
                 slot = b.slot;
-                if (b.edited and m.edit_model == null) return error.MissingEdit;
+                if (b.edited and m.base_model == null) return error.MissingEdit;
                 m.slot_edits[slot] = b.edited;
                 dropImageRows(gpa, &img_rows, img_keep);
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
@@ -3150,7 +3150,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 for (&slots, &bases, 0..) |*s, *b, i| {
                     const variant = try readSlot(&r);
                     if (i == 0) edited = variant.edited else if (variant.edited != edited) return error.MixedVariant;
-                    if (edited and m.edit_model == null) return error.MissingEdit;
+                    if (edited and m.base_model == null) return error.MissingEdit;
                     s.* = variant.slot;
                     b.* = std.math.cast(usize, try r.int(u64)) orelse return error.BadFrame;
                     if (s.* >= m.streams or (i == 1 and slots[0] == s.*)) return error.BadSlot;
@@ -4238,7 +4238,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.fill_seq = &.{};
     m.loop = null;
     m.fill_slot = 0;
-    m.edit_model = null;
+    m.base_model = null;
     m.slot_edits = @splat(false);
     m.base_view = null;
     m.ahead = null;

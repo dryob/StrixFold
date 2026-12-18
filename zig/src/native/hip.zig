@@ -446,8 +446,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     const structures = if (@hasField(@TypeOf(loaded), "structures")) loaded.structures else false;
     // the window the family can actually hold (a request's extent is rounded up past its tokens), else --context
     const served_window: i64 = if (@hasField(@TypeOf(loaded), "context_window")) (if (loaded.context_window) |w| @intCast(w) else window) else window;
-    const edit_model = if (@hasField(@TypeOf(loaded), "edit_model")) loaded.edit_model else null;
-    try h.serve(io, loaded.facts, loaded.rows, .{ .edit_model = edit_model, .lanes = streams, .context_window = @intCast(served_window), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .structures = structures, .top_k_max = if (@hasDecl(F, "top_k_max")) F.top_k_max else 0, .needs_top_k = @hasDecl(F, "needs_top_k") and F.needs_top_k }, .{ .ctx = loaded.ctx, .text = F.explain }, if (@hasDecl(F, "failed")) &F.failed else null, if (@hasDecl(F, "diskCounts")) &familyDisk(F).read else null);
+    const base_model = if (@hasField(@TypeOf(loaded), "base_model")) loaded.base_model else null;
+    try h.serve(io, loaded.facts, loaded.rows, .{ .base_model = base_model, .lanes = streams, .context_window = @intCast(served_window), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .structures = structures, .top_k_max = if (@hasDecl(F, "top_k_max")) F.top_k_max else 0, .needs_top_k = @hasDecl(F, "needs_top_k") and F.needs_top_k }, .{ .ctx = loaded.ctx, .text = F.explain }, if (@hasDecl(F, "failed")) &F.failed else null, if (@hasDecl(F, "diskCounts")) &familyDisk(F).read else null);
     opened = true;
     // raw_exit: the OpenMP runtime hipBLAS brought stays loaded after the close, and its fini faults in libc exit()
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h, .raw_exit = true };
