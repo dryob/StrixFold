@@ -1526,7 +1526,8 @@ pub const Lanes = struct {
         const t0 = m.now();
         // One boot connection, one generation per cold pass. Resume only this
         // pass's acknowledged prefix, never a warm hit at the same position.
-        if (m.tail.enabled and self.peer != null and f.onCard() and m.ptimer == null and !f.yieldTail()) {
+        // A pass whose next batch the helper cannot take (past its pack, or no connection) stays on TP2.
+        if (m.tail.enabled and self.peer != null and f.onCard() and m.tail.fits(f.start) and m.ptimer == null and !f.yieldTail()) {
             if (f.away) try self.fillResume();
             const before = f.start;
             try self.tailPrefix(f, t0, budget_ns);
@@ -1608,7 +1609,8 @@ pub const Lanes = struct {
         while (true) {
             const at = t.cursor.produced;
             const cancelled = f.s.isCancelled();
-            const more = !cancelled and tail.eligible(at, f.replay, model.chunkLen(at, f.len, f.replay), f.cut, f.s.images.len > 0) and
+            // Stop producing at the pack's last whole batch: the committed prefix then continues on TP2.
+            const more = !cancelled and t.fits(at) and tail.eligible(at, f.replay, model.chunkLen(at, f.len, f.replay), f.cut, f.s.images.len > 0) and
                 f.canPipeline(at, first, m.now() - t0 >= budget) and !f.yieldTail();
             const pending = at > t.cursor.committed;
             if (more) {
