@@ -18,8 +18,8 @@
  * and the keys transposed for PV | the softmax step (8 threads a head, DPP shuffles), then the next chunk's keys
  * staged in LDS as bf16 (FP4 decoded exactly through an fp16 byte table, the loads issued a chunk ahead, the picks two
  * chunks ahead) | acc += P K by WMMA (wave w: heads 16 (w / 4), dims 128 (w % 4): 8 accumulator tiles in registers):
- * three barriers a chunk. 42.7 KB of LDS and at most 6 waves a SIMD (the compiler holds VGPRs to that; 12 bytes of
- * scratch a lane, a few accesses a chunk): three workgroups a WGP.
+ * three barriers a chunk. LDS use and register allocation depend on target and compiler; keep the key payload in vectors
+ * and issue the future index before loading the next payload.
  * Measured (2048 prompt rows, 512 FP4 picks, one pass): 4.9 ms vs 6.1 (two workgroups a WGP) and 8.2 (the scalar
  * FP4 decode, four barriers); the Triton kernel about 35 ms.
  * WMMA layouts (gfx11 wave32, v_wmma_f32_16x16x16_bf16; probed by t_hipattn.py): A: lane l holds row l % 16's 16 k;
@@ -110,8 +110,8 @@ __device__ inline uint32_t pack_bf16(float a, float b) {
 // This thread's share of a staged key: 4 pieces of 8 values, piece u at element 8 (t % 16 + 16 u) (consecutive lanes
 // hold consecutive 16-byte pieces: coalesced loads and conflict-free LDS stores)
 struct KeyLoad {
-    uint32_t w[16];      // bf16: piece u in w[4u .. 4u+3]; FP4: piece u's 8 code bytes in w[2u], w[2u+1]
-    uint32_t s[4];       // FP4: piece u's E4M3 scale byte (raw: converted when staged, so loading never waits)
+    // bf16: piece u in v0..v3; FP4: codes in v0 (4 words), 4 E4M3 scale bytes in v1 (0 scratch, 0 load-stall)
+    tf_u32x4 v0, v1, v2, v3;
     int32_t kind;        // -1 none, 0 bf16 (window or compressed), 3 FP4
 };
 
@@ -205,67 +205,82 @@ void tf_ds_aux_sparse_attn_h32_d512(tf_ds_aux_attn_args a) {
         const int t = (c - WIN / CH) * CH + sn;
         return t < n_idx ? gp<const int64_t>(a.idx)[(int64_t)r * a.n_idx + t] : -1;
     };
-    auto load = [&](int c, KeyLoad& kl) {
-        int32_t kind;
-        const int64_t row = source(c, sn, kind);
-        kl.kind = row < 0 ? -1 : (kind == 3 ? 3 : 0);
-        if (row < 0) return;
+    auto load_row = [&](int64_t row, int32_t kind) -> KeyLoad {
+        KeyLoad kl;
+        if (row < 0) {
+            kl.kind = -1;
+            return kl;
+        }
         if (kind == 3) {
             const TF_GLOBAL uint8_t* codes = gp<const uint8_t>(a.comp) + row * (HD / 2);
             const TF_GLOBAL uint8_t* scales = gp<const uint8_t>(a.csc) + row * (HD / 16);
-#pragma unroll
-            for (int u = 0; u < 2; ++u) {
-                // code bytes 8 (sj + 16 u) ..: elements 8 (sj + 16 u) .. (low nibbles, piece u) and + 256 (high, u + 2)
-                typedef uint32_t u32x2 __attribute__((ext_vector_type(2)));
-                const u32x2 x = *reinterpret_cast<const TF_GLOBAL u32x2*>(codes + 8 * (sj + 16 * u));
-                kl.w[2 * u] = x.x;
-                kl.w[2 * u + 1] = x.y;
-            }
-#pragma unroll
-            for (int u = 0; u < 4; ++u) kl.s[u] = scales[(sj + 16 * u) / 2];
-        } else {
-            const TF_GLOBAL tf_u32x4* src = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(
-                gp<const __bf16>(kind ? a.comp : a.wsrc) + row * HD);
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const tf_u32x4 x = src[sj + 16 * u];
-                kl.w[4 * u] = x.x; kl.w[4 * u + 1] = x.y; kl.w[4 * u + 2] = x.z; kl.w[4 * u + 3] = x.w;
-            }
+            // code bytes 8 (sj + 16 u) ..: elements 8 (sj + 16 u) .. (low nibbles, piece u) and + 256 (high, u + 2)
+            typedef uint32_t u32x2 __attribute__((ext_vector_type(2)));
+            const u32x2 x0 = *reinterpret_cast<const TF_GLOBAL u32x2*>(codes + 8 * sj);
+            const u32x2 x1 = *reinterpret_cast<const TF_GLOBAL u32x2*>(codes + 8 * (sj + 16));
+            kl.v0 = tf_u32x4{x0.x, x0.y, x1.x, x1.y};
+            kl.v1 = tf_u32x4{
+                scales[(sj + 0) >> 1],
+                scales[(sj + 16) >> 1],
+                scales[(sj + 32) >> 1],
+                scales[(sj + 48) >> 1],
+            };
+            kl.kind = 3;
+            return kl;
         }
+        const TF_GLOBAL tf_u32x4* src = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(
+            gp<const __bf16>(kind ? a.comp : a.wsrc) + row * HD);
+        kl.v0 = src[sj + 0];
+        kl.v2 = src[sj + 32];
+        kl.v3 = src[sj + 48];
+        kl.v1 = src[sj + 16];
+        kl.kind = 0;
+        return kl;
+    };
+    auto load = [&](int c) -> KeyLoad {
+        int32_t kind;
+        const int64_t row = source(c, sn, kind);
+        return load_row(row, kind);
     };
     KeyLoad nxt;
-    // stage the keys in nxt (loaded a chunk earlier) into kc as bf16, and their validity into kval[i & 1]
+    // stage the keys in nxt (loaded a chunk earlier) directly into kc as bf16 (Phase 9C P3: no wd[16], 0 scratch)
     auto stage = [&](int i) {
-        const KeyLoad cur = nxt;
-        uint32_t wd[16];
-        if (cur.kind < 0) {
-#pragma unroll
-            for (int k = 0; k < 16; ++k) wd[k] = 0u;
-        } else if (cur.kind == 3) {
+        if ((tid & 15) == 0) kval[i & 1][sn] = nxt.kind >= 0;
+        tf_u32x4* dst = reinterpret_cast<tf_u32x4*>(&kc[sn][0]);
+        if (nxt.kind < 0) {
+            const tf_u32x4 z = tf_u32x4{0u, 0u, 0u, 0u};
+            dst[sj + 0] = z;
+            dst[sj + 16] = z;
+            dst[sj + 32] = z;
+            dst[sj + 48] = z;
+        } else if (nxt.kind == 3) {
+            const uint32_t c_lo0 = nxt.v0.x, c_lo1 = nxt.v0.y, c_hi0 = nxt.v0.z, c_hi1 = nxt.v0.w;
+            const uint32_t s_arr[4] = {nxt.v1.x, nxt.v1.y, nxt.v1.z, nxt.v1.w};
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 const int sh = u >= 2 ? 4 : 0;                     // elements 256..511: the high nibbles
-                const _Float16 sc = (_Float16)e4m3(cur.s[u]);      // exact (E4M3 is a subset of fp16)
+                const uint32_t ca = (u & 1) ? c_hi0 : c_lo0;
+                const uint32_t cb = (u & 1) ? c_hi1 : c_lo1;
+                const _Float16 sc = (_Float16)e4m3(s_arr[u]);
                 const tf_h2 sc2 = {sc, sc};
-#pragma unroll
-                for (int v = 0; v < 2; ++v)
-                    fp4x4_bf16(cur.w[2 * (u & 1) + v] >> sh, sc2, wd[4 * u + 2 * v], wd[4 * u + 2 * v + 1]);
+                uint32_t w0, w1, w2, w3;
+                fp4x4_bf16(ca >> sh, sc2, w0, w1);
+                fp4x4_bf16(cb >> sh, sc2, w2, w3);
+                dst[sj + 16 * u] = tf_u32x4{w0, w1, w2, w3};
             }
         } else {
-#pragma unroll
-            for (int k = 0; k < 16; ++k) wd[k] = cur.w[k];
+            dst[sj + 0] = nxt.v0;
+            dst[sj + 16] = nxt.v1;
+            dst[sj + 32] = nxt.v2;
+            dst[sj + 48] = nxt.v3;
         }
-        if ((tid & 15) == 0) kval[i & 1][sn] = cur.kind >= 0;
-        tf_u32x4* dst = reinterpret_cast<tf_u32x4*>(&kc[sn][0]);
-#pragma unroll
-        for (int u = 0; u < 4; ++u) dst[sj + 16 * u] = tf_u32x4{wd[4 * u], wd[4 * u + 1], wd[4 * u + 2], wd[4 * u + 3]};
     };
     if (split < nchunks) {
         pk = idx_of(split);
-        load(split, nxt);
+        nxt = load(split);
         pk = idx_of(split + splits);
         stage(0);
-        if (split + splits < nchunks) load(split + splits, nxt);
+        if (split + splits < nchunks) nxt = load(split + splits);
         pk = idx_of(split + 2 * splits);
     }
     lds_sync();
@@ -335,20 +350,23 @@ void tf_ds_aux_sparse_attn_h32_d512(tf_ds_aux_attn_args a) {
         }
         if (c + splits < nchunks) {
             stage(it + 1);
-            if (c + 2 * splits < nchunks) load(c + 2 * splits, nxt);
+            int32_t kind = -1;
+            const int64_t row = (c + 2 * splits < nchunks) ? source(c + 2 * splits, sn, kind) : -1;
             pk = idx_of(c + 3 * splits);
+            if (c + 2 * splits < nchunks) nxt = load_row(row, kind);
         }
         lds_sync();
         // 3. acc = acc * alpha + P K: wave w: heads 16 pv_mt, dim tiles pv_n0 .. + 8
         {
-            const tf_bf16x16 fa = frag_swz(&pc[pv_mt * 16 + l16][0], (l16 >> 2) & 1);
-            float al[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) al[i] = al_s[pv_mt * 16 + tf_ds_wmma::out_row(lane, i)];
+            for (int i = 0; i < 8; ++i) {
+                const float a_i = al_s[pv_mt * 16 + tf_ds_wmma::out_row(lane, i)];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j][i] *= a_i;
+            }
+            const tf_bf16x16 fa = frag_swz(&pc[pv_mt * 16 + l16][0], (l16 >> 2) & 1);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) acc[j][i] *= al[i];
                 acc[j] = bf16_mma(fa, frag_swz(&kt[(pv_n0 + j) * 16 + l16][0], (l16 >> 2) & 1), acc[j], lane);
             }
         }
