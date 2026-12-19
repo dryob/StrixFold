@@ -26,6 +26,7 @@ pub const LaneHost = struct {
     corpus: ?*lanes.Corpus = null,
     copy_proposer_fixes: bool = false,
     loop_novelty: ?lanes.stream.LoopNovelty = null,
+    terminal: ?*const fn (Terminal) void = null,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
     queued: std.ArrayList(*Job) = .empty,
@@ -63,6 +64,31 @@ pub const LaneHost = struct {
     filling: ?*Job = null, // the one request whose prompt pass paused for the other streams' rounds (and a cut-in)
     passes: u64 = 0, // prompt passes that paused so far: a cut-in refused behind one waits until another (filling) began
     arrivals: u64 = 0, // requests submitted so far (the lock held): a job's place among its queue class
+
+    /// One numeric/enum-only record. The ID is an arrival ordinal, local to this process.
+    pub const Terminal = struct {
+        seq: u64,
+        phase: enum { queued, prefill, decode },
+        reason: Reason,
+        limit: u32,
+        generated: usize = 0,
+        thinking: enum { off, unknown, open, closed } = .off,
+        reasoning: ?usize = null,
+        guard: bool,
+        novelty: bool,
+        exact_checks: usize = 0,
+        exact_hits: usize = 0,
+        novelty_checks: usize = 0,
+        novelty_hits: usize = 0,
+        forced_closes: usize = 0,
+
+        pub fn log(c: Terminal) void {
+            std.log.scoped(.ds41_terminal).info("seq={d} phase={s} reason={s} limit={d} generated={d} thinking={s} reasoning={?d} guard={} novelty={} exact_checks={d} exact_hits={d} novelty_checks={d} novelty_hits={d} forced_closes={d}", .{
+                c.seq, @tagName(c.phase), @tagName(c.reason), c.limit, c.generated, @tagName(c.thinking), c.reasoning,
+                c.guard, c.novelty, c.exact_checks, c.exact_hits, c.novelty_checks, c.novelty_hits, c.forced_closes,
+            });
+        }
+    };
 
     const Mark = struct { at: i96, tokens: u64 };
     const full_retry_ns: i96 = std.time.ns_per_s;
@@ -385,7 +411,35 @@ pub const LaneHost = struct {
         return true;
     }
 
+    fn terminalCounts(h: *const LaneHost, job: *const Job, reason: Reason) Terminal {
+        const empty: []const u32 = &.{};
+        const ids = if (job.started) job.stream.emitted() else empty;
+        const marker = job.request.observe_think_end;
+        const end = if (marker) |t| std.mem.indexOfScalar(u32, ids, t) else null;
+        var out: Terminal = .{
+            .seq = job.arrival,
+            .phase = if (!job.started) .queued else if (job.prefilled != null or ids.len > 0) .decode else .prefill,
+            .reason = reason,
+            .limit = job.request.max_tokens,
+            .generated = ids.len,
+            .thinking = if (!job.request.observe_thinking) .off else if (marker == null) .unknown else if (end != null) .closed else .open,
+            .reasoning = if (!job.request.observe_thinking) 0 else if (marker == null) null else if (end) |n| n + 1 else ids.len,
+            .guard = job.request.loop_guard,
+            .novelty = h.loop_novelty != null,
+        };
+        if (job.started) {
+            const s = &job.stream;
+            out.exact_checks = s.exact_checks;
+            out.exact_hits = s.exact_hits;
+            out.novelty_checks = s.novelty_checks;
+            out.novelty_hits = s.novelty_hits;
+            out.forced_closes = s.forced_closes;
+        }
+        return out;
+    }
+
     fn finish(h: *LaneHost, job: *Job, reason: Reason, message: []const u8) void {
+        if (h.terminal) |record| record(h.terminalCounts(job, reason));
         job.reported();
         if (h.encoder(job.request)) |x| x.forget(x.ctx, job.request.images);
         h.gpa.free(job.marks);
@@ -1017,18 +1071,39 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
     defer core.deinit();
     var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
+    const Terminal = LaneHost.Terminal;
+    const original_log_level = std.testing.log_level;
+    std.testing.log_level = .info;
+    defer std.testing.log_level = original_log_level;
+    const Audit = struct {
+        var items: [5]Terminal = undefined;
+        var count: usize = 0;
+        fn receive(record: Terminal) void {
+            items[count] = record;
+            count += 1;
+            Terminal.log(record);
+        }
+    };
+    host.terminal = Audit.receive;
     try host.start();
     defer host.stop();
     const Box = struct {
         mutex: std.Io.Mutex = .init,
         tokens: std.ArrayList(u32) = .empty,
         done: ?Reason = null,
-        fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
+        cancel_on_tokens: ?Engine = null,
+        fn event(ctx: *anyopaque, id: Id, e: *const Event) void {
             const b: *@This() = @ptrCast(@alignCast(ctx));
             b.mutex.lockUncancelable(std.testing.io);
             defer b.mutex.unlock(std.testing.io);
             switch (e.*) {
-                .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
+                .tokens => |t| {
+                    b.tokens.appendSlice(gpa, t) catch {};
+                    if (b.cancel_on_tokens) |eng| {
+                        b.cancel_on_tokens = null;
+                        eng.cancel(id);
+                    }
+                },
                 .finished => |f| b.done = f.reason,
                 else => {},
             }
@@ -1099,16 +1174,43 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
             return error.NotCancelled;
         }
     };
+    // A client leaving after receiving output still produces a decode terminal record.
+    target.prefill_hook = null;
+    var decode_cancel: Box = .{ .cancel_on_tokens = e };
+    defer decode_cancel.tokens.deinit(gpa);
+    const observed: Request = .{ .prompt = &prompt, .max_tokens = 1000, .observe_thinking = true, .observe_think_end = std.math.maxInt(u32) };
+    try e.submit(4, &observed, .{ .ctx = &decode_cancel, .event = Box.event });
+    try std.testing.expectEqual(Reason.cancelled, decode_cancel.wait());
+    try std.testing.expect(decode_cancel.tokens.items.len > 0);
+    target.prefill_hook = CancelPrefill.call;
+
     var lone: Box = .{};
     defer lone.tokens.deinit(gpa);
     var lone_driver = Lone{ .be = target.backend() };
     host.lone = .{ .ctx = &lone_driver, .run = Lone.run };
-    prefill_cancel.id = 4;
+    prefill_cancel.id = 5;
     target.prefill_count = 0;
-    try e.submit(4, &chunked_request, .{ .ctx = &lone, .event = Box.event });
+    try e.submit(5, &chunked_request, .{ .ctx = &lone, .event = Box.event });
     try std.testing.expectEqual(Reason.cancelled, lone.wait());
     try std.testing.expect(target.prefill_count <= 3);
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
+
+    try std.testing.expectEqual(@as(usize, 5), Audit.count);
+    try std.testing.expectEqual(.length, Audit.items[0].reason);
+    try std.testing.expectEqual(@as(usize, 24), Audit.items[0].generated);
+    try std.testing.expectEqual(@as(u32, 24), Audit.items[0].limit);
+    try std.testing.expectEqual(.cancelled, Audit.items[1].reason);
+    try std.testing.expectEqual(.prefill, Audit.items[2].phase);
+    try std.testing.expectEqual(@as(usize, 0), Audit.items[2].generated);
+    try std.testing.expectEqual(.decode, Audit.items[3].phase);
+    try std.testing.expectEqual(.cancelled, Audit.items[3].reason);
+    try std.testing.expectEqual(.open, Audit.items[3].thinking);
+    try std.testing.expectEqual(decode_cancel.tokens.items.len, Audit.items[3].generated);
+    try std.testing.expectEqual(@as(?usize, Audit.items[3].generated), Audit.items[3].reasoning);
+    try std.testing.expectEqual(@as(usize, 0), Audit.items[3].exact_checks);
+    try std.testing.expectEqual(.prefill, Audit.items[4].phase);
+    for (Audit.items, 1..) |record, seq| try std.testing.expectEqual(seq, record.seq);
+
 }
 
 test { _ = @import("lane_host_test.zig"); }

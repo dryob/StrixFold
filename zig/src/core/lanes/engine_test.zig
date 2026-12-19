@@ -167,6 +167,9 @@ const GuardOut = struct {
     reason: sm.Reason,
     period: ?u32,
     finished: bool,
+    exact_hits: usize,
+    novelty_hits: usize,
+    forced_closes: usize,
 };
 
 fn runGuard(cases: []const GuardCase, step_limit: usize) ![]GuardOut {
@@ -194,7 +197,7 @@ fn runGuard(cases: []const GuardCase, step_limit: usize) ![]GuardOut {
     var steps: usize = 0;
     while (engine.activeCount() > 0 and steps < step_limit) : (steps += 1) try engine.step();
     const out = try gpa.alloc(GuardOut, cases.len);
-    for (out, streams) |*result, *s| result.* = .{ .emitted = try gpa.dupe(u32, s.emitted()), .reason = s.reason, .period = s.loop_period, .finished = s.finished };
+    for (out, streams) |*result, *s| result.* = .{ .emitted = try gpa.dupe(u32, s.emitted()), .reason = s.reason, .period = s.loop_period, .finished = s.finished, .exact_hits = s.exact_hits, .novelty_hits = s.novelty_hits, .forced_closes = s.forced_closes };
     return out;
 }
 
@@ -463,6 +466,9 @@ test "the loop guard matches drafted and plain, reports its period, and answers 
     defer freeGuard(drafted);
     try std.testing.expectEqualSlices(u32, plain[0].emitted, drafted[0].emitted);
     try std.testing.expectEqual(@as(?u32, 3), drafted[0].period);
+    try std.testing.expectEqual(@as(usize, 1), drafted[0].exact_hits);
+    try std.testing.expectEqual(@as(usize, 0), drafted[0].novelty_hits);
+    try std.testing.expectEqual(@as(usize, 1), drafted[0].forced_closes);
     try std.testing.expect(plain[0].finished and plain[0].reason == .stop);
     try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, plain[0].emitted[329..]);
 
@@ -495,6 +501,9 @@ test "the novelty loop guard closes aperiodic paraphrases but not fresh reasonin
         defer freeGuard(guarded);
         try std.testing.expectEqual(sm.Reason.stop, guarded[0].reason);
         try std.testing.expectEqual(@as(?u32, null), guarded[0].period);
+        try std.testing.expectEqual(@as(usize, 0), guarded[0].exact_hits);
+        try std.testing.expectEqual(@as(usize, 1), guarded[0].novelty_hits);
+        try std.testing.expectEqual(@as(usize, 1), guarded[0].forced_closes);
         try std.testing.expectEqualSlices(u32, loop[0..prefix_len], guarded[0].emitted[0..prefix_len]);
         try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, guarded[0].emitted[prefix_len..]);
     }

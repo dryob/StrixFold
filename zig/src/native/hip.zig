@@ -236,6 +236,7 @@ const Host = struct {
         h.host.explain = explain;
         h.host.failed = failed;
         h.host.disk = disk;
+        h.host.terminal = api.LaneHost.Terminal.log;
         if (h.cache) |*store| h.host.cache = store;
         h.host.cache_images = h.cache != null and h.cache_images;
         if (h.lone != null) h.host.lone = .{ .ctx = h, .run = loneRun, .sampled = true };
