@@ -37,6 +37,8 @@ pub const Config = struct {
     /// The served name first, then aliases, without repeats.
     model_ids: []const []const u8,
     default_max_tokens: i64 = 4096,
+    /// Hard per-reply generation limit for the loaded checkpoint, including thinking.
+    output_token_cap: ?i64 = null,
     /// Image parts a request may carry, its earlier turns' included (--vision-max-images), counted before decoding.
     max_images: u32 = 32,
     /// Pictures whose preparation is remembered by source bytes (--vision-image-memo); 0: none, prepared every request.
