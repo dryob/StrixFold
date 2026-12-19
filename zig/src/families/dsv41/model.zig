@@ -917,6 +917,8 @@ pub const Model = struct {
         if (m.tail.enabled) try m.tail.reserve(m, a);
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
         m.rd.enableSharedOverlap(&m.eng);
+        try m.rd.enableLoopShared(&m.eng, &m.arena, m.ou_accel, o.port);
+        errdefer m.rd.dropLoopShared();
         errdefer m.rd.dropSharedSide();
         m.amax = try m.arena.take(round.max_rows * 4);
         // Reserve the pair gather and, for check, the reference output. OFF keeps the stock arena layout.
@@ -1097,7 +1099,15 @@ pub const Model = struct {
             std.log.err("dsv41: retaining model after failed shared side drain ({t})", .{err});
             return;
         };
-        const drained = if (m.stream.synchronize()) |_| true else |_| false;
+        m.rd.drainLoopShared() catch return;
+        const drained = if (m.rd.loop_shared_side != null) blk: {
+            // A joined side or a graph replay may still be in flight. Main completion fences both.
+            m.stream.synchronizeFor(m.rd.loop_shared_side.?.wait_ns) catch |err| {
+                std.log.err("dsv41: retaining model after failed Loop shared main drain ({t})", .{err});
+                return;
+            };
+            break :blk true;
+        } else if (m.stream.synchronize()) |_| true else |_| false;
         m.tail.client.close();
         m.zip_trace.flush();
         m.zip_trace.deinit();
@@ -1108,6 +1118,7 @@ pub const Model = struct {
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();
         if (m.pgraphs) |*g| g.deinit();
+        m.rd.dropLoopShared();
         m.rd.dropSharedSide();
         if (drained) {
             if (gpu.backend == .hip) m.ops.unloadLoop();

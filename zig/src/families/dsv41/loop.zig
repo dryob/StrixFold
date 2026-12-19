@@ -921,71 +921,88 @@ pub const State = struct {
         }
     }
 
-    /// Run the rank-local shared expert with LoRA, then apply the existing output edit before adding it to the routed partial.
-    pub fn applySharedExpert(
-        st: *const State,
-        e: *const prompt.Engine,
-        ch: *const prompt.Chunk,
-        lay: weights.Layer,
-        li: usize,
-        x: u64,
-        pm: u64,
-        rows: usize,
-        is_decode: bool,
-    ) !void {
-        if (comptime gpu.backend != .hip) return error.UnsupportedLoopBackend;
-        _ = ch; // Dedicated scratch works even when the stock chunk has no standalone shared strips.
-        if (rows > st.ch_cap) return error.ChunkTooLong;
+    pub const SharedLayer = struct { weights: weights.SharedFfn, lora: LayerLora };
+
+    pub fn sharedLayer(st: *const State, li: usize, lay: weights.Layer, d: usize) !SharedLayer {
         const sh = lay.sharedForLoop() orelse return error.MissingSharedLinear;
         const ll = st.layers[li] orelse return error.MissingLoopTensor;
-        const d = e.c.hidden;
-        const inter: usize = sh.w1.n;
+        const inter = sh.w1.n;
         if (sh.w3.n != inter or sh.w2.k != inter or sh.w2.n != d or ll.w1.?.out_dim != inter or ll.w2.?.in_dim != inter)
             return error.LoopShapeMismatch;
+        return .{ .weights = sh, .lora = ll };
+    }
+
+    /// Write only Loop's tile scratch. In the overlap experiment this is enqueued on the shared stream.
+    pub fn prepareSharedTile(st: *const State, e: *const prompt.Engine, layer: SharedLayer, xp: u64, m: usize, is_decode: bool) !void {
+        if (comptime gpu.backend != .hip) return error.UnsupportedLoopBackend;
+        const sh = layer.weights;
+        const ll = layer.lora;
+        const d = e.c.hidden;
+        const inter: usize = sh.w1.n;
         const d_out = st.sh_d_rd;
+        const gu = [_]exl3_linear.Call{
+            .{ .layer = sh.w1, .x = xp, .ldx = @intCast(d), .x_dtype = .bf16, .xh = st.sh_xh, .y = st.sh_g, .ldy = @intCast(inter), .y_dtype = .bf16, .counters = st.sh_counters[0] },
+            .{ .layer = sh.w3, .x = xp, .ldx = @intCast(d), .x_dtype = .bf16, .xh = st.sh_xh + m * @as(usize, sh.w1.k) * 2, .y = st.sh_u, .ldy = @intCast(inter), .y_dtype = .bf16, .counters = st.sh_counters[1] },
+        };
+        try exl3_linear.rotMany(e.lin, e.s, &gu, m, false);
+        try exl3_linear.glinear(e.lin, e.s, &gu, m, st.sh_z, false, false);
+        if (!st.cfg.fp32_lora) {
+            const r: usize = ll.w1.?.rank;
+            try e.blas.gemmBf16NN(xp, d, ll.w1_w3_a, 2 * r, st.ws_mid_bf16, 2 * r, m, 2 * r, d, 1.0, 0.0);
+            try e.blas.gemmBf16StridedBatched(st.ws_mid_bf16, 2 * r, r, ll.w1_w3_b, inter, r * inter, st.sh_g, inter, tile_rows * inter, m, inter, r, 2, 1.0, 1.0);
+        } else {
+            try st.applyLoraBf16(e, xp, d, st.sh_g, inter, ll.w1.?, m);
+            try st.applyLoraBf16(e, xp, d, st.sh_u, inter, ll.w3.?, m);
+        }
+        try e.ops.swigluLimit(e.s, st.sh_g, st.sh_u, st.sh_act, m * inter, e.c.swiglu_limit);
+        if (sh.w2.dense != 0) {
+            if (is_decode) {
+                try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, sh.w2, st.sh_act, inter, d_out, d, m, false);
+            } else {
+                try dense.gemm(e.blas, sh.w2, st.sh_act, inter, d_out, d, m, false);
+            }
+        } else {
+            const down = [_]exl3_linear.Call{.{ .layer = sh.w2, .x = st.sh_act, .ldx = @intCast(inter), .x_dtype = .bf16, .xh = st.sh_xh, .y = d_out, .ldy = @intCast(d), .y_dtype = .f32, .counters = st.sh_counters[2] }};
+            try exl3_linear.rotMany(e.lin, e.s, &down, m, false);
+            try exl3_linear.glinear(e.lin, e.s, &down, m, st.sh_z, false, false);
+        }
+        const p = ll.w2.?;
+        if (st.sharedFusesDown(layer)) {
+            try e.blas.gemmBf16NN(st.sh_act, inter, p.a, 16, st.ws_mid_bf16, 16, m, 16, inter, 1.0, 0.0);
+        } else {
+            try st.applyLoraF32Accum(e, st.sh_act, inter, d_out, p, m);
+        }
+    }
+
+    fn sharedFusesDown(st: *const State, layer: SharedLayer) bool {
+        return layer.weights.edit == null and !st.cfg.fp32_lora and layer.lora.w2.?.rank == 16;
+    }
+
+    /// This is the only shared write to routed output. Preserve the original epilogue and rounding.
+    pub fn accumulateSharedTile(st: *const State, e: *const prompt.Engine, layer: SharedLayer, dst: u64, m: usize) !void {
+        if (comptime gpu.backend != .hip) return error.UnsupportedLoopBackend;
+        const d = e.c.hidden;
+        const d_out = st.sh_d_rd;
+        if (st.sharedFusesDown(layer)) {
+            try e.ops.loraR16Add2F32(e.s, st.ws_mid_bf16, layer.lora.w2.?.b, d_out, dst, m, d);
+        } else if (layer.weights.edit) |ed| {
+            try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, d_out, d, dst, d, d, m, true);
+        } else {
+            try e.ops.addF32(e.s, dst, d_out, m * d);
+        }
+    }
+
+    /// Serial prefill and decode keep the same work, order and tiling as before.
+    pub fn applySharedExpert(st: *const State, e: *const prompt.Engine, ch: *const prompt.Chunk, lay: weights.Layer, li: usize, x: u64, pm: u64, rows: usize, is_decode: bool) !void {
+        _ = ch;
+        if (rows > st.ch_cap) return error.ChunkTooLong;
+        const d = e.c.hidden;
+        const layer = try st.sharedLayer(li, lay, d);
         var r0: usize = 0;
         while (r0 < rows) : (r0 += tile_rows) {
             const m = @min(tile_rows, rows - r0);
-            const xp = x + r0 * d * 2;
-            const dst = pm + r0 * d * 4;
-            const gu = [_]exl3_linear.Call{
-                .{ .layer = sh.w1, .x = xp, .ldx = @intCast(d), .x_dtype = .bf16, .xh = st.sh_xh, .y = st.sh_g, .ldy = @intCast(inter), .y_dtype = .bf16, .counters = st.sh_counters[0] },
-                .{ .layer = sh.w3, .x = xp, .ldx = @intCast(d), .x_dtype = .bf16, .xh = st.sh_xh + m * @as(usize, sh.w1.k) * 2, .y = st.sh_u, .ldy = @intCast(inter), .y_dtype = .bf16, .counters = st.sh_counters[1] },
-            };
-            try exl3_linear.rotMany(e.lin, e.s, &gu, m, false);
-            try exl3_linear.glinear(e.lin, e.s, &gu, m, st.sh_z, false, false);
-            if (!st.cfg.fp32_lora) {
-                const r: usize = ll.w1.?.rank;
-                try e.blas.gemmBf16NN(xp, d, ll.w1_w3_a, 2 * r, st.ws_mid_bf16, 2 * r, m, 2 * r, d, 1.0, 0.0);
-                try e.blas.gemmBf16StridedBatched(st.ws_mid_bf16, 2 * r, r, ll.w1_w3_b, inter, r * inter, st.sh_g, inter, tile_rows * inter, m, inter, r, 2, 1.0, 1.0);
-            } else {
-                try st.applyLoraBf16(e, xp, d, st.sh_g, inter, ll.w1.?, m);
-                try st.applyLoraBf16(e, xp, d, st.sh_u, inter, ll.w3.?, m);
-            }
-            try e.ops.swigluLimit(e.s, st.sh_g, st.sh_u, st.sh_act, m * inter, e.c.swiglu_limit);
-            if (sh.w2.dense != 0) {
-                if (is_decode) {
-                    try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, sh.w2, st.sh_act, inter, d_out, d, m, false);
-                } else {
-                    try dense.gemm(e.blas, sh.w2, st.sh_act, inter, d_out, d, m, false);
-                }
-            } else {
-                const down = [_]exl3_linear.Call{.{ .layer = sh.w2, .x = st.sh_act, .ldx = @intCast(inter), .x_dtype = .bf16, .xh = st.sh_xh, .y = d_out, .ldy = @intCast(d), .y_dtype = .f32, .counters = st.sh_counters[2] }};
-                try exl3_linear.rotMany(e.lin, e.s, &down, m, false);
-                try exl3_linear.glinear(e.lin, e.s, &down, m, st.sh_z, false, false);
-            }
-            const p = ll.w2.?;
-            if (sh.edit == null and !st.cfg.fp32_lora and p.rank == 16) {
-                try e.blas.gemmBf16NN(st.sh_act, inter, p.a, 16, st.ws_mid_bf16, 16, m, 16, inter, 1.0, 0.0);
-                try e.ops.loraR16Add2F32(e.s, st.ws_mid_bf16, p.b, d_out, dst, m, d);
-            } else {
-                try st.applyLoraF32Accum(e, st.sh_act, inter, d_out, p, m);
-                if (sh.edit) |ed| {
-                    try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, d_out, d, dst, d, d, m, true);
-                } else {
-                    try e.ops.addF32(e.s, dst, d_out, m * d);
-                }
-            }
+            try st.prepareSharedTile(e, layer, x + r0 * d * 2, m, is_decode);
+            try st.accumulateSharedTile(e, layer, pm + r0 * d * 4, m);
         }
     }
 };

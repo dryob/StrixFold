@@ -30,6 +30,7 @@ const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
 const loop_mod = @import("loop.zig");
+const Blas = @import("blas.zig").Blas;
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -62,6 +63,44 @@ const SharedSide = struct {
         side.unjoined = false;
     }
 };
+
+/// Own handle/workspace for LoRA shared. It never changes the main handle's stream or scratch.
+const LoopSharedSide = struct {
+    side: SharedSide,
+    blas: Blas,
+    wait_ns: u64,
+
+    fn init(e: *const Engine, arena: *prompt.Arena, wait_ns: u64) !LoopSharedSide {
+        var side = try SharedSide.init(e);
+        errdefer {
+            side.join.deinit();
+            side.fork.deinit();
+            side.stream.deinit();
+        }
+        const workspace = try arena.take(Blas.workspace_bytes);
+        return .{ .side = side, .blas = try Blas.open(side.stream, workspace), .wait_ns = wait_ns };
+    }
+
+    fn drain(l: *LoopSharedSide) !void {
+        if (!l.side.unjoined) return;
+        l.side.stream.synchronizeFor(l.wait_ns) catch |err| {
+            std.log.err("dsv41: Loop shared stream did not drain ({t}); retaining live resources", .{err});
+            return error.GpuContextFailed;
+        };
+        l.side.unjoined = false;
+    }
+
+    fn deinit(l: *LoopSharedSide) void {
+        l.blas.close();
+        l.side.join.deinit();
+        l.side.fork.deinit();
+        l.side.stream.deinit();
+    }
+};
+
+fn loopSharedEnabled(value: ?[]const u8, dual_ou: bool, fp32: bool) bool {
+    return dual_ou and !fp32 and std.mem.eql(u8, value orelse "", "1");
+}
 
 /// kernels.ROUND_ROWS (TF_DS_ROUND_ROWS unset: TF_DS_DECODE_ROWS, 16): a round's rows at most.
 pub const max_rows = 48; // the most rows any round-row setting (Engine.round_rows) gives a round
@@ -241,6 +280,7 @@ pub const Round = struct {
     sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [R, D]; zero when no block is edited)
     shared_overlap: bool = false,
     shared_side: ?SharedSide = null,
+    loop_shared_side: ?LoopSharedSide = null,
     // this round leaves the shared expert out (skip_file; its sum is then not the model's): bit 0 in the blocks that
     // hold it in the table, bit 1 in the blocks that have it apart (Layer.shared)
     skip_shared: u8 = 0,
@@ -396,6 +436,7 @@ pub const Round = struct {
         rd.sh_y = 0;
         rd.shared_overlap = false;
         rd.shared_side = null;
+        rd.loop_shared_side = null;
         for (w.layers) |lay| {
             const sh = lay.shared orelse continue;
             rd.pick_r = try a.take(R * (e.slots() - 1) * 4);
@@ -518,6 +559,24 @@ pub const Round = struct {
 
     pub fn drainSharedSide(rd: *Round) !void {
         if (rd.shared_side) |*side| try side.drainUnjoined();
+    }
+
+    pub fn enableLoopShared(rd: *Round, e: *const Engine, a: *prompt.Arena, dual_ou: bool, port: u16) !void {
+        if (comptime gpu.backend != .hip) return;
+        const lp = e.loop orelse return;
+        const value = if (std.c.getenv("TF_DS_LOOP_SHARED_OVERLAP")) |v| std.mem.span(v) else null;
+        if (!loopSharedEnabled(value, dual_ou and e.world == 2, lp.cfg.fp32_lora)) return;
+        const settings = try @import("tcp_coll.zig").settingsFromEnv(port);
+        rd.loop_shared_side = try LoopSharedSide.init(e, a, settings.gpu_wait_ns);
+    }
+
+    pub fn drainLoopShared(rd: *Round) !void {
+        if (rd.loop_shared_side) |*l| try l.drain();
+    }
+
+    pub fn dropLoopShared(rd: *Round) void {
+        if (rd.loop_shared_side) |*l| l.deinit();
+        rd.loop_shared_side = null;
     }
 
     /// The paced L2 prefetch, as the served build's trace shows it: three launches a layer on a stream of its own, each
@@ -941,6 +1000,111 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, shared[0], shared[1], shared[2] }, prefetch_budget / 2);
 }
 
+fn routedLoop(e: *const Engine, rd: *Round, ch: *const Chunk, lay: weights.Layer) !void {
+    try e.ops.dropSlot(e.s, rd.pick, rd.mw, rd.r, e.slots(), e.c.top_k);
+    try exl3_experts.decodeWithSweepOpt(e.ex, e.s, lay.experts, ch.xsd, rd.x, e.c.hidden, rd.pick, rd.mw, rd.moeOut(e), rd.r, e.c.swiglu_limit, e.decode_sweep, false);
+}
+
+const LoopSharedWork = struct {
+    lp: *const loop_mod.State,
+    side_engine: *const Engine,
+    main: *const Engine,
+    layer: loop_mod.State.SharedLayer,
+    rd: *Round,
+    ch: *const Chunk,
+    lay: weights.Layer,
+
+    fn prepare(w: @This()) !void {
+        try w.lp.prepareSharedTile(w.side_engine, w.layer, w.rd.x, w.rd.r, true);
+    }
+    fn routed(w: @This()) !void {
+        try routedLoop(w.main, w.rd, w.ch, w.lay);
+    }
+    fn accumulate(w: @This()) !void {
+        try w.lp.accumulateSharedTile(w.main, w.layer, w.rd.moeOut(w.main), w.rd.r);
+    }
+};
+
+// Once the fork wait is queued, an eager failure requires a bounded drain before any reuse. Capture failures
+// rejoin if possible so the caller can discard the graph; never host-wait on a capturing stream.
+fn enqueueLoopShared(side: anytype, main: anytype, captured: bool, work: anytype) !void {
+    try side.fork.record(main);
+    if (!captured) side.unjoined = true;
+    try side.stream.wait(side.fork);
+    var joined = false;
+    errdefer if (captured and !joined) side.joinMain(main) catch |err| {
+        std.log.warn("dsv41: Loop shared capture cleanup failed ({t})", .{err});
+    };
+    try work.prepare();
+    try work.routed();
+    try side.joinMain(main);
+    joined = true;
+    try work.accumulate();
+}
+
+test "Loop shared overlap joins before its only routed-output write" {
+    const Step = enum { fork, wait, prepare, routed, join, accumulate };
+    const Trace = struct {
+        steps: [6]Step = undefined,
+        len: usize = 0,
+        fail: ?Step = null,
+        fn step(t: *@This(), s: Step) !void {
+            t.steps[t.len] = s;
+            t.len += 1;
+            if (t.fail == s) return error.SubmissionFailed;
+        }
+    };
+    const Fake = struct {
+        const Queue = struct {
+            t: *Trace,
+            fn record(q: @This(), _: void) !void {
+                try q.t.step(.fork);
+            }
+            fn wait(q: @This(), _: @This()) !void {
+                try q.t.step(.wait);
+            }
+        };
+        const Side = struct {
+            fork: Queue,
+            stream: Queue,
+            unjoined: bool = false,
+            fn joinMain(x: *@This(), _: void) !void {
+                try x.stream.t.step(.join);
+                x.unjoined = false;
+            }
+        };
+        t: *Trace,
+        fn prepare(f: @This()) !void {
+            try f.t.step(.prepare);
+        }
+        fn routed(f: @This()) !void {
+            try f.t.step(.routed);
+        }
+        fn accumulate(f: @This()) !void {
+            try f.t.step(.accumulate);
+        }
+    };
+    for ([_]struct { captured: bool, fail: ?Step, remain: bool, expected: []const Step }{
+        .{ .captured = false, .fail = null, .remain = false, .expected = &.{ .fork, .wait, .prepare, .routed, .join, .accumulate } },
+        .{ .captured = true, .fail = null, .remain = false, .expected = &.{ .fork, .wait, .prepare, .routed, .join, .accumulate } },
+        .{ .captured = false, .fail = .routed, .remain = true, .expected = &.{ .fork, .wait, .prepare, .routed } },
+        .{ .captured = true, .fail = .routed, .remain = false, .expected = &.{ .fork, .wait, .prepare, .routed, .join } },
+        .{ .captured = true, .fail = .accumulate, .remain = false, .expected = &.{ .fork, .wait, .prepare, .routed, .join, .accumulate } },
+    }) |case| {
+        var trace: Trace = .{ .fail = case.fail };
+        var side: Fake.Side = .{ .fork = .{ .t = &trace }, .stream = .{ .t = &trace } };
+        const result = enqueueLoopShared(&side, {}, case.captured, Fake{ .t = &trace });
+        if (case.fail != null) try std.testing.expectError(error.SubmissionFailed, result) else try result;
+        try std.testing.expectEqualSlices(Step, case.expected, trace.steps[0..trace.len]);
+        try std.testing.expectEqual(case.remain, side.unjoined);
+    }
+    try std.testing.expect(loopSharedEnabled("1", true, false));
+    try std.testing.expect(!loopSharedEnabled(null, true, false));
+    try std.testing.expect(!loopSharedEnabled("0", true, false));
+    try std.testing.expect(!loopSharedEnabled("1", true, true));
+    try std.testing.expect(!loopSharedEnabled("1", false, false));
+}
+
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
 /// (rowmm_gate), the routing with the shared expert in every row's last slot, the routed experts' decode path.
 fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize, captured: bool, lora: ?*const loop_mod.State) !void {
@@ -961,9 +1125,20 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize
     if (lora) |lp| {
         // Applies in both layouts: when shared is in the table, don't execute it; when it is already separate,
         // mark the out-of-table slot absent so the decode epilogue won't read its old y. Add the adapted expert once.
-        try e.ops.dropSlot(e.s, rd.pick, rd.mw, R, sl, c.top_k);
-        try exl3_experts.decodeWithSweepOpt(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep, false);
-        try lp.applySharedExpert(e, ch, lay, li, rd.x, rd.moeOut(e), R, true);
+        const overlap = if (!e.base_view and R <= loop_mod.tile_rows) if (rd.loop_shared_side) |*l| l else null else null;
+        if (overlap) |l| {
+            const layer = try lp.sharedLayer(li, lay, c.hidden);
+            var se = e.*;
+            se.s = l.side.stream;
+            se.t.stream = l.side.stream;
+            se.t.pdl = false;
+            se.blas = &l.blas;
+            const work = LoopSharedWork{ .lp = lp, .side_engine = &se, .main = e, .layer = layer, .rd = rd, .ch = ch, .lay = lay };
+            try enqueueLoopShared(&l.side, e.s, captured, work);
+        } else {
+            try routedLoop(e, rd, ch, lay);
+            try lp.applySharedExpert(e, ch, lay, li, rd.x, rd.moeOut(e), R, true);
+        }
     } else if (in_table and skip) {
         // the shared expert is the table's last entry: the routed slots alone through the table (its slot dropped)
         if (two2d(e) != null or rd.pick_r == 0) return error.NotPortedYet;
@@ -1277,6 +1452,13 @@ fn stretchLoop(e: *const Engine, rd: *const Round, li: usize, end: usize) ?*cons
 
 /// Run each layer and extend the prompt caches; write taps and full logits, merged IDs, or both in check mode.
 pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, context_cap: usize, probe: ?Probe, graphs: ?*Graphs) !void {
+    forwardImpl(e, rd, ch, cs, rings, eh, seq, rows, context_cap, probe, graphs) catch |err| {
+        try rd.drainLoopShared();
+        return err;
+    };
+}
+
+fn forwardImpl(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, eh: ?*prompt.EngramHost, seq: []const i32, rows: Rows, context_cap: usize, probe: ?Probe, graphs: ?*Graphs) !void {
     const w = e.w;
     const R = rows.ids.len;
     if (R == 0 or R > e.round_rows or rows.pos.len != R) return error.BadRound;
@@ -1302,6 +1484,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.kk = 0;
     // TF_DS_R9700_PROBE (a measurement): this rank leaves the shared expert out of the round while the file exists
     rd.skip_shared = if (force_skip or e.sharedOffload()) 3 else if (e.base_view) 0 else skipMode(); // (Tier S: no rank runs the shared expert in a round)
+    try rd.drainLoopShared();
     try rd.drainSharedSide(); // also refuses reuse if an earlier error left the side stream unjoined
     if (rd.shared_overlap and rd.skip_shared & 2 == 0 and rd.shared_side == null) rd.shared_side = try SharedSide.init(e);
     errdefer rd.drainSharedSide() catch |err| {
