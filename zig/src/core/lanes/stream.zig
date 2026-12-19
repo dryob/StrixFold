@@ -233,6 +233,11 @@ pub const Stream = struct {
     loop_guard: bool,
     loop_policy: LoopPolicy = .always,
     loop_period: ?u32 = null,
+    exact_checks: usize = 0,
+    exact_hits: usize = 0,
+    novelty_checks: usize = 0,
+    novelty_hits: usize = 0,
+    forced_closes: usize = 0,
     loop_novelty_pct: ?f64 = null,
     novelty: ?NoveltyState = null,
     chunks: []const u32,
@@ -394,6 +399,7 @@ pub const Stream = struct {
         s.think_open = false;
         s.force.clearRetainingCapacity();
         try s.force.appendSlice(gpa, s.think_close[1..]);
+        s.forced_closes += 1;
         return s.think_close[0];
     }
 
@@ -421,6 +427,7 @@ pub const Stream = struct {
 
     fn checkNovelty(s: *Stream, gpa: Allocator) !bool {
         const novelty = if (s.novelty) |*n| n else return false;
+        s.novelty_checks += 1;
         s.loop_novelty_pct = try novelty.advance(gpa, s.emitted());
         return s.loop_novelty_pct != null;
     }
@@ -435,12 +442,14 @@ pub const Stream = struct {
             landed += 1;
             if (@as(i64, t) == s.think_end) s.think_open = false;
             const guarding = s.guardsThinking();
+            if (guarding) s.exact_checks += 1;
             const period = if (guarding) detectLoop(s.emitted()) else null;
             if (s.isEos(t) or s.stopped()) {
                 s.finished = true;
                 s.reason = .stop;
             } else if (period != null or (guarding and try s.checkNovelty(gpa))) {
                 s.loop_period = period;
+                if (period != null) s.exact_hits += 1 else s.novelty_hits += 1;
                 if (s.emitted().len >= s.max_new) {
                     s.finished = true;
                     s.reason = .length;
@@ -451,6 +460,7 @@ pub const Stream = struct {
                     s.think_open = false;
                     s.force.clearRetainingCapacity();
                     try s.force.appendSlice(gpa, s.think_close);
+                    s.forced_closes += 1;
                 }
                 if (s.loop_novelty_pct) |pct| std.log.info("think guard stream={s} loop=novelty:{d:.2}%", .{ s.id, pct });
                 break;

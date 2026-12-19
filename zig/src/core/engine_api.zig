@@ -68,6 +68,9 @@ pub const Request = struct {
     think_budget: u32 = 0,
     think_close: []const u32 = &.{},
     think_end: ?u32 = null,
+    /// Observes thinking without enabling guard or a thinking budget.
+    observe_thinking: bool = false,
+    observe_think_end: ?u32 = null,
     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
     tools_json: []const u8 = "",
     /// Set only when ``Info`` says the engine enforces it.

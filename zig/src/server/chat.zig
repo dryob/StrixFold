@@ -261,6 +261,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .prompt = rendered.ids,
         .images = rendered.images,
         .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
+        .observe_thinking = thinking,
+        .observe_think_end = if (thinking) srv.text.tokenId(srv.markers.close) else null,
         .sampling = sampling,
         .eos = if (stops_opt.ignore_eos) &.{} else srv.eos,
         .drafts = drafts,
