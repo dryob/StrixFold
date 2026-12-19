@@ -45,6 +45,12 @@ pub const Structure = lanes.grammar.Structure;
 /// Structured output's compiler and machine, for the server's checks before any header (lanes/grammar).
 pub const grammar = lanes.grammar;
 
+/// Correlates an isolated diagnostic record with a native HTTP reply.
+pub const TerminalLink = struct {
+    reply_id: []const u8, // server-generated opaque Chat or Completions ID
+    probe: ?[]const u8 = null, // optional 32-lowercase-hex client probe; valid for the Request's lifetime
+};
+
 /// A reply to decode. The request and every slice in it stay valid until its ``finished`` event.
 pub const Request = struct {
     prompt: []const u32,
@@ -71,6 +77,7 @@ pub const Request = struct {
     /// Observes thinking without enabling guard or a thinking budget.
     observe_thinking: bool = false,
     observe_think_end: ?u32 = null,
+    terminal_link: ?TerminalLink = null,
     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
     tools_json: []const u8 = "",
     /// Set only when ``Info`` says the engine enforces it.

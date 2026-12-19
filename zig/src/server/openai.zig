@@ -49,7 +49,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator, is_chat: bool) void {
         return routes.sendValue(conn, a, cx.status(), wrapError(a, err) catch return);
     };
     var client: ClientOut = .{ .conn = conn, .a = a };
-    run(srv, a, client.out(), .{ .conn = conn }, is_chat, body);
+    run(srv, a, client.out(), .{ .conn = conn, .direct_http = true }, is_chat, body);
 }
 
 /// A chat reply written straight to the client.
@@ -85,6 +85,7 @@ const ClientOut = struct {
 /// Whether the client has gone, read between rounds (Python's socket_cancellation).
 pub const Gone = struct {
     conn: *Conn,
+    direct_http: bool = false,
     pub fn check(g: Gone) bool {
         return g.conn.peerGone();
     }
@@ -235,8 +236,19 @@ pub fn run(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw:
         return;
     };
     p.input.id = id;
+    if (gone.direct_http) p.input.terminal_link = .{ .reply_id = id, .probe = terminalProbe(gone.conn) };
     var r: Run = .{ .srv = srv, .a = a, .out = out, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds() };
     if (p.stream) r.stream(gone, field) else r.whole(gone, field);
+}
+
+const terminal_probe_header = "x-tf-diagnostic-id";
+
+fn terminalProbe(conn: *const Conn) ?[]const u8 {
+    if (conn.headerCount(terminal_probe_header) != 1) return null;
+    const probe = conn.header(terminal_probe_header).?;
+    if (probe.len != 32) return null;
+    for (probe) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return null;
+    return probe;
 }
 
 /// Why a request got an error reply, logged before it: its access line shows only the status.

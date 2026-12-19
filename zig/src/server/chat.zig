@@ -33,6 +33,7 @@ pub const Input = struct {
     fields: Value,
     /// The reply's id as its client gets it, so the server's lines for the request carry the same id.
     id: []const u8 = "",
+    terminal_link: ?api.TerminalLink = null,
     /// ``return_token_ids``: the generated ids in the reply's tensorfold block (the Python server's token_ids).
     token_ids: bool = false,
     /// The image parts' bytes in prompt order (their placeholders in the messages' text), for an engine with vision.
@@ -261,6 +262,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .prompt = rendered.ids,
         .images = rendered.images,
         .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
+        .terminal_link = input.terminal_link,
         .observe_thinking = thinking,
         .observe_think_end = if (thinking) srv.text.tokenId(srv.markers.close) else null,
         .sampling = sampling,
