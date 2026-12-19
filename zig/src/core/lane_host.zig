@@ -65,9 +65,10 @@ pub const LaneHost = struct {
     passes: u64 = 0, // prompt passes that paused so far: a cut-in refused behind one waits until another (filling) began
     arrivals: u64 = 0, // requests submitted so far (the lock held): a job's place among its queue class
 
-    /// One numeric/enum-only record. The ID is an arrival ordinal, local to this process.
+    /// One record of counts and opaque IDs. The sequence is local to this process.
     pub const Terminal = struct {
         seq: u64,
+        link: ?api.TerminalLink,
         phase: enum { queued, prefill, decode },
         reason: Reason,
         limit: u32,
@@ -83,8 +84,9 @@ pub const LaneHost = struct {
         forced_closes: usize = 0,
 
         pub fn log(c: Terminal) void {
-            std.log.scoped(.ds41_terminal).info("seq={d} phase={s} reason={s} limit={d} generated={d} thinking={s} reasoning={?d} guard={} novelty={} exact_checks={d} exact_hits={d} novelty_checks={d} novelty_hits={d} forced_closes={d}", .{
-                c.seq, @tagName(c.phase), @tagName(c.reason), c.limit, c.generated, @tagName(c.thinking), c.reasoning,
+            std.log.scoped(.ds41_terminal).info("seq={d} reply_id={s} probe={s} phase={s} reason={s} limit={d} generated={d} thinking={s} reasoning={?d} guard={} novelty={} exact_checks={d} exact_hits={d} novelty_checks={d} novelty_hits={d} forced_closes={d}", .{
+                c.seq, if (c.link) |link| link.reply_id else "-", if (c.link) |link| link.probe orelse "-" else "-",
+                @tagName(c.phase), @tagName(c.reason), c.limit, c.generated, @tagName(c.thinking), c.reasoning,
                 c.guard, c.novelty, c.exact_checks, c.exact_hits, c.novelty_checks, c.novelty_hits, c.forced_closes,
             });
         }
@@ -418,6 +420,7 @@ pub const LaneHost = struct {
         const end = if (marker) |t| std.mem.indexOfScalar(u32, ids, t) else null;
         var out: Terminal = .{
             .seq = job.arrival,
+            .link = job.request.terminal_link,
             .phase = if (!job.started) .queued else if (job.prefilled != null or ids.len > 0) .decode else .prefill,
             .reason = reason,
             .limit = job.request.max_tokens,
