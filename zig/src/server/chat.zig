@@ -202,13 +202,20 @@ pub const Prepared = struct {
 };
 
 /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
+/// Requested or default generation budget, subject to the loaded model's hard ceiling.
+/// Context admission still runs on the rendered prompt in prepare().
+pub fn outputBudget(srv: *const Server, input: Input) i64 {
+    const wanted = if (input.max_tokens) |m| (if (m != 0) m else srv.config.default_max_tokens) else srv.config.default_max_tokens;
+    return if (srv.config.output_token_cap) |cap| @min(wanted, cap) else wanted;
+}
+
 pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepared {
     const a = cx.a;
     const io = srv.io;
     const received = nowNs(io);
     const f = input.fields;
     const stops_opt = try fields_mod.stopOptions(cx, f);
-    var limit: i64 = @max(1, if (input.max_tokens) |m| (if (m != 0) m else srv.config.default_max_tokens) else srv.config.default_max_tokens);
+    var limit: i64 = @max(1, outputBudget(srv, input));
     const priority = f.get("priority");
     const background = prompt_mod.isTitle(input.messages, input.tools.len > 0) or
         (priority != null and priority.? == .string and std.mem.eql(u8, priority.?.string, "background"));
@@ -233,7 +240,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     if (window > 0) {
         const room = window - n;
         if (room < 1) return cx.fail(.context_length, "{s} {d} tokens{s}, but the rendered prompt has {d} tokens and leaves no room for a reply, which exceeds the context window. Compact or shorten the conversation.", .{ errors.context_limit, window, if (srv.info.context_fitted) ", the most this server's memory budget fits" else "", n });
-        if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
+        const explicit = if (input.max_tokens) |m| m != 0 or srv.config.output_token_cap == null else false;
+        if (explicit and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
         limit = @min(limit, room);
     }
     const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, &scx, input.messages, input.tools, rendered.ids, thinking, effort);
