@@ -138,7 +138,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .served_name = s.served,
         .model_ids = ids.items,
         .default_max_tokens = args.max_tokens,
-        .output_token_cap = if (std.mem.eql(u8, s.model_type, "deepseek_v41")) 65565 else null,
+        .output_token_cap = if (std.mem.eql(u8, s.model_type, "deepseek_v41")) 65536 else null,
         .max_images = args.vision_max_images,
         .image_memo = args.vision_image_memo,
         .enable_thinking = args.thinking,
