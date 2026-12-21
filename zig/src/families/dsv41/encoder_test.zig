@@ -208,6 +208,23 @@ test "a request over the image row cap fails at once, its pictures never encoded
     try std.testing.expectEqual(@as(u32, 0), fake.encodes.load(.acquire));
 }
 
+test "images covered by the resumed prefix do not count against the image row cap" {
+    const gpa = std.testing.allocator;
+    var fake: Fake = .{};
+    var e = Encoder.init(gpa, io, fake.tower(), 4);
+    try e.start();
+    defer e.stop();
+    var woken: Woken = .{};
+    const a = [_]Image{ .{ .at = 0, .tokens = 3, .bytes = &.{ 3, 1 } }, .{ .at = 4, .tokens = 2, .bytes = &.{ 2, 2 } } };
+    try e.submit(&a, 3, woken.wake());
+    while (!e.ready(&a)) sleepMs(1);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), try e.take(&a, 1, gpa, &out));
+    e.forget(&a);
+    try std.testing.expectEqual(@as(u32, 1), fake.encodes.load(.acquire));
+}
+
 const four = [_]Image{ .{ .at = 0, .tokens = 1, .bytes = &.{ 1, 1 } }, .{ .at = 2, .tokens = 1, .bytes = &.{ 1, 2 } }, .{ .at = 4, .tokens = 1, .bytes = &.{ 1, 3 } }, .{ .at = 6, .tokens = 1, .bytes = &.{ 1, 4 } } };
 
 test "a request of four pictures forgotten during its first stops before the second" {
