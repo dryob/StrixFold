@@ -160,7 +160,9 @@ pub const Encoder = struct {
         j.pics = try e.gpa.alloc(Pic, images.len);
         @memset(j.pics, .{});
         var rows: usize = 0;
-        for (images) |img| rows += img.tokens;
+        for (images) |img| if (@as(usize, img.at) + img.tokens > from) {
+            rows += img.tokens;
+        };
         if (rows > e.cap) {
             j.state = .done;
             j.err = error.TooManyImageRows;
