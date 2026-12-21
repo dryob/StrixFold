@@ -46,8 +46,15 @@ pub const image_piece = 32 << 10;
 
 /// A request's image span rows, all its pictures together.
 pub fn spanRows(images: []const lanes.stream.Image) usize {
+    return spanRowsPast(images, 0);
+}
+
+/// A request's image span rows past a resumed prefix (`start`: 0 when fresh).
+pub fn spanRowsPast(images: []const lanes.stream.Image, start: usize) usize {
     var n: usize = 0;
-    for (images) |img| n += img.tokens;
+    for (images) |img| if (fill_spans.pastResume(img.at, img.tokens, start)) {
+        n += img.tokens;
+    };
     return n;
 }
 
@@ -65,6 +72,8 @@ test "a request's image rows are capped at the rows both HIP ranks reserved" {
     try std.testing.expect(!imageRowsFit(4096, spanRows(&over)));
     try std.testing.expect(imageRowsFit(32768, 32768) and !imageRowsFit(32768, 32769));
     try std.testing.expect(imageRowsFit(null, spanRows(&over)) and imageRowsFit(null, 1 << 20));
+    try std.testing.expectEqual(@as(usize, 2049), spanRowsPast(&over, 2048));
+    try std.testing.expect(imageRowsFit(4096, spanRowsPast(&over, 2048)));
 }
 
 /// Empties rank 1's host copy of a prompt's image rows: kept up to `keep` bytes (the default cap's), freed past it.
@@ -1008,7 +1017,6 @@ pub const Lanes = struct {
         if (len == 0) return error.EmptyPrompt;
         // one stream's context (its extent goes anywhere in the pool by placement)
         if (len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return error.PromptTooLong;
-        if (!imageRowsFit(m.imageRowsCap(), spanRows(s.images))) return error.TooManyImageRows;
         const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
         if (self.streams.fetchRemove(s)) |old| {
             self.used[old.value.slot] = false;
@@ -1082,6 +1090,8 @@ pub const Lanes = struct {
             };
         }
         kept = placed.kept;
+        const resume_at: usize = if (kept) |sn| sn.at else if (disk_k > 0) @as(usize, disk_k) * model.chunk_rows else 0;
+        if (!imageRowsFit(m.imageRowsCap(), spanRowsPast(s.images, resume_at))) return error.TooManyImageRows;
         if (self.peer != null) {
             var rb: [192]u8 = undefined;
             const detail: []const u8 = (if (kept) |sn| (if (moved)
@@ -1151,6 +1161,7 @@ pub const Lanes = struct {
             try fill_spans.rowSpans(gpa, s.images, start, &spans);
             var need: usize = 0;
             for (spans.items) |sp| need += sp.len;
+            if (!imageRowsFit(m.imageRowsCap(), need)) return error.TooManyImageRows;
             try rows.ensureTotalCapacityPrecise(gpa, need * row_bytes); // the pass's rows exactly, no doubling
             for (s.images, 0..) |img, k| {
                 if (!fill_spans.pastResume(img.at, img.tokens, start)) continue;
