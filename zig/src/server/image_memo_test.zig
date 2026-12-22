@@ -148,7 +148,7 @@ test "memo on: a repeated picture is prepared once, its span carries the source,
     try std.testing.expectEqual(@as(usize, 2), r.srv.memo.?.count(std.testing.io));
 }
 
-test "memo on: the limits take the memo's tokens and pixels, and refuse at the picture that crosses them" {
+test "memo on: max_pixels uses the memo's pixels, while image token count is left to the engine" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -164,18 +164,19 @@ test "memo on: the limits take the memo's tokens and pixels, and refuse at the p
     const got = try ask(&r, a, &cx, &.{ "two", "one" });
     try std.testing.expectEqual(@as(u32, 3), got.images[0].tokens);
     try std.testing.expectEqual(@as(usize, 2), fake.prepares);
-    // three remembered pictures: 300 pixels pass 250 at the third (the pixel limit is checked first)
+    // three remembered pictures: 300 pixels pass 250 at the third
     try std.testing.expectError(error.Refused, ask(&r, a, &cx, &.{ "one", "two", "one" }));
     try std.testing.expect(std.mem.indexOf(u8, cx.message, "300 pixels by image 3 of 3") != null);
     try std.testing.expectEqual(@as(usize, 2), fake.prepares);
-    // tokens: 3 + 3 + 3 = 9 pass 7 at the third when pixels allow it
+    // tokens: 3 + 3 + 3 = 9 passes max_tokens = 7 in placeSpans so the engine can apply prefix resume first
     var roomy: Fake = .{ .tokens = 3, .pixels = 100, .max_tokens = 7 };
     var r2 = try Rigged.start(a, &roomy, 8);
     defer r2.stop();
     _ = try ask(&r2, a, &cx, &.{"one"});
     roomy.tokens = 1;
-    try std.testing.expectError(error.Refused, ask(&r2, a, &cx, &.{ "one", "one", "one" }));
-    try std.testing.expect(std.mem.indexOf(u8, cx.message, "9 image tokens by image 3 of 3") != null);
+    const over = try ask(&r2, a, &cx, &.{ "one", "one", "one" });
+    try std.testing.expectEqual(@as(usize, 3), over.images.len);
+    try std.testing.expectEqual(@as(u32, 3), over.images[2].tokens);
     try std.testing.expectEqual(@as(usize, 1), roomy.prepares);
 }
 
