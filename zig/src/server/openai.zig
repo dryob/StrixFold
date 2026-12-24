@@ -136,6 +136,11 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     try fields.probabilityOptions(cx, body);
     if (srv.config.request_log) |path| request_log.append(cx.a, path, body);
     var input: chat.Input = .{ .fields = undefined };
+    const named = replyModel(srv, body);
+    if (srv.info.base_model) |base_model| {
+        // The served name and all legacy aliases keep their OU behavior.
+        input.edited = !std.mem.eql(u8, named, base_model);
+    }
     // an engine with vision takes image parts: their placeholders in the text, their bytes in input.images
     var images: messages.Images = .{ .placeholder = if (srv.info.vision) |v| v.placeholder else "", .max = srv.config.max_images };
     const take: ?*messages.Images = if (srv.info.vision != null) &images else null;
@@ -179,7 +184,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
         .stream = if (body.get("stream")) |s| s.truthy() else false,
         .separate_usage = options != null and options.? == .object and json.truthyField(options.?, "include_usage"),
         .policy = policy,
-        .named = replyModel(srv, body),
+        .named = named,
     };
 }
 

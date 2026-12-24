@@ -98,7 +98,7 @@ pub const Engine = struct {
 
     /// A declined pair leaves both untouched. Once prefilled, each stream enters independently (including cancellation).
     pub fn fillPair(e: *Engine, a: *Stream, b: *Stream) !?[2]?anyerror {
-        if (a.isCancelled() or b.isCancelled()) return null;
+        if (a.edited != b.edited or a.isCancelled() or b.isCancelled()) return null;
         if (e.cfg.recurrent_loop and a.wantsLoop() != b.wantsLoop()) return null;
         _ = e.arena.reset(.retain_capacity);
         for ([_]*Stream{ a, b }) |s| try trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) });

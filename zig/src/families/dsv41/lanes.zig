@@ -783,7 +783,7 @@ fn pathKey(key: []const u32, spans: []const image_key.KeySpan) u64 {
 
 /// The ids a stream's kept states are keyed by: its prompt's, or with images the host's key (null: none made).
 fn keyOf(s: *const lanes.Stream) ?[]const u32 {
-    if (s.images.len == 0) return s.prompt();
+    if (s.images.len == 0 and !s.edited) return s.prompt();
     return if (s.cache_key.len == s.prompt_len and s.cache_spans.len == s.images.len) s.cache_key else null;
 }
 
@@ -1183,6 +1183,8 @@ pub const Lanes = struct {
         const m = self.m;
         const gpa = self.gpa;
         const n = a.prompt_len;
+        if (a.edited != b.edited) return false;
+        if (a.edited and m.base_model == null) return error.MissingEdit;
         // The merged path has only one set of layer views per segment.
         if (m.loop != null and (a.wantsLoop() or b.wantsLoop())) return false;
         if (!m.prompt_batch or n == 0 or n > @min(8, m.cfg.window) or b.prompt_len != n or n * 2 > m.ch.cap or self.held != null) return false;
@@ -1224,13 +1226,14 @@ pub const Lanes = struct {
             if (m.graphs) |*g| l.tel.graphs0 = .{ g.captured, g.replayed, g.eager };
             try self.streams.put(gpa, s, l.*);
             self.used[l.slot] = true;
+            m.slot_edits[l.slot] = s.edited;
             placed += 1;
         }
         if (self.fill != null) try self.setAside(a);
         defer self.unhold();
         if (try self.begin(.fill_merged)) {
             for (both) |l| {
-                try self.wire.int(gpa, u32, @intCast(l.slot));
+                try self.wire.int(gpa, u32, slotWord(l.slot, a.edited));
                 try self.wire.int(gpa, u64, l.base);
                 try self.wire.ids(gpa, self.seqs[l.slot].items);
             }
@@ -1303,6 +1306,7 @@ pub const Lanes = struct {
         const ids = s.prompt();
         const len = ids.len;
         if (len == 0) return error.EmptyPrompt;
+        if (s.edited and m.base_model == null) return error.MissingEdit;
         // one stream's context (its extent goes anywhere in the pool by placement)
         if (len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return error.PromptTooLong;
         if (!imageRowsFit(m.imageRowsCap(), spanRows(s.images))) return error.TooManyImageRows;
@@ -1406,7 +1410,8 @@ pub const Lanes = struct {
             }
         }
         // the pictures (spans, digests): rank 1 keys its disk states as rank 0 does (its sequence holds -1 there)
-        try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{});
+        m.slot_edits[slot] = s.edited;
+        try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{}, s.edited);
         try m.fillBegin(slot, base);
         const replay = len -| m.cfg.window;
         var start: usize = 0;
@@ -1481,10 +1486,10 @@ pub const Lanes = struct {
     }
 
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
-    fn beginPass(self: *Lanes, slot: usize, base: usize, ids: []const i32, spans: []const image_key.KeySpan) !void {
+    fn beginPass(self: *Lanes, slot: usize, base: usize, ids: []const i32, spans: []const image_key.KeySpan, edited: bool) !void {
         const gpa = self.gpa;
         if (try self.begin(.fill_begin)) {
-            try self.wire.int(gpa, u32, @intCast(slot));
+            try self.wire.int(gpa, u32, slotWord(slot, edited));
             try self.wire.int(gpa, u64, base);
             try self.wire.ids(gpa, ids);
             try fill_spans.write(&self.wire, gpa, spans);
@@ -1811,10 +1816,32 @@ pub const Lanes = struct {
     /// Every window as one round at its stream's cache length: the pending token, the held drafts (or the host's), each
     /// row drawn at its keyed position.
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
-        return verify(ptr, windows, out) catch |err| {
+        return verifyVariants(ptr, windows, out) catch |err| {
             ended(err);
             return err;
         };
+    }
+
+    // Keep the scheduler's one logical round, including all pending draft windows.
+    // Verified contains slices into the original output, not owned token buffers.
+    fn verifyVariants(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
+        if (windows.len == 0 or windows.len > max_streams) return error.BadRound;
+        const first = windows[0].stream.edited;
+        for (windows[1..]) |w| {
+            if (w.stream.edited != first) break;
+        } else return verify(ptr, windows, out);
+        var group: [max_streams]be.Window = undefined;
+        var results: [max_streams]be.Verified = undefined;
+        for ([_]bool{ first, !first }) |edited| {
+            var n: usize = 0;
+            for (windows, out) |w, v| {
+                if (w.stream.edited != edited) continue;
+                group[n] = w;
+                results[n] = v;
+                n += 1;
+            }
+            try verify(ptr, group[0..n], results[0..n]);
+        }
     }
 
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
@@ -2632,9 +2659,23 @@ const FollowKey = struct {
     }
 };
 
-/// Rank 1's fill_begin up to the model: the pass's slot, ids and pictures, sf-disk's pass on them unless a cut-in's.
-fn followBegin(gpa: std.mem.Allocator, r: *Reader, seqs: *[max_streams]std.ArrayList(i32), disk: ?*disk_mod.Disk, passes: *const Passes, key: *FollowKey) !struct { slot: usize, base: usize } {
-    const slot: usize = try r.int(u32);
+// Bind the variant once per slot assignment. A legacy peer rejects the high bit
+// as an invalid slot; the dual handshake also differs from single-edit builds.
+const edit_flag: u32 = 1 << 31;
+const SlotVariant = struct { slot: usize, edited: bool };
+
+fn slotWord(slot: usize, edited: bool) u32 {
+    return @as(u32, @intCast(slot)) | if (edited) edit_flag else 0;
+}
+
+fn readSlot(r: *Reader) !SlotVariant {
+    const raw = try r.int(u32);
+    return .{ .slot = raw & ~edit_flag, .edited = raw & edit_flag != 0 };
+}
+
+fn followBegin(gpa: std.mem.Allocator, r: *Reader, seqs: *[max_streams]std.ArrayList(i32), disk: ?*disk_mod.Disk, passes: *const Passes, key: *FollowKey) !struct { slot: usize, base: usize, edited: bool } {
+    const variant = try readSlot(r);
+    const slot = variant.slot;
     const base: usize = @intCast(try r.int(u64));
     if (slot >= max_streams) return error.BadSlot;
     try r.ids(gpa, &seqs[slot]);
@@ -2644,9 +2685,10 @@ fn followBegin(gpa: std.mem.Allocator, r: *Reader, seqs: *[max_streams]std.Array
     try r.end();
     if (!passes.aside) if (disk) |d| {
         try fill_spans.keyIds(gpa, seq, key.spans.items, &key.ids);
+        if (variant.edited) image_key.tagEdit(key.ids.items);
         d.beginPass(std.mem.sliceAsBytes(key.ids.items), key.spans.items);
     };
-    return .{ .slot = slot, .base = base };
+    return .{ .slot = slot, .base = base, .edited = variant.edited };
 }
 
 /// Rank 1's model on a pass's slot, extent and ids (fill_begin, and fill_resume for a pass set aside).
@@ -3095,15 +3137,21 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .fill_begin => {
                 const b = try followBegin(gpa, &r, &seqs, held.disk, &passes, &pictures);
                 slot = b.slot;
+                if (b.edited and m.base_model == null) return error.MissingEdit;
+                m.slot_edits[slot] = b.edited;
                 dropImageRows(gpa, &img_rows, img_keep);
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
             },
             .fill_merged => {
+                var edited = false;
                 var slots: [2]usize = undefined;
                 var bases: [2]usize = undefined;
                 for (&slots, &bases, 0..) |*s, *b, i| {
-                    s.* = try r.int(u32);
+                    const variant = try readSlot(&r);
+                    if (i == 0) edited = variant.edited else if (variant.edited != edited) return error.MixedVariant;
+                    if (edited and m.base_model == null) return error.MissingEdit;
+                    s.* = variant.slot;
                     b.* = std.math.cast(usize, try r.int(u64)) orelse return error.BadFrame;
                     if (s.* >= m.streams or (i == 1 and slots[0] == s.*)) return error.BadSlot;
                     if (b.* % model.chunk_rows != 0 or b.* >= m.pool_cap or (i == 1 and bases[0] == b.*)) return error.BadFrame;
@@ -3114,6 +3162,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     for (ids) |id| if (id < 0 or @as(u32, @intCast(id)) >= m.cfg.vocab or m.cfg.image_token == @as(u32, @intCast(id))) return error.BadFrame;
                 }
                 try r.end();
+                for (slots) |s| m.slot_edits[s] = edited;
                 dropImageRows(gpa, &img_rows, img_keep);
                 slot = slots[0];
                 m.fillMerged(seqs[slots[0]].items, seqs[slots[1]].items, slots[0], bases[0], slots[1], bases[1]) catch |err| {
@@ -4189,6 +4238,9 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.fill_seq = &.{};
     m.loop = null;
     m.fill_slot = 0;
+    m.base_model = null;
+    m.slot_edits = @splat(false);
+    m.base_view = null;
     m.ahead = null;
     m.ahead_planned = false;
     m.eh = null;
@@ -4325,10 +4377,68 @@ const PassDisk = struct {
     }
 };
 
+test "the TP2 fill wire gives both ranks distinct disk chains for the same prompt in each variant" {
+    const gpa = std.testing.allocator;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    var m0: Model = undefined;
+    m0.world = 2;
+    m0.fan = .{};
+    m0.fan.links[0] = .{ .fd = sv[0] };
+    var m1: Model = undefined;
+    var d0: disk_mod.Disk = undefined;
+    var d1: disk_mod.Disk = undefined;
+    var paths: [2][96]u8 = undefined;
+    const root0 = try std.fmt.bufPrintSentinel(&paths[0], "/tmp/tf-variant-chain-{d}-0", .{std.c.getpid()}, 0);
+    const root1 = try std.fmt.bufPrintSentinel(&paths[1], "/tmp/tf-variant-chain-{d}-1", .{std.c.getpid()}, 0);
+    defer PassDisk.rmTree(root0);
+    defer PassDisk.rmTree(root1);
+    try PassDisk.open(&d0, &m0, root0, 0);
+    defer PassDisk.close(&d0);
+    try PassDisk.open(&d1, &m1, root1, 1);
+    defer PassDisk.close(&d1);
+    var ln: Lanes = .{ .gpa = gpa, .m = &m0, .peer = .{ .fd = sv[0] } };
+    defer ln.wire.deinit(gpa);
+    var inbound: [max_streams]std.ArrayList(i32) = @splat(.empty);
+    defer for (&inbound) |*q| q.deinit(gpa);
+    var follow_key: FollowKey = .{};
+    defer follow_key.deinit(gpa);
+    const tokens: [2 * model.chunk_rows]u32 = @splat(42);
+    var receive: [tokens.len * 4 + 128]u8 = undefined;
+    var stock: [2]pd.Key = undefined;
+    for ([_]bool{ false, true, false }, 0..) |edited, step| {
+        const ids = try image_key.keyIds(gpa, &tokens, &.{});
+        defer gpa.free(ids);
+        if (edited) image_key.tagEdit(ids);
+        d0.beginPass(std.mem.sliceAsBytes(ids), &.{});
+        defer d0.endPass();
+        try ln.beginPass(0, 0, @ptrCast(&tokens), &.{}, edited);
+        var r: Reader = .{ .b = try (link.Link{ .fd = sv[1] }).recvSpin(&receive, 0) };
+        try std.testing.expectEqual(@backingInt(Kind.fill_begin), try r.int(u8));
+        try std.testing.expectEqual(@as(u64, @intCast(step)), try r.int(u64));
+        const parsed = try followBegin(gpa, &r, &inbound, &d1, &.{}, &follow_key);
+        defer d1.endPass();
+        try std.testing.expectEqual(edited, parsed.edited);
+        try std.testing.expectEqualSlices(u32, &tokens, @ptrCast(inbound[parsed.slot].items));
+        const chain = d0.chain.items[0..2];
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(chain), std.mem.sliceAsBytes(d1.chain.items));
+        if (step == 0) {
+            @memcpy(&stock, chain);
+        } else if (edited) {
+            for (stock, chain) |a, b| try std.testing.expect(!std.mem.eql(u8, &a, &b));
+        } else {
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&stock), std.mem.sliceAsBytes(chain));
+        }
+    }
+}
+
 /// Rank 0's fill_begin for the prompt in `slot`, as fillStart sends it, and its own model on that pass.
 fn testBegin(ln: *Lanes, slot: usize, base: usize) !void {
     const step = ln.step;
-    try ln.beginPass(slot, base, ln.seqs[slot].items, &.{}); // (a text prompt: no pictures)
+    try ln.beginPass(slot, base, ln.seqs[slot].items, &.{}, false); // (a text prompt: no pictures)
     try std.testing.expectEqual(step + 1, ln.step);
     if (ln.passDisk()) |d| d.beginPass(std.mem.sliceAsBytes(ln.seqs[slot].items), &.{});
     try ln.m.fillBegin(slot, base);

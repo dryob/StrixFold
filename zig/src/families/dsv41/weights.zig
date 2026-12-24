@@ -252,6 +252,7 @@ const Loader = struct {
     src: Source,
     w: *Weights,
     edits: ?*const edit_mod.File = null, // the blocks' edits (load's `edits`)
+    dual: bool = false,
     host: std.ArrayList(u8) = .empty,
     aux: std.ArrayList(u8) = .empty,
     // A layer's expert entries read whole: experts() visits them out of file order, which defeats kernel readahead.
@@ -686,11 +687,14 @@ const Loader = struct {
         if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
         const shared_alone = !L.skip_experts and (dense_w2 or w2_edit != null);
         lay.shared_fused = fuse_shared and w2_edit != null;
+        // The final table entry is the unmodified shared expert. Keep the strips for OU.
+        const dual_shared = L.dual and w2_edit != null;
         lay.no_experts = L.skip_experts;
         lay.experts = if (L.skip_experts)
             try L.expertsLeftOut(p, n_experts, xp, c.hidden)
         else
-            try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone and !lay.shared_fused);
+            try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone and !lay.shared_fused and !dual_shared);
+        if (dual_shared and !lay.shared_fused) lay.experts.count -= 1;
         const loop_shared = !L.skip_experts and i < c.layers and plan.Dense.has(loop_shared_layers, i);
         if (shared_alone or loop_shared) {
             var pb: [256]u8 = undefined;
@@ -727,9 +731,32 @@ const Loader = struct {
 
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order); `edits`: edit.zig's file.
 pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File) !Weights {
+    return loadVariants(gpa, d, src, c, s, dspark, edits, false);
+}
+
+/// The standard layer descriptors borrow every device allocation from the owning OU weights.
+pub fn baseView(a: std.mem.Allocator, edited: *const Weights) !Weights {
+    var base = edited.*;
+    base.layers = try a.dupe(Layer, edited.layers);
+    for (base.layers) |*lay| {
+        lay.wo_b_edit = null;
+        if (lay.shared) |sh| if (sh.edit != null) {
+            if (!lay.shared_fused) lay.experts.count += 1;
+            lay.shared_fused = false;
+            if (plan.Dense.has(loop_shared_layers, lay.idx)) {
+                lay.loop_shared = sh;
+                lay.loop_shared.?.edit = null;
+            }
+            lay.shared = null;
+        };
+    }
+    return base;
+}
+
+pub fn loadVariants(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File, dual: bool) !Weights {
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits, .dual = dual };
     defer L.deinit();
     if (src == .cache) L.pf = prefetch.start(gpa, src.cache.file.handle, src.cache.index);
     if (!(embed_link and s.rank != 0)) w.embed = try L.plain("embed.weight", null);

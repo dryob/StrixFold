@@ -192,6 +192,7 @@ pub const Encode = struct {
 pub const Wake = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque) void };
 
 pub const Spec = struct {
+    edited: bool = false,
     id: []const u8,
     prompt: []const u32,
     max_new: u32,
@@ -217,6 +218,7 @@ pub const Spec = struct {
 };
 
 pub const Stream = struct {
+    edited: bool = false,
     id: []const u8,
     prompt_len: usize,
     max_new: u32,
@@ -299,6 +301,7 @@ pub const Stream = struct {
             .reuse = spec.reuse,
             .images = spec.images,
             .cache_key = spec.cache_key,
+            .edited = spec.edited,
             .cache_spans = spec.cache_spans,
             .structure = spec.structure,
         };

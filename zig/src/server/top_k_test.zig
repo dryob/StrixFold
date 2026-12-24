@@ -58,6 +58,8 @@ const Engine = struct {
     needs_top_k: bool = true,
     submitted: usize = 0,
     sampling: ?api.Sampling = null,
+    base_model: ?[]const u8 = null,
+    edited: bool = false,
 
     fn engine(e: *@This()) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
@@ -65,13 +67,14 @@ const Engine = struct {
 
     fn info(ctx: *anyopaque) api.Info {
         const e: *Engine = @ptrCast(@alignCast(ctx));
-        return .{ .context_window = 64, .top_k_max = e.top_k_max, .needs_top_k = e.needs_top_k };
+        return .{ .context_window = 64, .top_k_max = e.top_k_max, .needs_top_k = e.needs_top_k, .base_model = e.base_model };
     }
 
     fn submit(ctx: *anyopaque, id: api.Id, r: *const api.Request, sink: api.Sink) api.SubmitError!void {
         const e: *Engine = @ptrCast(@alignCast(ctx));
         e.submitted += 1;
         e.sampling = r.sampling;
+        e.edited = r.edited;
         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
         sink.event(sink.ctx, id, &.{ .tokens = &.{ 'o', 'k' } });
         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
@@ -136,7 +139,7 @@ fn sendWith(e: *Engine, body: []const u8, defaults: ?[]const u8) !Seen {
     const a = arena.allocator();
     var srv = try server.Server.init(std.testing.allocator, std.testing.io, e.engine(), text.text(), .{
         .served_name = "test-model",
-        .model_ids = &.{"test-model"},
+        .model_ids = if (e.base_model != null) &.{ "test-model", "test-alias", "test-base" } else &.{"test-model"},
         .enable_thinking = false,
         .use_drafts = false,
         .default_sampling = if (defaults) |d| (try json.parse(a, d)).ok else null,
@@ -149,6 +152,21 @@ fn sendWith(e: *Engine, body: []const u8, defaults: ?[]const u8) !Seen {
 }
 
 const user = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":8";
+
+test "only the exact base ID switches a dual server away from OU" {
+    var e: Engine = .{ .base_model = "test-base" };
+    const tail = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":0,\"max_tokens\":8}";
+    _ = try send(&e, "{\"model\":\"test-base\"," ++ tail);
+    try std.testing.expect(!e.edited);
+    for ([_][]const u8{ "test-model", "test-alias", "test-bas" }) |name| {
+        var buf: [256]u8 = undefined;
+        _ = try send(&e, try std.fmt.bufPrint(&buf, "{{\"model\":\"{s}\",{s}", .{ name, tail }));
+        try std.testing.expect(e.edited);
+    }
+    _ = try send(&e, "{" ++ tail);
+    try std.testing.expect(e.edited);
+    try std.testing.expectEqual(@as(usize, 5), e.submitted);
+}
 
 test "a sampled request without top_k is a 400 that names top_k, not a failure in the engine" {
     var e: Engine = .{};

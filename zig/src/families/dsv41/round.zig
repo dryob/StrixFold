@@ -1147,6 +1147,7 @@ pub const Graphs = struct {
         grace: bool = false,
         offload: bool = false,
         loops: bool = false,
+        base_view: bool = false,
     };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry, used: u64 = 0 };
 
@@ -1345,6 +1346,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
                 .grace = graced,
                 .offload = offload,
                 .loops = stretchLoop(e, rd, li, end) != null,
+                .base_view = e.base_view,
             }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe, false);
