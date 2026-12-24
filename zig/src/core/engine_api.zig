@@ -219,7 +219,14 @@ pub const Status = struct {
     streams: usize = 0,
     /// Generated tokens held by live streams, excluding their prompts.
     generation_tokens: u64 = 0,
+    /// The prompt cache's counts as of the last prompt pass; null without a prompt cache.
+    cache: ?prompt_cache.Counts = null,
+    /// The family's prompt states on disk as of its last prompt pass; null without a disk tier.
+    disk: ?DiskCounts = null,
 };
+
+/// A family's disk tier of prompt states: counts since the start and the bytes it holds.
+pub const DiskCounts = struct { hits: u64 = 0, misses: u64 = 0, saved: u64 = 0, skipped: u64 = 0, failed: u64 = 0, evicted: u64 = 0, bytes: u64 = 0 };
 
 pub const SubmitError = error{ Closed, Busy };
 

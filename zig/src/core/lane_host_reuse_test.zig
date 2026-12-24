@@ -94,6 +94,10 @@ test "a lane host resumes a conversation from its kept prompt state and reports 
     }
     try std.testing.expectEqual(@as(u64, 1), store.counts.hits);
     try std.testing.expectEqual(@as(usize, 2), store.entries.items.len);
+    var st: api.Status = .{}; // status carries the store's counts as of the last pass
+    var streams: [4]u32 = undefined;
+    e.status(&st, &streams);
+    try std.testing.expectEqual(store.counts, st.cache.?);
 }
 
 test "a turn's mark evicting the state it resumed from: the hit is reported first and the entry freed once" {

@@ -400,6 +400,16 @@ The readings vLLM also has are repeated under its names (`num_requests_running`,
 and `preemptions_total` (background work that gave up a lane to a later request) are published where the
 server counts those events, and never at a fabricated zero.
 
+`prompt_tokens_cached_total` adds up finished requests' `cached_tokens` (the value in each reply's usage), so its
+ratio to `prompt_tokens_total` is the share of prompt tokens served from kept states. Where the engine has a prompt
+cache, `prompt_cache_hits_total`, `prompt_cache_misses_total`, `prompt_cache_kept_total`, `prompt_cache_evicted_total`,
+`prompt_cache_refused_total` and `prompt_cache_failed_total` are its own counts, copied at the end of each prompt pass
+(absent until the first pass ends). Where it keeps prompt states on disk (DeepSeek-V4.1 with `PROMPT_DISK_GIB`),
+`prompt_disk_hits_total`, `prompt_disk_misses_total`, `prompt_disk_saved_total`, `prompt_disk_skipped_total`,
+`prompt_disk_failed_total`, `prompt_disk_evicted_total` and the gauge `prompt_disk_bytes` (its files, pending writes
+included) are rank 0's view, published when the tier opens and at the end of each prompt pass: a write that finishes
+after the last pass shows up at the next one.
+
 The native `--dashboard` flag adds a self-contained `/dashboard` page and its `/stats` JSON snapshot; both routes
 return 404 when the flag is off, and the page polls once per second without adding access-log noise.
 
