@@ -163,6 +163,7 @@ pub const Engine = struct {
     c: *const Config,
     w: *const weights.Weights,
     base_view: bool = false,
+
     world: usize,
     plain: Rope,
     compressed: Rope,
@@ -189,6 +190,10 @@ pub const Engine = struct {
     /// With the embed link rank 0 also copies the rows out of its table (glue.gather_rows: bytes) into its block of
     /// an all-gather at `site`, and the other rank runs the same embed_init on those rows (ids 0 .. rows - 1) instead
     /// of a table of its own: the same bytes in h. Every rank issues the gather, so the setting is every rank's.
+    pub fn sharedOffload(e: *const Engine) bool {
+        return !e.base_view and @import("r9700.zig").active();
+    }
+
     pub fn embed(e: *const Engine, ids: u64, h: u64, pre: u64, rows: usize, invalid: u64, site: coll.Site) !void {
         const d = e.c.hidden;
         const l = e.embed_link orelse return tri_basic.embedInit(e.t, e.w.embed, ids, h, pre, rows, d, e.c.hc);

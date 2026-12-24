@@ -311,6 +311,7 @@ pub const Model = struct {
     w: weights.Weights,
     base_view: ?weights.Weights = null,
     base_model: ?[]const u8 = null,
+    ou_accel: bool = false,
     slot_edits: [max_streams]bool = @splat(false),
     fan: fan_mod.Fan,
     nccl: Nccl, // CUDA: the communicator behind `coll`
@@ -467,10 +468,13 @@ pub const Model = struct {
         if (m.base_model) |id| {
             if (id.len == 0 or gpu.backend != .hip or o.world != 2 or std.mem.indexOfAny(u8, id, " \t\r\n") != null) return error.BadBaseModel;
         }
-        // The first dual route is TP2-only. The helper's shared and tail packs bind one edit;
-        // if drafts are enabled, both ranks load their own MTP experts from the rank cache.
-        const allow_helper = m.base_model == null;
-        if (!allow_helper) o.drafts = false;
+        m.ou_accel = m.base_model != null and (if (std.c.getenv("TF_DS_OU_ACCEL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
+        // With two views, only OU may use the existing edit-bound helper. Never bring MTP weights back to the ranks.
+        const allow_helper = m.base_model == null or m.ou_accel;
+        if (m.base_model != null) {
+            const remote = if (std.c.getenv("TF_DS_DRAFT_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "r9700") else false;
+            o.drafts = o.drafts and m.ou_accel and remote;
+        }
         r9700.shared = allow_helper and (if (std.c.getenv("TF_DS_R9700")) |v| (if (std.mem.eql(u8, std.mem.span(v), "shared")) true else if (std.mem.span(v).len == 0) false else return error.BadSetting) else false);
         m.prompt_batch = gpu.backend == .hip and o.world == 2 and o.streams >= 2 and prompt.envBatch();
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
@@ -1080,6 +1084,11 @@ pub const Model = struct {
         }
     }
 
+    /// In single-model mode the configured (possibly edited) weights are the only route.
+    pub fn ouSlot(m: *const Model, slot: usize) bool {
+        return m.base_model == null or (slot < m.streams and m.slot_edits[slot]);
+    }
+
     pub fn close(m: *Model) void {
         if (m.r9_want) r9700.configureWindow(0);
         m.joinAhead();
@@ -1181,7 +1190,7 @@ pub const Model = struct {
         var loop_buf: [144]u8 = undefined;
         var dual_buf: [22]u8 = undefined;
         id.plan = try planText(buf, .{
-            .loop_key = if (gpu.backend == .hip and m.base_model == null) try loopIdentity(m.gpa, m.io, &loop_buf) else "",
+            .loop_key = if (gpu.backend == .hip and (m.base_model == null or m.ou_accel)) try loopIdentity(m.gpa, m.io, &loop_buf) else "",
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
             .graphs = o.graphs,
@@ -1198,7 +1207,7 @@ pub const Model = struct {
             .conf = launchId("TF_DS_CONF"),
             .strict = strict,
             .disk = o.disk,
-            .edit = if (m.base_model != null) try std.fmt.bufPrint(&dual_buf, "dual2-{s}", .{m.edit_id}) else m.edit_id,
+            .edit = if (m.base_model != null) try std.fmt.bufPrint(&dual_buf, "{s}-{s}", .{ if (m.ou_accel) "dual3" else "dual2", m.edit_id }) else m.edit_id,
             .hc_inline = tri_hc.inline_mix,
             .image_rows = o.image_rows,
             .shared_fuse = weights.fuse_shared,
@@ -1635,7 +1644,7 @@ pub const Model = struct {
             }
             if (lay.engram_wkv != null) try prompt.engramApplyMerged(e, ch, if (m.eh) |*eh| eh else return error.NoEngramTables, li, a, b);
             try prompt.attnMixes(e, ch, li);
-            if (m.dr != null) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+            if (m.dr != null and !e.base_view) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
             for (&views, &shared, slots, 0..) |*cs, *sh, slot, i| {
                 prompt.placeSegment(e, ch, &seg, i);
                 try prompt.attention(e, &seg, cs, sh, li, m.rings[li] + slot * e.ringBytes(), 0, kv_done);
@@ -1655,7 +1664,8 @@ pub const Model = struct {
         try prompt.headAt(e, ch, n - 1);
         try gpu.copyD2DAsync(e.d, e.s.handle, ch.head_b, ch.head_g, e.world * e.w.head.n * 4);
         try prompt.headAt(e, ch, 2 * n - 1);
-        if (m.dr) |*dr| {
+        if (!e.base_view and m.dr != null) {
+            const dr = &m.dr.?;
             const dw = c.hidden;
             for (slots, 0..) |slot, i| {
                 for (0..c.dspark_taps.slice().len) |j| {
@@ -1751,7 +1761,7 @@ pub const Model = struct {
         try prompt.begin(e, ch, m.ids64[0..n], start, m.host_pos);
         if (ch.spans.len > 0) try prompt.embedSpans(e, ch);
         if (pt) |t| try t.mark(m.stream, .embed);
-        const taps = m.dr != null;
+        const taps = m.dr != null and !e.base_view;
         var floor: usize = 0;
         var kv_done: ?usize = null;
         // Engram rows read ahead on a thread while the GPU runs the layers before them (the served reader pool's
@@ -1827,7 +1837,8 @@ pub const Model = struct {
         try m.dumpWindow(ch, seq);
         try prompt.head(e, ch);
         if (pt) |t| try t.mark(m.stream, .head);
-        if (m.dr) |*dr| {
+        if (taps) {
+            const dr = &m.dr.?;
             // its taps (the tap layers side by side) into the slot's drafter rings
             const dw = c.hidden;
             for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
@@ -1897,7 +1908,7 @@ pub const Model = struct {
         try prompt.begin(e, hs[1], m.ids64[s..n], start + s, m.host_pos[s..n]);
         for (hs) |ch| if (ch.spans.len > 0) try prompt.embedSpans(e, ch);
         var sh: [2]prompt.Shared = .{ .{}, .{} };
-        const taps = m.dr != null;
+        const taps = m.dr != null and !e.base_view;
         // the whole chunk's Engram rows read ahead as fillWhole reads them; each half takes its rows out of them
         // (pre_read, rank 0's preRead from the frame: the chunk before planned them, so they are likely read by now; it
         // moves the first Engram layer's gathers a layer early, so every rank takes rank 0's, never its own)
@@ -2079,7 +2090,8 @@ pub const Model = struct {
         try prompt.head(e, ch);
         // the prompt's logits where promptLogits reads them
         try gpu.copyD2DAsync(e.d, e.s.handle, m.ch.head_g, ch.head_g, e.world * e.w.head.n * 4);
-        if (m.dr) |*dr| {
+        if (taps) {
+            const dr = &m.dr.?;
             const dw = c.hidden;
             for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
             try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
@@ -2183,7 +2195,7 @@ pub const Model = struct {
     fn verifyOnce(m: *Model, rows: round.Rows, absorb: []const bool) !void {
         // Tier S on rank 0 with no helper object: this round would leave the shared expert out and add nothing for
         // it. Refused before it runs (lanes.zig ends the offload before its first round; this is every other caller's)
-        if (m.r9_want and m.r9 == null and r9700.active() and !round.force_skip) return error.R9700Failed;
+        if (m.r9_want and m.r9 == null and m.eng.sharedOffload() and !round.force_skip) return error.R9700Failed;
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
@@ -2232,7 +2244,7 @@ pub const Model = struct {
         // missed or refused offload refuses the round here too (R9700Failed: lanes.zig runs it again)
         if (m.r9) |*x| x.harvest(.shared);
         defer m.passLinesWithReport();
-        if (r9700.active()) if (m.r9) |*x| try x.check();
+        if (m.eng.sharedOffload()) if (m.r9) |*x| try x.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(rows.ids.len);
         if (m.prof) m.t_absorb = m.now() - t1;
     }
@@ -2515,6 +2527,9 @@ pub const Model = struct {
     /// its positions below q0), `steps` drafts each on the host; `keys` (draftRaces()) draw each stream's drafts.
     pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const draft.SampleKey) !void {
         if (m.dr == null) return error.NoDrafter;
+        if (m.base_model != null) for (slots) |slot| {
+            if (slot < 0 or !m.ouSlot(@intCast(slot))) return error.MixedVariant;
+        };
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);

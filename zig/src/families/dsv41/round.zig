@@ -950,7 +950,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize
     const sl = e.slots();
     // Tier S on rank 0: the layer's rows go to the helper first (the shared expert needs only x), its rows are added
     // after the routed experts, before the gather
-    const r9 = if (lora == null and r9700.active()) e.r9 else null;
+    const r9 = if (lora == null and e.sharedOffload()) e.r9 else null;
     if (r9) |r| try r.sendX(e.s, rd.x, R, li);
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
     // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
@@ -1301,7 +1301,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.has_cblk = false;
     rd.kk = 0;
     // TF_DS_R9700_PROBE (a measurement): this rank leaves the shared expert out of the round while the file exists
-    rd.skip_shared = if (force_skip or r9700.active()) 3 else skipMode(); // (Tier S: no rank runs the shared expert in a round)
+    rd.skip_shared = if (force_skip or e.sharedOffload()) 3 else if (e.base_view) 0 else skipMode(); // (Tier S: no rank runs the shared expert in a round)
     try rd.drainSharedSide(); // also refuses reuse if an earlier error left the side stream unjoined
     if (rd.shared_overlap and rd.skip_shared & 2 == 0 and rd.shared_side == null) rd.shared_side = try SharedSide.init(e);
     errdefer rd.drainSharedSide() catch |err| {
@@ -1335,7 +1335,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
             // Only the last stretch executes the head; pre-head graphs are shared by every mode.
             const head = if (end == w.layers.len) rd.head else .full;
             // (a stretch whose awaits carry the grace deadline is a capture of its own)
-            const offload = r9700.active();
+            const offload = e.sharedOffload();
             const graced = if (offload) (if (e.r9) |r| r.grace.on else false) else false;
             try graphs.?.run(.{
                 .rows = @intCast(R),

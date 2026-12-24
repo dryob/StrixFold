@@ -120,6 +120,7 @@ pub const Effort = struct { name: []const u8, value: i64 };
 /// What the engine serves, fixed once it has loaded.
 pub const Info = struct {
     base_model: ?[]const u8 = null,
+    ou_accel: bool = false,
     name: []const u8 = "lanes",
     lanes: u32 = 1,
     /// Prompt plus reply tokens one request may use (0: no limit).
