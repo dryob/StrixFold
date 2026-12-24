@@ -77,6 +77,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     code = serve.run(gpa, io, args, .{
         .engine = opened.engine,
+        .model_type = model_type,
         .text = text.text(),
         .served = hub.servedName(args.name, args.model, dir),
         .sampling = try sampling(a, io, dir, args),

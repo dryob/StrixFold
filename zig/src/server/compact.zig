@@ -76,11 +76,6 @@ fn over(prompt: usize, max_out: i64, window: i64, at: CompactAt) bool {
     };
 }
 
-fn wanted(srv: *Server, input: chat.Input) i64 {
-    if (input.max_tokens) |m| if (m != 0) return m;
-    return srv.config.default_max_tokens;
-}
-
 fn chunkRoom(window: i64, at: CompactAt) usize {
     const budget = noteBudgetTokens(window, at);
     if (window <= budget) return 1;
@@ -105,7 +100,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, gone: anytype) chat.Fai
         return .{ .prepared = prepared, .stamp = .{ .window = window, .used = prepared.prompt_len } };
     }
     if (chat.prepare(srv, cx, input, gone)) |prepared| {
-        if (!over(prepared.prompt_len, wanted(srv, input), window, at))
+        if (!over(prepared.prompt_len, chat.outputBudget(srv, input), window, at))
             return .{ .prepared = prepared, .stamp = .{ .window = window, .used = prepared.prompt_len } };
         chat.release(srv, prepared.preparing);
     } else |e| if (!(e == error.Refused and cx.kind == .context_length)) return e;
