@@ -176,6 +176,7 @@ pub const Tier = struct {
     counts: Counts = .{},
     // the writer (`mu` guards jobs, done, queued, stop)
     mu: c.pthread_mutex_t = .{},
+    states_mu: c.pthread_mutex_t = .{},
     cv: c.pthread_cond_t = .{},
     jobs: Fifo(Job) = .{},
     done: std.ArrayList(Done) = .empty,
@@ -277,14 +278,12 @@ pub const Tier = struct {
                         t.forgetBlock(k, null);
                     } // (else it stays pending: the state that needs it fails at its own write and lets it go)
                 },
-                .state => |s| if (t.states.getPtr(s.key)) |rec| {
-                    if (d.ok) {
-                        rec.status = .complete;
-                        t.counts.saved += 1;
-                    } else {
-                        t.counts.failed += 1;
-                        t.dropState(s.key);
-                    }
+                .state => |s| {
+                    _ = c.pthread_mutex_lock(&t.states_mu);
+                    const rec = t.states.getPtr(s.key);
+                    if (rec) |r| if (d.ok) { r.status = .complete; t.counts.saved += 1; };
+                    _ = c.pthread_mutex_unlock(&t.states_mu);
+                    if (rec != null and !d.ok) { t.counts.failed += 1; t.dropState(s.key); }
                 },
                 else => {},
             }
@@ -311,6 +310,15 @@ pub const Tier = struct {
     pub fn stateOf(t: *Tier, key: Key) ?Status {
         t.drain();
         return if (t.states.get(key)) |s| s.status else null;
+    }
+
+    /// The largest k in (0, k_max] whose state is complete on disk under hashes[k-1] (safe from any thread).
+    pub fn peekLongest(t: *Tier, hashes: []const Key, k_max: u32) ?u32 {
+        _ = c.pthread_mutex_lock(&t.states_mu);
+        defer _ = c.pthread_mutex_unlock(&t.states_mu);
+        var k = @min(k_max, @as(u32, @intCast(hashes.len)));
+        while (k > 0) : (k -= 1) if (t.states.get(hashes[k - 1])) |s| if (s.status == .complete and s.k == k) return k;
+        return null;
     }
 
     /// The largest k in (k_min, k_max] whose state is on disk under hashes[k-1] (the prompt's chain).
@@ -396,7 +404,6 @@ pub const Tier = struct {
         }
         // the plan stands: blocks pending, the state pending with its references, the queue reserved
         try t.blocks.ensureUnusedCapacity(gpa, @intCast(missing));
-        if (state) try t.states.ensureUnusedCapacity(gpa, 1);
         const owned: []Key = if (state) try gpa.dupe(Key, keys) else &.{};
         const out_victims = victims.toOwnedSlice(gpa) catch |e| {
             gpa.free(owned);
@@ -415,6 +422,9 @@ pub const Tier = struct {
             b.pinned = true;
         };
         if (state) {
+            _ = c.pthread_mutex_lock(&t.states_mu);
+            defer _ = c.pthread_mutex_unlock(&t.states_mu);
+            try t.states.ensureUnusedCapacity(gpa, 1);
             t.states.putAssumeCapacity(keys[keys.len - 1], .{ .k = @intCast(kk), .bytes = t.stateFile(kk), .used = t.tick(), .status = .pending, .keys = owned });
             t.bytes += t.stateFile(kk);
             for (keys) |k| t.blocks.getPtr(k).?.refs += 1;
@@ -508,14 +518,17 @@ pub const Tier = struct {
     }
 
     fn dropState(t: *Tier, key: Key) void {
-        const kv = t.states.fetchRemove(key) orelse return;
-        t.bytes -|= kv.value.bytes;
+        _ = c.pthread_mutex_lock(&t.states_mu);
+        const kv = t.states.fetchRemove(key);
+        _ = c.pthread_mutex_unlock(&t.states_mu);
+        const removed = kv orelse return;
+        t.bytes -|= removed.value.bytes;
         var del: std.ArrayList(Key) = .empty;
-        for (kv.value.keys) |bk| if (t.blocks.getPtr(bk)) |b| {
+        for (removed.value.keys) |bk| if (t.blocks.getPtr(bk)) |b| {
             b.refs -|= 1;
             if (b.refs == 0 and !b.pinned and !b.guard) t.forgetBlock(bk, &del);
         };
-        t.gpa.free(kv.value.keys);
+        t.gpa.free(removed.value.keys);
         const states = t.gpa.dupe(Key, &.{key}) catch {
             del.deinit(t.gpa);
             return;

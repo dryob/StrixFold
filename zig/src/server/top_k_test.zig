@@ -60,6 +60,8 @@ const Engine = struct {
     sampling: ?api.Sampling = null,
     base_model: ?[]const u8 = null,
     edited: bool = false,
+    fail_msg: ?[]const u8 = null,
+    fail_refused: bool = false,
 
     fn engine(e: *@This()) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
@@ -76,6 +78,10 @@ const Engine = struct {
         e.sampling = r.sampling;
         e.edited = r.edited;
         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+        if (e.fail_msg) |msg| {
+            sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .failed, .message = msg, .refused = e.fail_refused } });
+            return;
+        }
         sink.event(sink.ctx, id, &.{ .tokens = &.{ 'o', 'k' } });
         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
     }
@@ -234,4 +240,16 @@ test "draft_temperature: the request's own, else the server's; never for a greed
         try std.testing.expect(seen.says("draft_temperature"));
     }
     try std.testing.expectEqual(before, e.submitted);
+}
+
+test "engine finished with refused=true returns HTTP 400 invalid_request_error; refused=false returns 500" {
+    var refused: Engine = .{ .fail_msg = "too many image tokens", .fail_refused = true };
+    const s400 = try send(&refused, user ++ ",\"temperature\":0}");
+    try std.testing.expectEqual(@as(?u16, 400), s400.status);
+    try std.testing.expect(s400.says("too many image tokens"));
+
+    var failed: Engine = .{ .fail_msg = "gpu fault", .fail_refused = false };
+    const s500 = try send(&failed, user ++ ",\"temperature\":0}");
+    try std.testing.expectEqual(@as(?u16, 500), s500.status);
+    try std.testing.expect(s500.says("gpu fault"));
 }

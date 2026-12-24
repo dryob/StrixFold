@@ -14,7 +14,6 @@ const chat_template = "{% for message in messages %}<{{ message['role'] }}>{{ me
 /// Counts its prepares: a source starting "bad" is refused (problem in the prepare's allocator), else "payload:" ++ it.
 const Fake = struct {
     source_prepare: bool = true,
-    max_tokens: u32 = 0,
     max_pixels: u64 = 0,
     tokens: u32 = 3,
     pixels: u64 = 100,
@@ -26,7 +25,7 @@ const Fake = struct {
 
     fn info(ctx: *anyopaque) api.Info {
         const f: *Fake = @ptrCast(@alignCast(ctx));
-        return .{ .context_window = 1 << 16, .vision = .{ .ctx = f, .placeholder = Rig.image_placeholder, .token = Rig.image_id, .prepare = prepare, .max_tokens = f.max_tokens, .max_pixels = f.max_pixels, .source_prepare = f.source_prepare } };
+        return .{ .context_window = 1 << 16, .vision = .{ .ctx = f, .placeholder = Rig.image_placeholder, .token = Rig.image_id, .prepare = prepare, .max_pixels = f.max_pixels, .source_prepare = f.source_prepare } };
     }
 
     fn prepare(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, problem: *[]const u8) api.Vision.PrepareError!api.Vision.Prepared {
@@ -152,7 +151,7 @@ test "memo on: max_pixels uses the memo's pixels, while image token count is lef
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var fake: Fake = .{ .tokens = 3, .pixels = 100, .max_tokens = 7, .max_pixels = 250 };
+    var fake: Fake = .{ .tokens = 3, .pixels = 100, .max_pixels = 250 };
     var r = try Rigged.start(a, &fake, 8);
     defer r.stop();
     var cx: errors.Cx = .{ .a = a };
@@ -168,8 +167,8 @@ test "memo on: max_pixels uses the memo's pixels, while image token count is lef
     try std.testing.expectError(error.Refused, ask(&r, a, &cx, &.{ "one", "two", "one" }));
     try std.testing.expect(std.mem.indexOf(u8, cx.message, "300 pixels by image 3 of 3") != null);
     try std.testing.expectEqual(@as(usize, 2), fake.prepares);
-    // tokens: 3 + 3 + 3 = 9 passes max_tokens = 7 in placeSpans so the engine can apply prefix resume first
-    var roomy: Fake = .{ .tokens = 3, .pixels = 100, .max_tokens = 7 };
+    // image token count is left to the engine so it can apply prefix resume first
+    var roomy: Fake = .{ .tokens = 3, .pixels = 100 };
     var r2 = try Rigged.start(a, &roomy, 8);
     defer r2.stop();
     _ = try ask(&r2, a, &cx, &.{"one"});
