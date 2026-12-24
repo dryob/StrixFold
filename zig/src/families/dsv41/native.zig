@@ -269,7 +269,6 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     errdefer if (st.encoder) |enc| stopEncoder(gpa, enc);
     st.lanes.encoder = st.encoder;
     var hook: ?lanes.stream.Vision = if (gpu.features.vision) (if (st.vision) |v| v.hook() else null) else null;
-    if (hook) |*x| x.max_tokens = if (st.m.imageRowsCap()) |cap| @intCast(cap) else 0;
     if (hook) |*x| if (st.encoder) |enc| {
         x.encode = enc.hook();
     };
@@ -328,6 +327,13 @@ pub fn failed() bool {
 /// sf-disk's counts and bytes as of rank 0's last prompt pass; false without the tier.
 pub fn diskCounts(out: *[7]u64) bool {
     return lanes_mod.diskCounts(out);
+}
+
+/// Longest complete state on disk (in tokens) for `key` with image `spans` (any thread); 0 if none.
+pub fn diskResume(ctx: *anyopaque, key: []const u32, spans: []const lanes.image_key.KeySpan) u32 {
+    const st: *State = @ptrCast(@alignCast(ctx));
+    const d = st.lanes.disk orelse return 0;
+    return d.peekResume(key, spans, st.m.cfg.window);
 }
 
 /// A request or a start this engine refuses, in words; null: none of its own.

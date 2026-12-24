@@ -80,6 +80,7 @@ const Mailbox = struct {
     prefilled_ns: ?i96 = null,
     finished: bool = false,
     reason: api.Reason = .stop,
+    refused: bool = false,
     stats: api.Stats = .{},
     widths: []u32 = &.{},
     raised: []bool = &.{},
@@ -102,6 +103,7 @@ const Mailbox = struct {
             .finished => |f| {
                 m.finished = true;
                 m.reason = f.reason;
+                m.refused = f.refused;
                 m.stats = f.stats;
                 m.widths = m.gpa.dupe(u32, f.stats.prefill_widths) catch &.{};
                 m.raised = m.gpa.dupe(bool, f.stats.prefill_raised) catch &.{};
@@ -557,7 +559,10 @@ const Generation = struct {
             .stop => "stop",
             .length => "length",
             .cancelled => "cancelled",
-            .failed => return cx.other(if (m.message.len > 0) try a.dupe(u8, m.message) else "the reply failed"),
+            .failed => {
+                const msg = if (m.message.len > 0) try a.dupe(u8, m.message) else "the reply failed";
+                return if (m.refused) cx.refuse(msg) else cx.other(msg);
+            },
         };
         const finished_ns = nowNs(g.srv.io);
         const content_tokens = if (g.ignore_eos) g.collected.items else reply_text.stripTrailing(g.collected.items, g.srv.eos);

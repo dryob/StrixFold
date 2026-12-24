@@ -123,8 +123,6 @@ pub const Vision = struct {
 
     /// A tower that encodes off the engine thread (HIP's); null: the prompt pass runs it.
     encode: ?Encode = null,
-    /// The most image tokens one request may hold (the engine's reserved rows); 0: no limit.
-    max_tokens: u32 = 0,
     /// The most decoded pixels one request's images may hold together (Prepared.pixels summed); 0: no limit.
     max_pixels: u64 = 0,
     /// The encoder prepares a picture from Image.source (HIP), so the server may send that; false: always the payload.

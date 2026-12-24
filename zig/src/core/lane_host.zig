@@ -34,6 +34,7 @@ pub const LaneHost = struct {
     prefill_at: i96 = 0,
     cache_counts: ?pc.Counts = null, // the store's counts after the last prompt pass, for status (under mutex)
     disk: ?*const fn (out: *api.DiskCounts) bool = null, // the family's disk tier counts (any thread); null: none
+    disk_resume: ?DiskResume = null, // the family's disk tier resume point (any thread); null: none
     live_tokens: std.ArrayList(u32) = .empty,
     /// A Metal engine's keepalive target, set by the family that owns the queue; null keeps the ticker off.
     keepalive_target: ?api.keepalive.Target = null,
@@ -61,6 +62,12 @@ pub const LaneHost = struct {
     filling: ?*Job = null, // the one request whose prompt pass paused for the other streams' rounds (and a cut-in)
     passes: u64 = 0, // prompt passes that paused so far: a cut-in refused behind one waits until another (filling) began
     arrivals: u64 = 0, // requests submitted so far (the lock held): a job's place among its queue class
+
+    pub const DiskResume = struct {
+        ctx: *anyopaque,
+        /// Longest complete state on disk (in tokens) for `key` with image `spans`; 0 if none.
+        peek: *const fn (ctx: *anyopaque, key: []const u32, spans: []const pc.KeySpan) u32,
+    };
 
     const Mark = struct { at: i96, tokens: u64 };
     const full_retry_ns: i96 = std.time.ns_per_s;
@@ -103,7 +110,7 @@ pub const LaneHost = struct {
         fn makeKey(job: *Job) void {
             const h = job.host;
             const r = job.request;
-            if (r.images.len == 0 or !h.cache_images or h.cache == null) return;
+            if (r.images.len == 0 or !h.cache_images or (h.cache == null and h.disk_resume == null)) return;
             const spans = pc.image_key.spansOf(h.gpa, r.images) catch return;
             job.key = pc.keyIds(h.gpa, r.prompt, spans) catch {
                 h.gpa.free(spans);
@@ -241,11 +248,15 @@ pub const LaneHost = struct {
 
     /// Where the cache would resume `job` now: its encode skips the spans before it (a pass resuming earlier waits).
     fn resumeHint(h: *LaneHost, job: *const Job) u32 {
-        const store = h.cache orelse return 0;
         const key = job.key orelse return 0;
-        h.cache_lock.lockUncancelable(h.io);
-        defer h.cache_lock.unlock(h.io);
-        return store.peekSealed(key, job.spans, job.request.chunks); // (this thread asks the family nothing: its calls send frames)
+        var at: u32 = 0;
+        if (h.cache) |store| {
+            h.cache_lock.lockUncancelable(h.io);
+            defer h.cache_lock.unlock(h.io);
+            at = store.peekSealed(key, job.spans, job.request.chunks); // (this thread asks the family nothing: its calls send frames)
+        }
+        if (h.disk_resume) |dr| at = @max(at, dr.peek(dr.ctx, key, job.spans));
+        return at;
     }
 
     /// The family's tower gate (Info.tower_slice_ns; 0: free), held only while a stream decodes (never idle, held).
@@ -370,18 +381,18 @@ pub const LaneHost = struct {
             .@"error" => .failed,
             else => .stop,
         };
-        h.finish(job, reason, "");
+        h.finish(job, reason, "", false);
         return true;
     }
 
-    fn finish(h: *LaneHost, job: *Job, reason: Reason, message: []const u8) void {
+    fn finish(h: *LaneHost, job: *Job, reason: Reason, message: []const u8, refused: bool) void {
         job.reported();
         if (h.encoder(job.request)) |x| x.forget(x.ctx, job.request.images);
         h.gpa.free(job.marks);
         job.freeKey();
         const s = &job.stream;
         const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .telemetry_json = s.telemetry_buf[0..s.telemetry_len] } else .{};
-        emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
+        emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message, .refused = refused } });
         if (job.started) {
             s.deinit(h.gpa);
             job.proposer.deinit();
@@ -428,7 +439,7 @@ pub const LaneHost = struct {
             h.unlock();
             const job = found orelse continue;
             if (admitted and job.started and !job.stream.finished) h.core.discard(&job.stream);
-            h.finish(job, .cancelled, "");
+            h.finish(job, .cancelled, "", false);
         }
     }
 
@@ -464,7 +475,7 @@ pub const LaneHost = struct {
         });
         h.admitted.append(h.gpa, job) catch {
             h.unlock();
-            h.finish(job, .failed, "out of memory");
+            h.finish(job, .failed, "out of memory", false);
             return true;
         };
         h.unlock();
@@ -509,7 +520,7 @@ pub const LaneHost = struct {
             _ = h.queued.orderedRemove(i);
             h.admitted.append(h.gpa, job) catch {
                 h.unlock();
-                return h.finish(job, .failed, "out of memory");
+                return h.finish(job, .failed, "out of memory", false);
             };
             h.unlock();
             _ = h.admit(job, std.math.maxInt(u64));
@@ -623,7 +634,7 @@ pub const LaneHost = struct {
             job.waits_pass = h.passes;
             return h.putBack(job);
         }
-        return h.drop(job, h.words(e));
+        return h.dropWith(job, h.words(e), isRefused(e));
     }
 
     /// A stream whose prompt is in: its first token out; after a long whole pass, streams near their end go first.
@@ -698,7 +709,7 @@ pub const LaneHost = struct {
         const handed = paused catch |e| {
             if (!job.prefill_sent) emit(job, .{ .prefilled = 0 });
             h.remove(job);
-            h.finish(job, if (e == error.Cancelled) .cancelled else .failed, if (e == error.Cancelled) "" else h.words(e));
+            h.finish(job, if (e == error.Cancelled) .cancelled else .failed, if (e == error.Cancelled) "" else h.words(e), e != error.Cancelled and isRefused(e));
             return true;
         };
         if (!job.prefill_sent) h.prefilled(job, began);
@@ -716,10 +727,29 @@ pub const LaneHost = struct {
         return x.text(x.ctx, e) orelse @errorName(e);
     }
 
+    fn isRefused(e: anyerror) bool {
+        return switch (e) {
+            error.TooManyImageRows,
+            error.PromptTooLong,
+            error.EmptyPrompt,
+            error.BadStructure,
+            error.NoStructures,
+            error.NeedsTopK,
+            error.TooManyCandidates,
+            error.BadTopK,
+            => true,
+            else => false,
+        };
+    }
+
     fn drop(h: *LaneHost, job: *Job, message: []const u8) bool {
+        return h.dropWith(job, message, false);
+    }
+
+    fn dropWith(h: *LaneHost, job: *Job, message: []const u8, refused: bool) bool {
         h.remove(job);
         if (job.started and !job.stream.finished) h.core.discard(&job.stream);
-        h.finish(job, .failed, message);
+        h.finish(job, .failed, message, refused);
         return true;
     }
 
@@ -753,7 +783,7 @@ pub const LaneHost = struct {
         h.lock();
         h.queued.insert(h.gpa, if (h.filling != null) h.placeOf(job) else 0, job) catch {
             h.unlock();
-            h.finish(job, .failed, "out of memory");
+            h.finish(job, .failed, "out of memory", false);
             return true;
         };
         h.unlock();
@@ -773,7 +803,7 @@ pub const LaneHost = struct {
     /// A job cancelled in its prompt pass, its lane already released.
     fn cancel(h: *LaneHost, job: *Job) bool {
         h.remove(job);
-        h.finish(job, .cancelled, "");
+        h.finish(job, .cancelled, "", false);
         return true;
     }
 
@@ -869,7 +899,7 @@ pub const LaneHost = struct {
         defer jobs.deinit(h.gpa);
         for (jobs.items) |job| {
             if (job.started and !job.stream.finished) h.core.discard(&job.stream);
-            h.finish(job, .failed, message);
+            h.finish(job, .failed, message, false);
         }
     }
 
@@ -887,9 +917,9 @@ pub const LaneHost = struct {
         defer admitted.deinit(h.gpa);
         for (admitted.items) |job| {
             if (job.started and !job.stream.finished) h.core.discard(&job.stream);
-            h.finish(job, .cancelled, "");
+            h.finish(job, .cancelled, "", false);
         }
-        for (queued.items) |job| h.finish(job, .cancelled, "");
+        for (queued.items) |job| h.finish(job, .cancelled, "", false);
     }
 };
 

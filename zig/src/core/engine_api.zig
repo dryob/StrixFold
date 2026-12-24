@@ -101,7 +101,7 @@ pub const Event = union(enum) {
     /// Tokens committed for this request, in order; valid only during the call.
     tokens: []const u32,
     /// The reply ended; nothing follows. ``message`` says why a failed reply failed.
-    finished: struct { reason: Reason, stats: Stats = .{}, message: []const u8 = "" },
+    finished: struct { reason: Reason, stats: Stats = .{}, message: []const u8 = "", refused: bool = false },
 };
 
 /// Where a request's events go. Called on the engine's thread: it must return at once and not re-enter the engine.
