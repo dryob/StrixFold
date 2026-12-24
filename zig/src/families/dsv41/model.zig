@@ -475,12 +475,9 @@ pub const Model = struct {
             if (id.len == 0 or gpu.backend != .hip or o.world != 2 or std.mem.indexOfAny(u8, id, " \t\r\n") != null) return error.BadBaseModel;
         }
         m.ou_accel = m.base_model != null and (if (std.c.getenv("TF_DS_OU_ACCEL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
-        // With two views, only OU may use the existing edit-bound helper. Never bring MTP weights back to the ranks.
+        // In two-view mode, OU can draft with either local or offloaded experts.
         const allow_helper = m.base_model == null or m.ou_accel;
-        if (m.base_model != null) {
-            const remote = if (std.c.getenv("TF_DS_DRAFT_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "r9700") else false;
-            o.drafts = o.drafts and m.ou_accel and remote;
-        }
+        if (m.base_model != null) o.drafts = o.drafts and m.ou_accel;
         r9700.shared = allow_helper and (if (std.c.getenv("TF_DS_R9700")) |v| (if (std.mem.eql(u8, std.mem.span(v), "shared")) true else if (std.mem.span(v).len == 0) false else return error.BadSetting) else false);
         m.prompt_batch = gpu.backend == .hip and o.world == 2 and o.streams >= 2 and prompt.envBatch();
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
