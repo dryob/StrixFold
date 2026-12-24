@@ -177,6 +177,8 @@ pub fn interiorCuts(start: usize, end: usize, replay: usize) [2]usize {
 pub const frame_protocol = 7;
 
 /// Negotiated before verify: OFF keeps the legacy frame; enabled modes add a mode byte, and check needs an ACK.
+const sampled_head = @import("sampled_head.zig");
+
 pub const HeadArgmax = enum { off, on, check };
 
 pub fn headArgmaxFrom(v: ?[]const u8) error{BadSetting}!HeadArgmax {
@@ -384,7 +386,11 @@ pub const Model = struct {
     head_argmax: HeadArgmax = .off, // negotiated TF_DS_HEAD_ARGMAX
     amax_ref: u64 = 0, // check only: argmax of the full logits, for comparison with the merged IDs
     amax_ref_host: [round.max_rows]u32 = undefined,
-    head_counts: [3]HeadCounts = @splat(.{}),
+    sampled_enabled: bool = false,
+    sampled_observe: bool = false,
+    sampled_recv: []u8 = &.{},
+    sampled_fallback: bool = false,
+    head_counts: [4]HeadCounts = @splat(.{}),
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
     fill_slot: usize = 0,
     zip_trace: @import("zip_trace.zig").Trace,
@@ -506,6 +512,10 @@ pub const Model = struct {
             (if (std.c.getenv("TF_DS_INLINE_KEEP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
         // TF_DS_HEAD_ARGMAX (every rank alike; before identity puts it in the plan text): HIP TP2 only
         m.head_argmax = try headArgmaxFrom(if (std.c.getenv("TF_DS_HEAD_ARGMAX")) |v| std.mem.span(v) else null);
+        const sample_setting = if (std.c.getenv("TF_DS_SAMPLED_HEAD")) |v| std.mem.span(v) else "";
+        m.sampled_enabled = std.mem.eql(u8, sample_setting, "1");
+        m.sampled_observe = m.sampled_enabled or std.mem.eql(u8, sample_setting, "0");
+        if (m.sampled_enabled and (gpu.backend != .hip or o.world != 2)) return error.BadSetting;
         m.amax_ref = 0;
         m.head_counts = @splat(.{});
         if (m.head_argmax != .off and (gpu.backend != .hip or o.world != 2)) {
@@ -696,8 +706,9 @@ pub const Model = struct {
             const keep_flag = " inline_keep=1"; // snap_save also carries the absolute cut; disk layout unchanged
             const tail_flag = " r9_tail_v2=1";
             const pair_flag = " prompt_batch=1"; // handshake only: no change to the ordinary prompt-cache namespace
-            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len + pair_flag.len]u8 = undefined;
-            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "", if (m.prompt_batch) pair_flag else "" });
+            const sampled_flag = sampled_head.planTag(m.sampled_enabled);
+            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len + pair_flag.len + sampled_head.plan_tag.len]u8 = undefined;
+            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "", if (m.prompt_batch) pair_flag else "", sampled_flag });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
@@ -806,6 +817,7 @@ pub const Model = struct {
         errdefer if (gpu.backend == .hip) m.ops.unloadLoop();
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
         // TF_DS_HEAD_ARGMAX needs the kit's glue.argmax_half and glue.head_merge (a kit without them refuses it here)
+        if (m.sampled_enabled and m.ops.head_topk == null) return error.NoHeadTopkKernel;
         if (m.head_argmax != .off and (m.ops.argmax_half == null or m.ops.head_merge == null)) return error.NoHeadArgmaxKernel;
         // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2) needs dense.hip's kernels: refused
         // here, not at its first round (a CUDA build has none)
@@ -923,6 +935,10 @@ pub const Model = struct {
         if (m.head_argmax != .off) {
             try m.rd.useHeadArgmax(&m.eng, &m.arena, m.amax);
             if (m.head_argmax == .check) m.amax_ref = try m.arena.take(o.round_rows * @sizeOf(u32));
+        }
+        if (m.sampled_observe and m.ops.head_topk != null and gpu.backend == .hip and o.world == 2) {
+            try m.rd.useSampledHead(&m.eng, &m.arena);
+            m.sampled_recv = try a.alloc(u8, o.round_rows * o.world * sampled_head.cand_stride);
         }
         if (o.graphs) {
             m.graphs = round.Graphs.init(gpa);
@@ -2189,7 +2205,7 @@ pub const Model = struct {
         }
         round.force_skip = false;
         try m.verifyOnce(rows, absorb);
-        if (m.head_argmax != .off) m.noteHead(rows.ids.len);
+        if (m.head_argmax != .off or m.sampled_observe) m.noteHead(rows.ids.len);
     }
 
     fn verifyOnce(m: *Model, rows: round.Rows, absorb: []const bool) !void {
@@ -2197,6 +2213,7 @@ pub const Model = struct {
         // it. Refused before it runs (lanes.zig ends the offload before its first round; this is every other caller's)
         if (m.r9_want and m.r9 == null and m.eng.sharedOffload() and !round.force_skip) return error.R9700Failed;
         const e = &m.eng;
+        m.sampled_fallback = false;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
@@ -2240,6 +2257,8 @@ pub const Model = struct {
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
+        // The same gathered flags reach both ranks. Complete any second collective before a leader-only helper verdict.
+        if (m.rd.head == .candidates) try m.readSampledHead(rows.ids.len);
         // Tier S: the requests since the last drafter pass were this round's (the report's split by class), then a
         // missed or refused offload refuses the round here too (R9700Failed: lanes.zig runs it again)
         if (m.r9) |*x| x.harvest(.shared);
@@ -2247,6 +2266,27 @@ pub const Model = struct {
         if (m.eng.sharedOffload()) if (m.r9) |*x| try x.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(rows.ids.len);
         if (m.prof) m.t_absorb = m.now() - t1;
+    }
+
+    fn readSampledHead(m: *Model, R: usize) !void {
+        const e = &m.eng;
+        const data = m.sampled_recv[0 .. R * e.world * sampled_head.cand_stride];
+        try gpu.copyD2H(m.ctx.d, data, m.rd.head_candidates);
+        for (0..e.world) |rank| for (0..R) |r| {
+            if (sampled_head.candFlag(data, rank, R, r) == 0) continue;
+            const hn = e.w.head.n;
+            const hl = e.sendOf(m.rd.hl, m.rd.hg, R * hn * 4);
+            m.rd.head_payload.full = try m.rd.gatherHead(e, hl, hn, null);
+            try m.stream.synchronize();
+            try m.coll.check();
+            m.sampled_fallback = true;
+            return;
+        };
+    }
+
+    pub fn roundSampledHead(m: *const Model, rows: usize) ?[]const u8 {
+        if (m.rd.head != .candidates or m.sampled_fallback) return null;
+        return m.sampled_recv[0 .. rows * m.eng.world * sampled_head.cand_stride];
     }
 
     /// Fail the checked round if merged and full-logit argmax IDs differ after synchronization.
@@ -2271,6 +2311,7 @@ pub const Model = struct {
         calls: u64 = 0,
         rows: u64 = 0,
         pairs_bytes: u64 = 0,
+        candidate_bytes: u64 = 0,
         full_bytes: u64 = 0,
         widths: std.StaticBitSet(round.max_rows) = .empty,
     };
@@ -2284,11 +2325,12 @@ pub const Model = struct {
         n.rows += rows;
         n.pairs_bytes += payload.pairs;
         n.full_bytes += payload.full;
+        n.candidate_bytes += payload.candidates;
         // Log the first observation per width and mode, then every hundred, regardless of tracing.
         if (!n.widths.isSet(rows - 1) or n.calls % 100 == 0) {
             n.widths.set(rows - 1);
-            std.log.info("dsv41: head rank={d} mode={s} rows={d} pairs_bytes={d} full_bytes={d} calls_total={d} rows_total={d} pairs_bytes_total={d} full_bytes_total={d}", .{
-                m.rank, @tagName(mode), rows, payload.pairs, payload.full, n.calls, n.rows, n.pairs_bytes, n.full_bytes,
+            std.log.info("dsv41: head rank={d} mode={s} rows={d} pairs_bytes={d} full_bytes={d} calls_total={d} rows_total={d} pairs_bytes_total={d} full_bytes_total={d} candidate_bytes={d} candidate_bytes_total={d}", .{
+                m.rank, @tagName(mode), rows, payload.pairs, payload.full, n.calls, n.rows, n.pairs_bytes, n.full_bytes, payload.candidates, n.candidate_bytes,
             });
         }
     }
@@ -2486,7 +2528,7 @@ pub const Model = struct {
     }
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
-        if (m.rd.head == .argmax) return error.NoFullLogits;
+        if (m.rd.head == .argmax or (m.rd.head == .candidates and !m.sampled_fallback)) return error.NoFullLogits;
         const d = m.ctx.d;
         try m.stream.synchronize();
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logits);
@@ -2495,7 +2537,7 @@ pub const Model = struct {
 
     /// Row `r` of the round's logits on the host (after verify): a constrained greedy row whose argmax its grammar refused.
     pub fn roundLogitsRow(m: *Model, r: usize) ![]const f32 {
-        if (m.rd.head == .argmax) return error.NoFullLogits;
+        if (m.rd.head == .argmax or (m.rd.head == .candidates and !m.sampled_fallback)) return error.NoFullLogits;
         const d = m.ctx.d;
         try m.stream.synchronize();
         const V = m.vocab;

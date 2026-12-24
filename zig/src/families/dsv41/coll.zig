@@ -80,6 +80,7 @@ pub const Phase = enum(u16) {
     draft_embed, // a draft pass's
     // Append the 8-byte half-argmax exchange so existing phase IDs stay unchanged on the wire.
     round_head_amax,
+    round_head_cand, // appended: keep old collective phase numbers
     test_only = 0xffff,
 };
 

@@ -41,6 +41,7 @@ pub const Ops = struct {
     // TF_DS_HEAD_ARGMAX (HIP kit only): a rank's half argmax, (value, local id) a row, and the ranks' merge
     argmax_half: ?gpu.Function = null,
     head_merge: ?gpu.Function = null,
+    head_topk: ?gpu.Function = null,
     gpu_clock: ?gpu.Function, // profiles only
     /// HIP: nanoseconds a tick of the device's constant wall clock in 32.32 fixed point, glue.clock's last parameter
     /// (CUDA's %globaltimer counts nanoseconds itself).
@@ -495,6 +496,19 @@ pub const Ops = struct {
         a.add(@as(u32, @intCast(half)));
         a.add(out);
         try go(o.head_merge orelse return error.NoHeadArgmaxKernel, s, blocks(rows, 32), 32, &a);
+    }
+
+    pub fn headTopk(o: *const Ops, s: gpu.Stream, logits: u64, ld: usize, n: usize, rows: usize, first: bool, want: usize, out: u64, stride: usize) !void {
+        if (rows == 0 or n == 0 or want == 0) return;
+        var a: gpu.Args = .{};
+        a.add(logits);
+        a.add(@as(u64, ld));
+        a.add(@as(c_int, @intCast(n)));
+        a.add(@as(c_int, @intFromBool(first)));
+        a.add(@as(c_int, @intCast(want)));
+        a.add(out);
+        a.add(@as(u64, stride));
+        try go(o.head_topk orelse return error.NoHeadTopkKernel, s, rows, 1024, &a);
     }
 
     /// The GPU clock (ns) into buf[i] when the stream reaches it (a profile; on HIP the wall clock scaled to ns).
