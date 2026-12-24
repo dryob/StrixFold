@@ -178,6 +178,7 @@ pub const frame_protocol = 7;
 
 /// Negotiated before verify: OFF keeps the legacy frame; enabled modes add a mode byte, and check needs an ACK.
 const sampled_head = @import("sampled_head.zig");
+const index_rows = @import("prefill_index_rows.zig");
 
 pub const HeadArgmax = enum { off, on, check };
 
@@ -357,6 +358,7 @@ pub const Model = struct {
     // rows exchange (prompt.engramPeerLoad; the same bits either way)
     engram_rows: bool = true,
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
+    round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: decode rounds exchange the Engram rows (HIP TP2)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
     window_dir: ?[]const u8 = null,
@@ -586,6 +588,11 @@ pub const Model = struct {
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         const split_blas_ws = try prompt.splitBlasWorkspaceSetting(if (std.c.getenv("TF_DS_SPLIT_BLAS_WS")) |v| std.mem.span(v) else null);
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        m.round_engram = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_ROUND_ENGRAM_ROWS")) |v| std.mem.span(v) else null);
+        if (m.round_engram != .off and (gpu.backend != .hip or o.world != 2 or m.split_min == 0 or !m.split_zip or !m.engram_rows)) {
+            std.log.err("dsv41: TF_DS_ROUND_ENGRAM_ROWS needs a TP2 HIP build with the prompt pass's rows exchange (TF_DS_PREFILL_SPLIT > 0, TF_DS_PREFILL_SPLIT_ZIP and TF_DS_ENGRAM_ROWS not 0), whose peer projections it uses", .{});
+            return error.BadSetting;
+        }
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
@@ -875,7 +882,7 @@ pub const Model = struct {
                 m.two.?.rings = &m.rdma_rings.?;
             }
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .r9 = if (m.r9) |*x| x else null, .round_engram = m.round_engram };
         m.eng.round_rows = o.round_rows;
         m.eng.wide_zip = exec_rows > chunk_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
@@ -1050,6 +1057,10 @@ pub const Model = struct {
             };
             try prompt.engramPeerLoad(&m.eng, &m.arena);
         }
+        if (m.round_engram != .off) for (c.engram_layers.slice()) |li| if (!prompt.engramRoundRows(&m.eng, li)) {
+            std.log.err("dsv41: TF_DS_ROUND_ENGRAM_ROWS: Engram layer {d} has no peer projection a decode round can use (engramPeerLoad)", .{li});
+            return error.BadSetting;
+        };
         m.host_pos = try a.alloc(i64, exec_rows);
         m.ids64 = try a.alloc(i64, exec_rows);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
@@ -1229,6 +1240,7 @@ pub const Model = struct {
             .draft_experts = weights.draft_experts_r9700,
             .keep_grain = keep_grain,
             .head_argmax = m.head_argmax,
+            .round_engram = m.round_engram,
         });
         return id;
     }
@@ -1298,6 +1310,7 @@ pub const Model = struct {
         draft_experts: bool = false, // TF_DS_DRAFT_EXPERTS=r9700 (weights.draft_experts_r9700): " draft_experts=r9700", only when on
         keep_grain: usize = chunk_rows, // TF_DS_KEEP_GRAIN: " keep_grain=N", only when not the chunk
         head_argmax: HeadArgmax = .off, // TF_DS_HEAD_ARGMAX: " head_argmax=1|check" last, only when on
+        round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: " round_engram_rows=1|check" after head_argmax=, only when on
     };
 
     /// The handshake's plan text (identity), in `buf`.
@@ -1313,7 +1326,12 @@ pub const Model = struct {
             .on => " head_argmax=1",
             .check => " head_argmax=check head_ack=1",
         };
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const re = switch (p.round_engram) {
+            .off => "",
+            .split => " round_engram_rows=1",
+            .check => " round_engram_rows=check",
+        };
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -1325,6 +1343,7 @@ pub const Model = struct {
             if (p.draft_experts) " draft_experts=r9700" else "",
             grain,
             ha,
+            re,
             p.loop_key,
         });
     }
@@ -2262,6 +2281,7 @@ pub const Model = struct {
         defer m.passLinesWithReport();
         if (m.eng.sharedOffload()) if (m.r9) |*x| try x.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(rows.ids.len);
+        if (m.round_engram == .check) try round.checkEngramRows(e, &m.rd);
         if (m.prof) m.t_absorb = m.now() - t1;
     }
 
@@ -2988,6 +3008,30 @@ test "HEAD_ARGMAX: unset/empty/0 keeps the stock plan; 1 and check alter the han
         try std.testing.expectEqualStrings(id_off, id);
         try std.testing.expectEqualStrings(seed_off, seed);
     }
+}
+
+test "TF_DS_ROUND_ENGRAM_ROWS: off keeps the stock plan; 1 and check come after head_argmax=, before the loop key" {
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+        std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
+        " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=true";
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false };
+    var buf: [768]u8 = undefined; // Model.open's plan buffer
+    try std.testing.expectEqualStrings(stock, try Model.planText(&buf, p)); // the default: today's text, byte for byte
+    p.round_engram = .split;
+    try std.testing.expectEqualStrings(stock ++ " round_engram_rows=1", try Model.planText(&buf, p));
+    p.head_argmax = .check;
+    p.round_engram = .check;
+    try std.testing.expectEqualStrings(stock ++ " head_argmax=check head_ack=1 round_engram_rows=check", try Model.planText(&buf, p));
+    var key: [144]u8 = undefined;
+    p.loop_key = try Model.loopKey(&key, "effort_think", 0.15, @splat(1));
+    const with_loop = try Model.planText(&buf, p);
+    try std.testing.expect(std.mem.endsWith(u8, with_loop, " round_engram_rows=check" ++ " loop=2:effort_think:3e19999a:0101010101010101010101010101010101010101010101010101010101010101"));
+    // every optional setting at its longest still fits Model.open's buffer
+    const id16 = "0123456789abcdef";
+    const longest = try Model.planText(&buf, .{ .loop_key = p.loop_key, .drafts = false, .engram = false, .graphs = false, .pool = 16777216, .context = 10485760, .streams = max_streams, .round_rows = 48, .replay_floor = false, .aux = "index,hc,gate,idxw,rope", .gather = try Model.gatherOrder(&gb, chunk_rows, false, false), .engram_rows = false, .deploy = id16, .bundle = id16, .conf = id16, .strict = false, .disk = true, .edit = "dual3-" ++ id16, .hc_inline = true, .image_rows = image_rows_max, .shared_fuse = true, .r9700 = true, .embed_link = true, .draft_experts = true, .keep_grain = 16, .head_argmax = .check, .round_engram = .check });
+    try std.testing.expect(std.mem.indexOf(u8, longest, " head_ack=1 round_engram_rows=check loop=2:") != null);
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

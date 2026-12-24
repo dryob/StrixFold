@@ -81,6 +81,8 @@ pub const Phase = enum(u16) {
     // Append the 8-byte half-argmax exchange so existing phase IDs stay unchanged on the wire.
     round_head_amax,
     round_head_cand, // appended: keep old collective phase numbers
+    round_engram_rows, // TF_DS_ROUND_ENGRAM_ROWS: the ranks' Engram input rows, bf16 [R, engram_wkv.k]
+    round_engram_sums, // TF_DS_ROUND_ENGRAM_ROWS: each rank's column half of the projections' sum, bf16 [R, engram_wkv.n / 2]
     test_only = 0xffff,
 };
 
