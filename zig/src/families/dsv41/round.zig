@@ -31,6 +31,8 @@ const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
 const loop_mod = @import("loop.zig");
 
+const sampled_head = @import("sampled_head.zig");
+
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
 const Chunk = prompt.Chunk;
@@ -130,6 +132,7 @@ pub const Rows = struct {
     windows: ?[]const Window = null,
     /// TF_DS_HEAD_ARGMAX: how the round's head ends, as agreed in the verify frame.
     head: HeadMode = .full,
+    head_want: u8 = 0,
 
     fn slotOf(r: Rows, i: usize) i64 {
         return if (r.slots) |v| v[i] else 0;
@@ -146,12 +149,12 @@ pub const Rows = struct {
 pub const Window = struct { row: usize, n: usize, seq: []const i32 };
 
 /// Decode head exchange: gather full logits, merge half-argmax pairs, or run both and compare in Model.verify.
-pub const HeadMode = enum(u8) { full = 0, argmax = 1, check = 2 }; // from orenaksakal/StrixFold 26619c3
+pub const HeadMode = enum(u8) { full = 0, argmax = 1, check = 2, candidates = 3 }; // from orenaksakal/StrixFold 26619c3
 
 /// A rank's half-argmax pair: tf_ds_glue_argmax_half's 8-byte output, tf_ds_glue_head_merge's input.
 pub const HeadPair = extern struct { v: f32, id: u32 };
 
-const HeadPayload = struct { full: usize = 0, pairs: usize = 0 };
+const HeadPayload = struct { full: usize = 0, pairs: usize = 0, candidates: usize = 0 };
 
 /// The index tensors rounds.py's _ix makes from a round's inputs, by row (int64 [R] each, gi [R, 2]).
 const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
@@ -261,6 +264,8 @@ pub const Round = struct {
     hpair: u64 = 0,
     head: HeadMode = .full,
     amax: u64 = 0,
+    head_candidates: u64 = 0,
+    head_want: u8 = 0,
     head_payload: HeadPayload = .{},
     taps: u64, // bf16 [R, taps * D]
     loop_on: bool = false, // selected per round by the model, before capture or eager execution
@@ -472,6 +477,26 @@ pub const Round = struct {
     pub fn useHeadArgmax(rd: *Round, e: *const Engine, a: *prompt.Arena, amax: u64) !void {
         rd.hpair = try a.take(e.world * e.round_rows * @sizeOf(HeadPair));
         rd.amax = amax;
+    }
+
+    pub fn useSampledHead(rd: *Round, e: *const Engine, a: *prompt.Arena) !void {
+        rd.head_candidates = try a.take(e.world * e.round_rows * sampled_head.cand_stride);
+    }
+
+    // Same full gather as stock; a flagged candidate round calls this without replaying the decoder.
+    pub fn gatherHead(rd: *Round, e: *const Engine, hl: u64, hn: usize, probe: ?Probe) !usize {
+        const R = rd.r;
+        const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else hn;
+        var bytes: usize = 0;
+        if (two2d(e)) |tw| {
+            try tw.quarters(e, hl, rd.hg, R, tw.hw, 4);
+        } else {
+            try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, e.w.layers.len));
+            bytes = R * hn * @sizeOf(f32);
+        }
+        try Probe.check(probe, .head_gather, e.w.layers.len, rd.hg);
+        for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+        return bytes;
     }
 
     /// The mixes' side work (the dots of the stored streams and the Sinkhorn) on a stream of its own, as the served
@@ -1144,6 +1169,7 @@ pub const Graphs = struct {
         stretch: u32,
         skip_shared: u8 = 0,
         head: HeadMode = .full,
+        head_want: u8 = 0,
         grace: bool = false,
         offload: bool = false,
         loops: bool = false,
@@ -1290,6 +1316,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.r = R;
     // Probe consumers and the four-rank split always use the full head.
     rd.head = if (probe != null or two2d(e) != null) .full else rows.head;
+    rd.head_want = rows.head_want;
     // kernels.round_rows(): up to the round's bound its rows take the row-invariant decode kernels
     const bound = tri.decode_rows;
     tri.decode_rows = e.round_rows;
@@ -1343,6 +1370,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
                 .stretch = sn,
                 .skip_shared = rd.skip_shared,
                 .head = head,
+                .head_want = if (head == .candidates) rd.head_want else 0,
                 .grace = graced,
                 .offload = offload,
                 .loops = stretchLoop(e, rd, li, end) != null,
@@ -1506,18 +1534,15 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
     try Probe.check(probe, .head_cols, w.layers.len, hl);
     const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
-    if (rd.head != .argmax) {
-        if (two2d(e)) |tw| {
-            try tw.quarters(e, hl, rd.hg, R, tw.hw, 4);
-        } else {
-            const count = R * hn;
-            try e.gatherF32(hl, rd.hg, count, .at(.round_head, w.layers.len));
-            cy.head_payload.full = count * @sizeOf(f32);
-        }
-        try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
-        for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    if (rd.head == .full or rd.head == .check) cy.head_payload.full = try rd.gatherHead(e, hl, hn, probe);
+    if (rd.head == .candidates) {
+        const bytes = R * sampled_head.cand_stride;
+        const send = rd.head_candidates + @as(u64, e.comm.rank) * bytes;
+        try e.ops.headTopk(e.s, hl, hn, hn, R, e.comm.rank == 0, rd.head_want, send, sampled_head.cand_stride);
+        try e.comm.allGather(.at(.round_head_cand, w.layers.len), send, rd.head_candidates, bytes, .u8, e.s);
+        cy.head_payload.candidates = bytes;
     }
-    if (rd.head != .full) {
+    if (rd.head == .argmax or rd.head == .check) {
         // The same head GEMM produces hl; only the exchange changes to one 8-byte pair per row and rank.
         if (gpu.backend != .hip or e.world != 2 or rd.hpair == 0 or rd.amax == 0) return error.BadHeadMode;
         const bytes = R * @sizeOf(HeadPair);
@@ -1528,7 +1553,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try e.ops.headMerge(e.s, rd.hpair, R, e.world, hh, rd.amax);
     }
     try rd.mark(e, .head);
-    if (rd.head != .argmax) try Probe.check(probe, .logits, w.layers.len, rd.logits);
+    if (rd.head == .full or rd.head == .check) try Probe.check(probe, .logits, w.layers.len, rd.logits);
     if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 

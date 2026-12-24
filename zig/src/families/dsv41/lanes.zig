@@ -21,6 +21,7 @@ const ipc = @import("tail_ipc.zig");
 const coll_mod = @import("coll.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
+const sampled_head = @import("sampled_head.zig");
 const sampling = @import("sampling.zig");
 const link = @import("link.zig");
 const disk_mod = @import("disk.zig");
@@ -283,17 +284,33 @@ pub const Reader = struct {
     }
 };
 
-/// The verify prefix after kind and step. OFF has no mode byte; the handshake already checked the setting.
+// A negotiated sampled peer can use mode 3 and its width; the legacy layout remains unchanged otherwise.
 fn writeVerifyHead(w: *Wire, gpa: std.mem.Allocator, nw: usize, setting: model.HeadArgmax, head: round.HeadMode) !void {
-    try w.int(gpa, u32, @intCast(nw));
-    if (setting != .off) try w.int(gpa, u8, @backingInt(head));
+    try writeVerifyHeadSampled(w, gpa, nw, setting, false, head, 0);
 }
 
-fn readVerifyHead(r: *Reader, setting: model.HeadArgmax) !struct { count: u32, mode: round.HeadMode } {
+fn writeVerifyHeadSampled(w: *Wire, gpa: std.mem.Allocator, nw: usize, setting: model.HeadArgmax, sampled: bool, head: round.HeadMode, want: u8) !void {
+    try w.int(gpa, u32, @intCast(nw));
+    if (setting != .off or sampled) try w.int(gpa, u8, @backingInt(head));
+    if (head == .candidates) try w.int(gpa, u8, want);
+}
+
+const VerifyHead = struct { count: u32, mode: round.HeadMode, want: u8 = 0 };
+
+fn readVerifyHead(r: *Reader, setting: model.HeadArgmax) !VerifyHead {
+    return readVerifyHeadSampled(r, setting, false);
+}
+
+fn readVerifyHeadSampled(r: *Reader, setting: model.HeadArgmax, sampled: bool) !VerifyHead {
     const nw = try r.int(u32);
     if (nw == 0 or nw > max_streams) return error.BadFrame;
-    if (setting == .off) return .{ .count = nw, .mode = .full };
+    if (setting == .off and !sampled) return .{ .count = nw, .mode = .full };
     const mode = std.enums.fromInt(round.HeadMode, try r.int(u8)) orelse return error.BadFrame;
+    if (mode == .candidates and sampled) {
+        const want = try r.int(u8);
+        if (!sampled_head.wireWidth(want)) return error.BadFrame;
+        return .{ .count = nw, .mode = mode, .want = want };
+    }
     if (mode != .full and mode != model.decodeHead(setting, true, false, false)) return error.BadFrame;
     return .{ .count = nw, .mode = mode };
 }
@@ -375,6 +392,7 @@ pub const Built = struct {
     absorb: [max_streams]bool = undefined,
     r: usize = 0,
     n: usize = 0,
+    head_want: u8 = 0,
     head: round.HeadMode = .full, // redo repeats the agreed head mode
 
     /// Each window's ids written at its positions in its slot's sequence (the rows past them dropped: the rejected
@@ -384,6 +402,7 @@ pub const Built = struct {
         b.r = 0;
         b.n = wins.len;
         b.head = head;
+        b.head_want = 0;
         for (wins, 0..) |w, i| {
             if (w.slot >= max_streams or w.ids.len == 0) return error.BadRound;
             if (b.r + w.ids.len > max_rows) return error.WindowTooWide;
@@ -409,7 +428,7 @@ pub const Built = struct {
     pub fn last(b: *Built) !round.Rows {
         const R = b.r;
         if (R == 0 or b.n == 0) return error.BadRound;
-        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n], .head = b.head };
+        return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n], .head = b.head, .head_want = b.head_want };
     }
 };
 
@@ -1852,13 +1871,21 @@ pub const Lanes = struct {
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
         var greedy = true;
+        var candidate_width: u8 = 0;
+        var candidate_eligible = m.sampled_enabled;
+        var saw_greedy = false;
         var constrained = false;
         for (windows, 0..) |w, k| {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                greedy = false;
-            };
+            if (w.stream.sampling) |sm| {
+                if (sm.temperature > 0) {
+                    greedy = false;
+                    if (sampled_head.width(sm.top_k)) |width| {
+                        candidate_width = @max(candidate_width, width);
+                    } else candidate_eligible = false;
+                } else saw_greedy = true;
+            } else saw_greedy = true;
             constrained = constrained or l.grammar != null;
             const rows = w.rows();
             if (rows > window_rows and (windows.len != 1 or !w.copy_only or w.held != 0 or w.early or
@@ -1880,11 +1907,16 @@ pub const Lanes = struct {
             if (!try self.yieldRound()) try self.prepareOffload(wins[0..windows.len]);
         }
         const traced_source = tracedSource(greedy);
-        const head = model.decodeHead(m.head_argmax, greedy, constrained, logits_sha or traced_source != .none);
+        const full_logits = logits_sha or traced_source != .none;
+        const head: round.HeadMode = if (!greedy and !saw_greedy and !constrained and !full_logits and candidate_eligible)
+            .candidates
+        else
+            model.decodeHead(m.head_argmax, greedy, constrained, full_logits);
+        const head_want = if (head == .candidates) candidate_width else 0;
         const t0 = m.now();
         const verify_step = self.step;
         if (try self.begin(.verify)) {
-            try writeVerifyHead(&self.wire, gpa, windows.len, m.head_argmax, head);
+            try writeVerifyHeadSampled(&self.wire, gpa, windows.len, m.head_argmax, m.sampled_enabled, head, head_want);
             if (m.loop != null) try self.wire.int(gpa, u8, @intFromBool(m.rd.loop_on));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
@@ -1897,7 +1929,9 @@ pub const Lanes = struct {
             try self.flush();
         }
         const t1 = m.now();
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len], head);
+        var rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len], head);
+        rows.head_want = head_want;
+        self.built.head_want = head_want;
         verifyOnLeader(m, self.peer, verify_step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms) catch |err| {
             if (err != error.R9700Failed) return err;
             // Tier S's fallback: the round's sums lack the shared expert, none of its results was read. The breaker
@@ -1911,7 +1945,8 @@ pub const Lanes = struct {
         };
         const t2 = m.now();
         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
-        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
+        const compact = m.roundSampledHead(rows.ids.len);
+        const logits: []const f32 = if (greedy or compact != null) &.{} else try m.roundLogits(rows.ids.len);
         const traced: []const f32 = switch (traced_source) {
             .none => &.{},
             .fetch => try m.roundLogits(rows.ids.len),
@@ -1938,7 +1973,16 @@ pub const Lanes = struct {
                 try self.drawWindow(c, w, ids[k][0..w.rows()], tokens, logits, row0, o.sampled);
                 l.grammar_rows += w.rows();
                 l.grammar_ns += m.now() - g0;
-            } else for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+            } else {
+                for (0..w.rows()) |r| {
+                    if (compact) |data| {
+                        const sm: ?sampling.Sampling = if (w.stream.sampling) |s| .{
+                            .seed = s.seed, .temperature = s.temperature, .top_k = s.top_k, .top_p = s.top_p, .min_p = s.min_p,
+                        } else null;
+                        o.sampled[r] = try sampled_head.draw(data, rows.ids.len, row0 + r, m.eng.world, m.w.head.n, head_want, w.positions[r], sm);
+                    } else o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+                }
+            }
             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
             l.nheld = 0;
@@ -3221,7 +3265,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
             },
             .verify => {
-                const head = try readVerifyHead(&r, m.head_argmax);
+                const head = try readVerifyHeadSampled(&r, m.head_argmax, m.sampled_enabled);
                 m.rd.loop_on = m.loop != null and (try r.int(u8)) != 0;
                 const nw = head.count;
                 var wins: [max_streams]Win = undefined;
@@ -3235,7 +3279,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
                 }
                 try r.end();
-                const rows = try built.build(gpa, &seqs, wins[0..nw], head.mode);
+                var rows = try built.build(gpa, &seqs, wins[0..nw], head.mode);
+                rows.head_want = head.want;
+                built.head_want = head.want;
                 defer r9700.plain_round = false;
                 try verifyOnFollower(m, peer, step - 1, rows, built.absorb[0..nw], HeadVerdict.timeout_ms);
                 if (m.prof) {
@@ -3583,6 +3629,26 @@ test "HEAD_ARGMAX verify prefix preserves OFF bytes and rejects unnegotiated mod
     r = .{ .b = &.{ 1, 0, 0, 0, 1 } };
     try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .check));
     r = .{ .b = &.{ 1, 0, 0, 0, 255 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .on));
+}
+
+test "sampled verify prefix carries width and leaves the following slot intact" {
+    const a = std.testing.allocator;
+    for ([_]model.HeadArgmax{ .off, .on, .check }) |setting| {
+        var w: Wire = .{};
+        defer w.deinit(a);
+        try writeVerifyHeadSampled(&w, a, 1, setting, true, .candidates, 64);
+        try w.int(a, u32, 7);
+        var r: Reader = .{ .b = w.buf.items };
+        const head = try readVerifyHeadSampled(&r, setting, true);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 3, 64 }, w.buf.items[0..r.at]);
+        try std.testing.expectEqual(round.HeadMode.candidates, head.mode);
+        try std.testing.expectEqual(@as(u8, 64), head.want);
+        try std.testing.expectEqual(@as(u32, 7), try r.int(u32));
+    }
+    var r: Reader = .{ .b = &.{ 1, 0, 0, 0, 3, 65 } };
+    try std.testing.expectError(error.BadFrame, readVerifyHeadSampled(&r, .off, true));
+    r = .{ .b = &.{ 1, 0, 0, 0, 3, 64 } };
     try std.testing.expectError(error.BadFrame, readVerifyHead(&r, .on));
 }
 

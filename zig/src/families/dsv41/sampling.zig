@@ -67,7 +67,7 @@ pub fn pairwiseSum(a: []const f64) f64 {
 }
 
 /// a before b in np.lexsort((ids, -values))'s order: the larger value, then the lower id.
-fn before(va: f32, ia: i64, vb: f32, ib: i64) bool {
+pub fn before(va: f32, ia: i64, vb: f32, ib: i64) bool {
     return va > vb or (va == vb and ia < ib);
 }
 
