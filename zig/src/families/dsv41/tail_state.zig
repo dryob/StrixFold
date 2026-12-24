@@ -31,6 +31,8 @@ pub const Cursor = struct {
 pub const State = struct {
     enabled: bool = false,
     client: @import("tail_ipc.zig").Client = .{},
+    /// Rank 0: positions the helper's P14 pack holds (TF_DS_TAIL_LIMIT). A batch past it goes to TP2 instead.
+    limit: usize = std.math.maxInt(usize),
     running: bool = false,
     cursor: Cursor = .{},
     slot: usize = 0,
@@ -53,6 +55,11 @@ pub const State = struct {
     }
     fn image(t: *const State, start: usize, i: usize) u64 {
         return t.snapshots + (1 + 2 * ((start / batch) % 2) + i) * t.stride;
+    }
+    /// Rank 0: the connected helper can take the batch at `at`. A closed connection or a batch past the
+    /// pack's positions leaves the rows to TP2, the path a co-tenant yield already takes mid-pass.
+    pub fn fits(t: *const State, at: usize) bool {
+        return t.client.fd >= 0 and at <= t.limit and t.limit - at >= batch;
     }
     pub fn begin(t: *State, m: anytype, request: u64) !void {
         return t.beginSlice(m, request, 0);

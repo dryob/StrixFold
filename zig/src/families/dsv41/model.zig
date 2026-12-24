@@ -585,6 +585,13 @@ pub const Model = struct {
             std.c.getenv("TF_DS_TAIL_SOCKET") orelse return error.BadSetting
         else
             null;
+        // The helper's P14 pack holds this many positions (its header `limit`); later batches go to TP2.
+        if (tail_socket != null) {
+            if (std.c.getenv("TF_DS_TAIL_LIMIT")) |v| {
+                m.tail.limit = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting;
+                std.log.info("dsv41: P14 tail takes positions below {d}; the rest of a longer prompt prefills on TP2", .{m.tail.limit});
+            }
+        }
         errdefer m.tail.client.close();
         m.tail_dump = if (gpu.backend == .hip and o.rank == 0 and exec_rows == 4096)
             (if (std.c.getenv("TF_DS_TAIL_CAPTURE")) |v| std.mem.span(v) else null) else null;
