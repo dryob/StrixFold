@@ -188,6 +188,38 @@ test "recurrent loop policy follows effective thinking and effort" {
     for (cases) |c| try std.testing.expectEqual(c[3], resolveLoopPolicy(c[0], c[1], c[2]));
 }
 
+/// Reply tokens kept for the answer: thinking that reaches `max_tokens - reserve` is closed and the reply goes on
+/// to its content. `TF_THINK_ANSWER_RESERVE` (tokens, default 4096; `0` turns it off).
+fn answerReserveFromEnv() u32 {
+    const v = std.c.getenv("TF_THINK_ANSWER_RESERVE") orelse return default_answer_reserve;
+    return std.fmt.parseInt(u32, std.mem.span(v), 10) catch default_answer_reserve;
+}
+
+const default_answer_reserve: u32 = 4096;
+
+/// The thinking budget for a reply of `max_tokens`: the request's (or server's) budget, cut down so that `reserve`
+/// tokens stay for the answer. The reserve is at most half the reply, so a small `max_tokens` still thinks.
+/// 0: no budget.
+fn answerReserveBudget(max_tokens: u32, budget: i64, reserve: u32) u32 {
+    const asked: u32 = if (budget > 0) @intCast(@min(budget, std.math.maxInt(u32))) else 0;
+    if (reserve == 0 or max_tokens < 2) return asked;
+    const room = max_tokens - @min(reserve, max_tokens / 2);
+    return if (asked > 0) @min(asked, room) else room;
+}
+
+test "thinking leaves the answer reserve of max_tokens" {
+    try std.testing.expectEqual(@as(u32, 20480), answerReserveBudget(24576, 0, 4096));
+    try std.testing.expectEqual(@as(u32, 61440), answerReserveBudget(65536, 0, 4096));
+    try std.testing.expectEqual(@as(u32, 1000), answerReserveBudget(24576, 1000, 4096)); // a tighter budget stays
+    try std.testing.expectEqual(@as(u32, 20480), answerReserveBudget(24576, 30000, 4096)); // a looser one is cut
+    try std.testing.expectEqual(@as(u32, 4096), answerReserveBudget(8192, 0, 4096));
+    try std.testing.expectEqual(@as(u32, 3000), answerReserveBudget(6000, 0, 4096)); // half of a small reply
+    try std.testing.expectEqual(@as(u32, 8), answerReserveBudget(16, 0, 4096));
+    try std.testing.expectEqual(@as(u32, 0), answerReserveBudget(24576, 0, 0)); // reserve off: no budget
+    try std.testing.expectEqual(@as(u32, 1000), answerReserveBudget(24576, 1000, 0));
+    try std.testing.expectEqual(@as(u32, 0), answerReserveBudget(1, 0, 4096));
+}
+
 /// A request rendered and checked but not submitted; it holds the preparing count until generate or release.
 pub const Prepared = struct {
     input: Input,
@@ -282,8 +314,9 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         const budget_field = f.get("thinking_budget");
         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
-        if ((budget > 0 or request.loop_guard or request.loop_policy == .think_only) and srv.think_close.len > 0) {
-            if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+        const capped = answerReserveBudget(request.max_tokens, budget, answerReserveFromEnv());
+        if ((capped > 0 or request.loop_guard or request.loop_policy == .think_only) and srv.think_close.len > 0) {
+            if (capped > 0) request.think_budget = capped;
             request.think_close = srv.think_close;
             request.think_end = srv.think_close_end;
         }

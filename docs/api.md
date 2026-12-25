@@ -237,6 +237,12 @@ The cut depends on token count, so serial and drafted decoding use the same cut.
 earlier is left alone. The MLX engine forces the close inside its rounds; CUDA stops the engine at the cut and
 decodes on from the reply, as for a required tool call.
 
+Thinking also keeps room for the answer: a thinking reply's budget is at most `max_tokens` minus an answer reserve,
+`TF_THINK_ANSWER_RESERVE` tokens (default `4096`, `0` turns it off), and the reserve is at most half of
+`max_tokens`. A reply that is still thinking when it reaches that point is closed as above and writes its answer in
+the remaining tokens, instead of ending at `max_tokens` with empty or cut-off content. A smaller `thinking_budget`
+stays as asked.
+
 The native `--loop-guard` flag is off by default in the binary; the served pair turns it on (serve.conf's
 `LOOP_GUARD=1`, the default). It watches only an open think block. It closes a repeated exact cycle of at most 64 tokens
 after 256 predecessor matches, when the detected region starts at least 64 reply tokens in; the reply continues after
