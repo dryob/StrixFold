@@ -10,6 +10,9 @@ pub const Result = union(enum) {
 };
 
 const max_depth = 900; // nesting past this answers as Python's RecursionError does
+/// Values one document may hold. The longest prompt of token ids fits with room; without a limit a 32 MiB body of tiny
+/// values parses to 2 GB.
+const max_values = 3 << 19;
 
 const Failure = error{ Syntax, OutOfMemory };
 
@@ -72,6 +75,7 @@ const Parser = struct {
     a: Allocator,
     s: []const u8,
     pos: usize = 0,
+    values: usize = 0,
     message: []const u8 = "",
 
     fn skip(p: *const Parser, at: usize) usize {
@@ -105,6 +109,11 @@ const Parser = struct {
 
     fn value(p: *Parser, at: usize, depth: usize) Failure!Value {
         if (at >= p.s.len) return p.syntax("Expecting value", at);
+        p.values += 1;
+        if (p.values > max_values) {
+            p.message = try std.fmt.allocPrint(p.a, "the JSON holds more than {d} values", .{max_values});
+            return error.Syntax;
+        }
         switch (p.s[at]) {
             '"' => return .{ .string = try p.string(at + 1) },
             '{' => {
@@ -313,6 +322,22 @@ pub fn wtf8Encode(code: u21, buf: *[4]u8) usize {
     buf[2] = @intCast(0x80 | ((code >> 6) & 0x3f));
     buf[3] = @intCast(0x80 | (code & 0x3f));
     return 4;
+}
+
+test "a document of more values than any request needs is refused as it is read" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try a.alloc(u8, 2 * max_values + 1); // [0,0,...,0]: the list and its zeros
+    for (text, 0..) |*c, i| c.* = if (i % 2 == 0) ',' else '0';
+    text[0] = '[';
+    text[text.len - 1] = ']';
+    const r = try parse(a, text);
+    try std.testing.expectEqualStrings("the JSON holds more than 1572864 values", r.err);
+    text[text.len - 3] = ']'; // one zero fewer
+    text[text.len - 2] = ' ';
+    text[text.len - 1] = ' ';
+    try std.testing.expectEqual(@as(usize, max_values - 1), (try parse(a, text)).ok.array.len);
 }
 
 test "python messages" {
