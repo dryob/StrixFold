@@ -1,4 +1,4 @@
-# m5-usb4: the USB4 host-to-host setting on a Bosgame M5
+# m5-usb4: the USB4 host-to-host setting on a Bosgame M5 or GMKtec EVO-X2
 
 Optional and advanced. What it does to StrixFold (+1–2% decode, +6% prompt reading) and why it is optional are in
 [BOSGAME-M5.md](../../docs/BOSGAME-M5.md#optional-the-host-to-host-setting). Read the risk there first: the module
@@ -7,11 +7,17 @@ sends a message to the chip's system management unit (SMU), and a wrong one can 
 | File | What it is |
 |---|---|
 | `bos_usb4h2h.c`, `Makefile` | A Linux kernel module that sends AMD's "USB4 H2H Enhancement" to both USB4 routers through the SMU mailbox the BIOS uses, as Bosgame's BIOS 1.10 does at start-up. GPL-2.0, as kernel modules are (`COPYING`). |
-| `m5-usb4` | `status` (each cable's partner and speed, and whether the controllers are kept awake), `awake` (keeps the USB4 controllers and routers out of runtime sleep), `h2h` (applies the setting). Runs only on the AXB35-02 board the M5 is built on, and loads only a module whose SHA-256 you pin in it. |
+| `m5-usb4` | `status` (each cable's partner and speed, and whether the controllers are kept awake), `awake` (keeps the USB4 controllers and routers out of runtime sleep), `h2h` (applies the setting). Runs only on the AXB35-02 board the M5 is built on and on the EVO-X2, finds the two USB4 controllers by PCI ID (`1022:158d` and `1022:158e`), and loads only a module whose SHA-256 you pin in it. |
+| `test_m5_usb4.sh` | Tests `m5-usb4` against a fake `/sys`, with nothing loaded or reset. Needs no root and no Strix Halo box. |
 | `m5-usb4.service` | At every start: `awake`, then `h2h`, before the network comes up. |
 
 Everything below runs on each M5, with the 7.2.7 kernel and Secure Boot set up as in
 [BOSGAME-M5.md](../../docs/BOSGAME-M5.md). We apply the setting on both boxes of a pair.
+
+**On an EVO-X2:** an owner measured 30.8 Gb/s on one cable with the module, up from 9.0-9.3
+([#145](https://github.com/Shoestring-dev/StrixFold/issues/145)), applying it with another script. `m5-usb4` accepts the
+board since then, but nobody has run its `h2h` on one yet. Run `sudo m5-usb4 status` first: it should name your partner
+box on both cables.
 
 ## Build and sign
 

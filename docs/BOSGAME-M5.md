@@ -382,7 +382,7 @@ means:
 5. load the drivers back. The cables drop for about 10–20 s.
 
 A restart loses it, so it has to be applied again at every start. The module's source, a script that does these steps
-(it runs only on an AXB35-02 board and only loads a module whose SHA-256 you've pinned) and a service that applies it at
+(it runs only on an AXB35-02 board or a GMKtec EVO-X2, and only loads a module whose SHA-256 you've pinned) and a service that applies it at
 boot are in [tools/m5-usb4/](../tools/m5-usb4/README.md), with build, signing and install steps.
 
 **The risk.** The module talks to the chip's system management unit (SMU) through the mailbox the BIOS uses. It sends a

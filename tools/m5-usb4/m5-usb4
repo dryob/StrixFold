@@ -1,6 +1,7 @@
 #!/bin/bash
-# m5-usb4: USB4 fixes for a Bosgame M5 pair. Run as root, installed root-owned at /usr/local/sbin/m5-usb4; it refuses
-# any board but the Sixunited AXB35-02 the M5 is built on. See README.md.
+# m5-usb4: USB4 fixes for a Bosgame M5 or GMKtec EVO-X2 pair. Run as root, installed root-owned at
+# /usr/local/sbin/m5-usb4; it refuses any board but the Sixunited AXB35-02 the M5 is built on and the EVO-X2's, and
+# finds the chip's two USB4 controllers by PCI ID, because their addresses differ between boxes. See README.md.
 #   m5-usb4 status   each cable's partner and trained speed; whether the controllers are kept awake
 #   m5-usb4 awake    keep the USB4 controllers and routers out of runtime sleep, so a partner coming back after a restart
 #                    is noticed (one of our boxes missed its partner's return until it was restarted too)
@@ -13,8 +14,31 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 MOD=/usr/local/lib/m5-usb4/bos_usb4h2h.ko
 SHA=  # the sha256sum of YOUR signed bos_usb4h2h.ko (README.md); h2h refuses to run while this is empty
 die() { echo "m5-usb4: $*" >&2; exit 2; }
-[ "$(cat /sys/class/dmi/id/board_name 2>/dev/null)" = "AXB35-02" ] || die "not an AXB35-02 board"
+case "$(cat /sys/class/dmi/id/board_name 2>/dev/null)" in
+  AXB35-02|GMKtec) ;;  # GMKtec: the EVO-X2; other GMKtec boxes are stopped by the controller check below
+  *) die "not an AXB35-02 (Bosgame M5) or GMKtec EVO-X2 board" ;;
+esac
 nhis() { ls -d /sys/bus/pci/drivers/thunderbolt/0000:* 2>/dev/null | xargs -rn1 basename; }
+
+# the PCI addresses of Strix Halo's two USB4 controllers, AMD 1022:158d then 1022:158e
+usb4s() {
+  local id p
+  for id in 0x158d 0x158e; do
+    for p in /sys/bus/pci/devices/0000:*; do
+      [ "$(cat "$p/vendor" 2>/dev/null)" = 0x1022 ] && [ "$(cat "$p/device" 2>/dev/null)" = "$id" ] && basename "$p"
+    done
+  done
+  return 0
+}
+USB4=$(usb4s)
+[ "$(wc -w <<< "$USB4")" -eq 2 ] || die "expected this chip's two USB4 controllers (1022:158d and 1022:158e), found: $(echo ${USB4:-none})"
+
+# partner ADDRESS: the sysfs folder of whatever is on the other end of that controller's cable; empty when nothing is
+partner() {
+  local d
+  for d in "/sys/bus/pci/devices/$1"/domain*/*-0/*-[1-9]; do [ -e "$d/device_name" ] && { echo "$d"; break; }; done
+  return 0
+}
 
 awake() {
   for p in $(nhis); do echo on > "/sys/bus/pci/devices/$p/power/control"; done
@@ -23,11 +47,18 @@ awake() {
 }
 
 speeds() {
-  for d in 0 1; do
-    p=/sys/bus/thunderbolt/devices/$d-2
-    if [ -e "$p/device_name" ]; then echo "cable $d: $(cat $p/device_name) $(cat $p/rx_speed) x$(cat $p/rx_lanes)"
+  local d=0 c p
+  for c in $USB4; do
+    p=$(partner "$c")
+    if [ -n "$p" ]; then echo "cable $d: $(cat "$p/device_name") $(cat "$p/rx_speed") x$(cat "$p/rx_lanes")"
     else echo "cable $d: no partner"; fi
+    d=$((d + 1))
   done
+}
+
+linked() {
+  local c
+  for c in $USB4; do [ -n "$(partner "$c")" ] || return 1; done
 }
 
 case "${1:-status}" in
@@ -40,17 +71,20 @@ case "${1:-status}" in
     [ -n "$SHA" ] || die "pin your module's SHA-256 in $0 first (SHA=)"
     [ "$(stat -c %U:%a "$MOD")" = "root:644" ] || die "$MOD is not root-owned 644"
     [ "$(sha256sum "$MOD" | cut -d' ' -f1)" = "$SHA" ] || die "$MOD does not match the pinned SHA-256"
+    for p in $USB4; do  # checked before the driver goes: without this reset the routers never read the setting
+      grep -qw acpi "/sys/bus/pci/devices/$p/reset_method" || die "$p has no ACPI reset"
+    done
     trap 'modprobe thunderbolt || true; modprobe thunderbolt_net || true; awake || true' EXIT  # the driver always comes back
     modprobe -r thunderbolt_net thunderbolt
     insmod "$MOD" enable=1
     dmesg | grep bos_usb4h2h | tail -2 | cut -c16-150
     rmmod bos_usb4h2h
-    for p in $(ls -d /sys/bus/pci/devices/0000:c5:00.[56] 2>/dev/null | xargs -rn1 basename); do
+    for p in $USB4; do
       d=/sys/bus/pci/devices/$p; rm_was=$(cat $d/reset_method)
       echo acpi > $d/reset_method; echo 1 > $d/reset; echo "$rm_was" > $d/reset_method; echo "$p reset"
     done
     modprobe thunderbolt; modprobe thunderbolt_net; awake
-    for _ in $(seq 1 30); do [ -e /sys/bus/thunderbolt/devices/0-2 ] && [ -e /sys/bus/thunderbolt/devices/1-2 ] && break; sleep 1; done
+    for _ in $(seq 1 30); do linked && break; sleep 1; done
     sleep 3
     command -v ifup >/dev/null && { ifup thunderbolt0 2>/dev/null || true; ifup thunderbolt1 2>/dev/null || true; }
     speeds ;;
