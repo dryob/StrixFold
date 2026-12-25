@@ -266,6 +266,27 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
         .imports = &.{ .{ .name = "engine_api", .module = eng.api }, .{ .name = "tokenizer", .module = mods.tokenizer }, .{ .name = "template", .module = template } },
     });
     b.step("test-server", "The server's unit tests on this host").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server })).step);
+    // the frozen server parity goldens, checked by Zig driving fake_serve
+    const fake_serve = b.addExecutable(.{ .name = "fake_serve", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/server/fake_serve.zig"),
+        .target = host,
+        .optimize = .debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "server", .module = server }, .{ .name = "engine_api", .module = eng.api }, .{ .name = "tokenizer", .module = mods.tokenizer }, .{ .name = "template", .module = template } },
+    }) });
+    const golden_check = b.addExecutable(.{ .name = "golden_check", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/server/golden_check.zig"),
+        .target = host,
+        .optimize = .debug,
+        .link_libc = true,
+    }) });
+    const golden_run = b.addRunArtifact(golden_check);
+    golden_run.addArtifactArg(fake_serve);
+    golden_run.addFileArg(b.path("zig/tests/server/golden/cases.json"));
+    golden_run.addDirectoryArg(b.path("zig/tests/server/golden"));
+    golden_run.addDirectoryArg(b.path("zig/tests/server/fixtures"));
+    golden_run.setCwd(b.path("."));
+    b.step("test-golden", "The frozen server parity goldens checked by a Zig step driving fake_serve").dependOn(&golden_run.step);
 }
 
 /// nvcc -fatbin with torch's flags, the kernel's own and one -gencode per SASS target, as the Python build passes them.
