@@ -84,7 +84,11 @@ fn readInto(c: *Conn, a: Allocator, max: usize, body: ?*std.ArrayList(u8)) Alloc
         }
     }
     if (size.? > max) return refuse(c, too_big);
-    if (body) |b| try b.ensureTotalCapacityPrecise(a, size.?); // one block: growing would leave the smaller ones in the arena
+    if (body) |b| if (size.? > 0) {
+        // one block (growing would leave the smaller ones in the arena), its pages untouched until the bytes come
+        const room = a.rawAlloc(@intCast(size.?), .@"1", @returnAddress()) orelse return error.OutOfMemory;
+        b.* = .initBuffer(room[0..@intCast(size.?)]);
+    };
     if ((c.readExact(a, body, size.?) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => 0,
