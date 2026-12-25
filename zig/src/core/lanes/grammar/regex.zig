@@ -43,6 +43,9 @@ pub const Mode = enum { full, search };
 const max_nfa = 40_000;
 const max_dfa = 4096;
 const max_count = 1000;
+/// Groups inside groups, and repeats stacked on one atom: the parser and the NFA builder recurse on both.
+const max_groups = 200;
+const max_stacked = 16;
 
 const Set = struct {
     ascii: std.StaticBitSet(128) = .empty,
@@ -75,6 +78,7 @@ const Parser = struct {
     a: Allocator,
     src: []const u8,
     at: usize = 0,
+    groups: u32 = 0, // open at `at`
     diag: *Diag,
 
     fn fail(p: *Parser, comptime fmt: []const u8, args: anytype) Error {
@@ -143,6 +147,7 @@ const Parser = struct {
 
     fn repeat(p: *Parser) Error!*const Ast {
         var sub = try p.atom();
+        var stacked: u32 = 0;
         while (p.peek()) |c| {
             var min: u32 = 0;
             var max: ?u32 = null;
@@ -166,6 +171,8 @@ const Parser = struct {
             if (min > max_count or (max != null and (max.? > max_count or max.? < min))) return p.fail("regex repeat counts must be 0 to {d}, min not above max", .{max_count});
             if (p.peek() == '?') p.at += 1 // lazy: the same language
             else if (p.peek() == '+') return p.fail("possessive repeats are not supported in regex", .{});
+            stacked += 1;
+            if (stacked > max_stacked) return p.fail("regex stacks more than {d} repeats on one item", .{max_stacked});
             sub = try p.node(.{ .rep = .{ .sub = sub, .min = min, .max = max } });
         }
         return sub;
@@ -200,7 +207,10 @@ const Parser = struct {
                         p.at = close + 1;
                     } else return p.fail("regex lookaround and inline flags are not supported", .{});
                 }
+                if (p.groups == max_groups) return p.fail("regex nests more than {d} groups", .{max_groups});
+                p.groups += 1;
                 const sub = try p.alt();
+                p.groups -= 1;
                 if (p.peek() != ')') return p.fail("regex has an unclosed group", .{});
                 p.at += 1;
                 return sub;
@@ -414,6 +424,10 @@ const Nfa = struct {
                 return .{ .start = start, .end = at };
             },
             .cat => |items| {
+                if (items.len == 0) { // an empty branch or group: (a|), ()
+                    const s = try n.state();
+                    return .{ .start = s, .end = s };
+                }
                 var f = try n.build(items[0]);
                 for (items[1..]) |it| {
                     const g = try n.build(it);
@@ -509,11 +523,7 @@ pub fn compile(a: Allocator, src: []const u8, mode: Mode, diag: *Diag) Error!Dfa
     if (!anchored_end) ast = try p.node(.{ .cat = try a.dupe(*const Ast, &.{ ast, anything }) });
 
     var n: Nfa = .{ .a = a, .diag = diag };
-    const frag = if (ast.* == .cat and ast.cat.len == 0) blk: {
-        const s = try n.state();
-        break :blk Nfa.Frag{ .start = s, .end = s };
-    } else try n.build(ast);
-    return determinize(a, &n, frag, diag);
+    return determinize(a, &n, try n.build(ast), diag);
 }
 
 fn determinize(a: Allocator, n: *const Nfa, frag: Nfa.Frag, diag: *Diag) Error!Dfa {
@@ -648,6 +658,37 @@ test "search patterns match anywhere unless anchored" {
     try std.testing.expect(!matches(&anchored, "abc1"));
     const dollar = try compile(a, "^a\\$", .search, &diag);
     try std.testing.expect(matches(&dollar, "a$xyz"));
+}
+
+test "empty branches and groups match the empty text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diag = .{};
+    for ([_][]const u8{ "a|", "|a", "(a|)", "(?:|a)", "()|a", "a?()" }) |src| {
+        const d = try compile(a, src, .full, &diag);
+        try std.testing.expect(matches(&d, "") and matches(&d, "a") and !matches(&d, "aa"));
+    }
+    const suffix = try compile(a, "^x(-[0-9]+|)$", .search, &diag);
+    try std.testing.expect(matches(&suffix, "x") and matches(&suffix, "x-12") and !matches(&suffix, "x-"));
+}
+
+test "deep groups and stacked repeats are refused before they can exhaust the stack" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diag = .{};
+    const left: [max_groups]u8 = @splat('(');
+    const right: [max_groups]u8 = @splat(')');
+    const deep = try std.mem.concat(a, u8, &.{ &left, "a", &right });
+    try std.testing.expect(matches(&try compile(a, deep, .full, &diag), "a"));
+    const open = try a.alloc(u8, 1 << 20);
+    @memset(open, '(');
+    try std.testing.expectError(error.Unsupported, compile(a, open, .full, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "groups") != null);
+    const once: [9000][3]u8 = @splat("{1}".*);
+    try std.testing.expectError(error.Unsupported, compile(a, try std.mem.concat(a, u8, &.{ "a", std.mem.sliceAsBytes(&once) }), .full, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "repeats") != null);
 }
 
 test "outside the subset is refused with a message" {
