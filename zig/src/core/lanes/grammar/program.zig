@@ -567,7 +567,7 @@ const Compiler = struct {
     }
 
     /// How a parameter's value is written: string="true" (raw text), string="false" (JSON), or either.
-    const Modes = struct { raw: bool, json: bool, raw_enum: ?[]const []const u8 = null };
+    const Modes = struct { raw: bool, json: bool, raw_enum: ?[]const Value = null }; // raw_enum: the schema's own list, all strings
 
     fn modes(c: *Compiler, v: Value) Error!Modes {
         c.mode_visits += 1;
@@ -578,6 +578,7 @@ const Compiler = struct {
         const o = v.object;
         if (o.get("$ref")) |r| {
             if (r != .string or r.string.len == 0 or r.string[0] != '#') return .{ .raw = true, .json = true };
+            try c.spend(r.string.len);
             // follow it for the mode only; the JSON node resolves it again
             var at = c.doc;
             var it = std.mem.splitScalar(u8, r.string[1..], '/');
@@ -591,12 +592,9 @@ const Compiler = struct {
             break :blk arr;
         } } else null)) |e| {
             if (e != .array) return .{ .raw = false, .json = true };
-            var strs: std.ArrayList([]const u8) = .empty;
-            for (e.array.items) |x| {
-                if (x != .string) return .{ .raw = false, .json = true };
-                try strs.append(c.a, x.string);
-            }
-            return .{ .raw = true, .json = false, .raw_enum = strs.items };
+            try c.spend(e.array.items.len);
+            for (e.array.items) |x| if (x != .string) return .{ .raw = false, .json = true };
+            return .{ .raw = true, .json = false, .raw_enum = e.array.items };
         }
         if (o.get("anyOf") orelse o.get("oneOf")) |alts| {
             var m: Modes = .{ .raw = false, .json = false };
@@ -607,6 +605,7 @@ const Compiler = struct {
             };
             return m;
         }
+        if (o.get("type")) |t| if (t == .array) try c.spend(16 * t.array.items.len); // a copy of the list
         const names = try c.typeNames(o);
         if (names.len == 0) return .{ .raw = true, .json = true };
         var m: Modes = .{ .raw = false, .json = false };
@@ -662,7 +661,7 @@ const Compiler = struct {
             raw_enums[i] = trie.none;
             if (m.raw_enum) |items| {
                 var eb = try trie.Builder.init(c.a);
-                for (items) |it| try c.put(&eb, try std.mem.concat(c.a, u8, &.{ it, param_close }), 0);
+                for (items) |it| try c.put(&eb, try std.mem.concat(c.a, u8, &.{ it.string, param_close }), 0);
                 raw_enums[i] = try eb.finish(c.a, &c.flat);
             }
         }
@@ -782,6 +781,24 @@ test "names only `required` lists are declared once each, and no more than 255 i
         try std.testing.expectEqual(n == 254, (try check(a, .{ .kind = .json_schema, .text = text.items }, &diag)) == null);
     }
     try std.testing.expect(std.mem.indexOf(u8, diag.text(), "255") != null);
+}
+
+test "a parameter that refers to one long enum many times does not copy it each time" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, "[{\"name\": \"f\", \"parameters\": {\"$defs\": {\"e\": {\"enum\": [\"x\"");
+    for (0..5000) |_| try text.appendSlice(gpa, ", \"x\"");
+    try text.appendSlice(gpa, "]}}, \"properties\": {\"a\": {\"anyOf\": [{\"$ref\": \"#/$defs/e\"}");
+    for (0..1000) |_| try text.appendSlice(gpa, ", {\"$ref\": \"#/$defs/e\"}");
+    try text.appendSlice(gpa, "]}}}}]");
+    // parsed and compiled in 16 MiB; a copy a reference would take 80
+    const room = try gpa.alloc(u8, 16 << 20);
+    defer gpa.free(room);
+    var fixed: std.heap.FixedBufferAllocator = .init(room);
+    var diag: Diag = .{};
+    try std.testing.expect((try check(fixed.allocator(), .{ .kind = .calls, .text = text.items }, &diag)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "start alike") != null);
 }
 
 test "a small schema cannot compile to gigabytes" {
