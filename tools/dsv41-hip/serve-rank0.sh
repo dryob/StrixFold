@@ -24,13 +24,16 @@ URL=http://$SERVE_HOST:$SERVE_PORT
 
 # chat PROMPT MAX_TOKENS OUT: one greedy chat request; OUT gets the reply, the usage and the wall time
 chat() {
-  python3 - "$URL" "$SERVE_NAME" "$1" "$2" "$PROBE_TIMEOUT_S" "$3" <<'PY'
+  API_KEY_FILE=$API_KEY_FILE python3 - "$URL" "$SERVE_NAME" "$1" "$2" "$PROBE_TIMEOUT_S" "$3" "$SERVE_TOOLS" <<'PY'
 import json, sys, time, urllib.request
-url, name, prompt, max_tokens, timeout, out = sys.argv[1:7]
+url, name, prompt, max_tokens, timeout, out, tools = sys.argv[1:8]
+sys.dont_write_bytecode = True
+sys.path.insert(0, tools)
+from bench_stream import key_headers
 body = json.dumps({"model": name, "messages": [{"role": "user", "content": prompt}], "max_tokens": int(max_tokens),
                    "temperature": 0}).encode()
 t0 = time.monotonic()
-req = urllib.request.Request(url + "/v1/chat/completions", body, {"Content-Type": "application/json"})
+req = urllib.request.Request(url + "/v1/chat/completions", body, {"Content-Type": "application/json", **key_headers()})
 with urllib.request.urlopen(req, timeout=float(timeout)) as r:
     reply = json.load(r)
 wall = time.monotonic() - t0
@@ -46,8 +49,8 @@ PY
 
 # bench OUT: the timed requests (BENCH_CASES), streamed and greedy, one after another (bench_stream.py)
 bench() {
-  python3 "$(dirname "$0")/bench_stream.py" "$URL" "$SERVE_NAME" "${BENCH_CASES:-code,prose,prefill}" "$BENCH_REPEAT" \
-    "$BENCH_MAX_TOKENS" "$PROBE_TIMEOUT_S" "$1"
+  API_KEY_FILE=$API_KEY_FILE python3 "$(dirname "$0")/bench_stream.py" "$URL" "$SERVE_NAME" "${BENCH_CASES:-code,prose,prefill}" \
+    "$BENCH_REPEAT" "$BENCH_MAX_TOKENS" "$PROBE_TIMEOUT_S" "$1"
 }
 
 case ${1:-} in

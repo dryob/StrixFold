@@ -6,8 +6,10 @@ MAX_TOKENS tokens, run one after another. Per case: prompt and completion tokens
 events, TTFT (to the first content event), decode tok/s = (completion tokens - 1) / (last event - first event), the
 same rate counted in events (a token whose text is empty or split sends none), prefill tok/s = prompt tokens / TTFT.
 A failed case is recorded with its error and the others still run. OUT gets every case with its reply and the server's
-/metrics after the last; stdout one JSON line without them."""
+/metrics after the last; stdout one JSON line without them. A server with API keys: API_KEY_FILE in the environment
+names its key file (serve.conf's API_KEY_FILE; serve-rank0.sh passes it on), and the file's first key is sent."""
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -18,6 +20,20 @@ PROMPTS = {
 }
 
 
+def key_headers():
+    """The Authorization header with the first key of $API_KEY_FILE (the server's format), or none when it is not set."""
+    path = os.environ.get("API_KEY_FILE")
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as f:
+        lines = [line.strip() for line in f]
+    for line in lines:
+        if line and not line.startswith("#"):
+            label, colon, key = line.partition(":")
+            return {"Authorization": "Bearer " + (key if colon else label).strip()}
+    raise ValueError(f"no key in {path}")
+
+
 def prefill_prompt(repeat):
     return "The quick brown fox jumps over the lazy dog. " * repeat + "How many times did the fox jump? Answer in one short sentence."
 
@@ -25,7 +41,7 @@ def prefill_prompt(repeat):
 def run(url, name, prompt, max_tokens, timeout):
     body = json.dumps({"model": name, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
                        "temperature": 0, "stream": True, "stream_options": {"include_usage": True}}).encode()
-    req = urllib.request.Request(url + "/v1/chat/completions", body, {"Content-Type": "application/json"})
+    req = urllib.request.Request(url + "/v1/chat/completions", body, {"Content-Type": "application/json", **key_headers()})
     t0 = time.monotonic()
     first = last = None
     events, text, usage = 0, [], None
@@ -73,7 +89,7 @@ def main():
     summary = {"cases": [{k: v for k, v in r.items() if k not in ("reply", "usage")} for r in recs],
                "uptime": open("/proc/loadavg").read().strip()}
     try:
-        metrics = urllib.request.urlopen(url + "/metrics", timeout=10).read().decode()
+        metrics = urllib.request.urlopen(urllib.request.Request(url + "/metrics", headers=key_headers()), timeout=10).read().decode()
     except Exception as e:
         metrics = f"unavailable: {e}"
     json.dump({**summary, "cases_full": recs, "metrics": metrics}, open(out, "w"), indent=1)
