@@ -140,22 +140,17 @@ test "peer text" {
     try std.testing.expectEqualStrings("::1", peerText(&buf, .{ .ip6 = .loopback(0) }));
 }
 
-/// Whether this host can open an IPv6 socket at all (containers often cannot).
-fn ip6Available() bool {
-    const rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
-    if (posix.errno(rc) != .SUCCESS) return false;
-    _ = posix.system.close(@intCast(rc));
-    return true;
-}
-
 test "accepted IPv4 and IPv6 TCP streams disable Nagle for incremental responses" {
     var skipped_ip6 = false;
     for ([_]net.IpAddress{ .{ .ip4 = .loopback(0) }, .{ .ip6 = .loopback(0) } }) |address| {
-        if (address == .ip6 and !ip6Available()) {
-            skipped_ip6 = true;
-            continue;
-        }
-        const listener = try Listener.open(address);
+        // A host without IPv6 fails the socket (EAFNOSUPPORT) or, with the family but no ::1 (disable_ipv6), the bind.
+        const listener = Listener.open(address) catch |err| switch (err) {
+            error.SocketFailed, error.BindFailed => if (address == .ip6) {
+                skipped_ip6 = true;
+                continue;
+            } else return err,
+            else => return err,
+        };
         defer listener.close();
         const rc = posix.system.socket(if (address == .ip4) posix.AF.INET else posix.AF.INET6, posix.SOCK.STREAM, 0);
         if (posix.errno(rc) != .SUCCESS) return error.SocketFailed;
