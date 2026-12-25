@@ -72,7 +72,10 @@ def against_count(found: int) -> int:
     allowed = int(COUNT.read_text())
     print(f"{found} problems, {COUNT.name} allows {allowed}")
     if found > allowed:
-        print(f"{found - allowed} new: run tools/zig/lean_check.py here and on main, and compare the two lists")
+        print(f"{found - allowed} too many. If your change adds them, `python3 tools/zig/lean_check.py | grep FILE` lists a file's:")
+        print(f"keep a comment to one line of {MAX_COLUMNS} columns and a file to {MAX_LINES} lines.")
+        print("If they have to stay, or two merged changes that were each within the count add up to more, commit the new count:")
+        print(f"  echo {found} > {COUNT.relative_to(ROOT).as_posix()}")
     elif found < allowed:
         print(f"fewer than before: lower {COUNT.name} to {found}, so they stay gone")
     return 1 if found > allowed else 0
