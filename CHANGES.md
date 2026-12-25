@@ -24,6 +24,7 @@ unchanged; NOTICE gains one section at its end.
 | `tools/dsv41-hip/ctx_sweep.py` | Writing speed against context length, drafts on and off (RESULTS, Speed at long context) |
 | `zig/src/server/log_time.zig` | `TF_LOG_TIME=1` (serve.conf `LOG_TIME=1`): each rank log line starts with its RFC 3339 UTC time |
 | `docs/COMMUNITY-RESULTS.md`, `.github/ISSUE_TEMPLATE/` | Results from other people's hardware, and the issue form that collects them |
+| `docs/DEEPSEEK-1214.md`, `tools/dsv41-hip/locks/`, `tools/dsv41-hip/assets/nixlab-1214-307f7d7c/` | DeepSeek-V4.1-Flash-1214: nixlab's EXL3 pack's checkpoint lock (`TFP_INPUT_LOCK`) and the setup guide |
 | `tools/m5-usb4/` | The Bosgame M5's optional USB4 host-to-host setting: a kernel module (GPL-2.0, its text in `COPYING`), a script and a service |
 | `README.md`, `CHANGES.md` | This fork's README and this file. Upstream's README moved to `docs/UPSTREAM-README.md`. |
 
