@@ -238,6 +238,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     });
     errdefer st.m.close();
     st.lanes = lanes_mod.Lanes.init(gpa, st.m);
+    errdefer lanes_mod.haltPeerWatch(); // a failed open below: the watch must stop before m.close frees its links
     st.lanes.copy_width = lanes_mod.CopyWidth.select(gpu.backend == .hip, getenv("TF_DS_COPY_ADAPTIVE_DEPTH"), getenv("TF_DS_COPY_WIDTH"));
     if (st.lanes.copy_width == .width16) std.log.info("TF_DS_COPY_WIDTH=16: effective adaptive greedy suffix-copy cap {d} rows (pending row included; multi-window scheduling may use fewer)", .{st.lanes.adaptiveCopyRows()});
     // sf-disk: this rank's tier, reconciled with rank 1's before the server takes a request (off: nothing changes)

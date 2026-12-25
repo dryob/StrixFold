@@ -3129,6 +3129,12 @@ const PeerWatch = struct {
     }
 };
 
+/// Stops rank 0's control-link watch (Lanes.init started it). Lanes.deinit does this itself; an open that fails after
+/// Lanes.init and before it owns the Lanes calls it so the watch can't outlive the model's links.
+pub fn haltPeerWatch() void {
+    PeerWatch.halt();
+}
+
 /// sf-disk's counts (hits, misses, saved, skipped, failed, evicted) and bytes as of rank 0's last prompt pass.
 var disk_counts: [7]std.atomic.Value(u64) = @splat(.init(0));
 var disk_seen: std.atomic.Value(bool) = .init(false);
