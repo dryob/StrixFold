@@ -613,6 +613,12 @@ pub const Model = struct {
         m.tail.enabled = allow_helper and (if (std.c.getenv("TF_DS_TAIL_LIVE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
         if (m.tail.enabled and (gpu.backend != .hip or o.world != 2 or exec_rows != 4096 or keep_grain != 256 or o.open_coll == null or
             std.c.getenv("TF_DS_TAIL_CAPTURE") != null or std.c.getenv("TF_DS_ZIP_TAIL_TRACE") != null)) return error.BadSetting;
+        // TF_DS_TAIL_FROM=F (every rank alike, 15..18): the helper runs F..19; the handshake refuses a mismatch
+        m.tail.from = try @import("tail_state.zig").parseFrom(if (std.c.getenv("TF_DS_TAIL_FROM")) |v| std.mem.span(v) else null);
+        m.tail.client.first = m.tail.from;
+        if (m.tail.enabled and o.rank == 0) m.tail.result_dump = if (std.c.getenv("TF_DS_TAIL_RESULT_DUMP")) |v| std.mem.span(v) else null;
+        if (m.tail.enabled and m.tail.from != @import("tail_state.zig").default_from)
+            std.log.info("dsv41: P14 tail runs layers {d}..19 on the helper (TF_DS_TAIL_FROM)", .{m.tail.from});
         const tail_socket = if (m.tail.enabled and o.rank == 0)
             std.c.getenv("TF_DS_TAIL_SOCKET") orelse return error.BadSetting
         else
@@ -704,15 +710,20 @@ pub const Model = struct {
             var plan: [768]u8 = undefined;
             var id = try m.identity(o, &plan);
             // Never seed the ordinary disk namespace with experimental tail state.
-            m.plan_text = if (m.tail.enabled) try std.fmt.allocPrint(a, "{s} r9_tail_v2=1", .{id.plan}) else try a.dupe(u8, id.plan);
+            var from_buf: [24]u8 = undefined;
+            const from_flag = if (m.tail.enabled and m.tail.from != @import("tail_state.zig").default_from)
+                try std.fmt.bufPrint(&from_buf, " r9_tail_from={d}", .{m.tail.from})
+            else
+                "";
+            m.plan_text = if (m.tail.enabled) try std.fmt.allocPrint(a, "{s} r9_tail_v2=1{s}", .{ id.plan, from_flag }) else try a.dupe(u8, id.plan);
             // Refuse mixed binaries at the identity handshake; the startup frame does not change the disk plan.
             const ready_flag = " engram_startup=1";
             const keep_flag = " inline_keep=1"; // snap_save also carries the absolute cut; disk layout unchanged
             const tail_flag = " r9_tail_v2=1";
             const pair_flag = " prompt_batch=1"; // handshake only: no change to the ordinary prompt-cache namespace
             const sampled_flag = sampled_head.planTag(m.sampled_enabled);
-            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len + pair_flag.len + sampled_head.plan_tag.len]u8 = undefined;
-            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "", if (m.prompt_batch) pair_flag else "", sampled_flag });
+            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len + from_buf.len + pair_flag.len + sampled_head.plan_tag.len]u8 = undefined;
+            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "", from_flag, if (m.prompt_batch) pair_flag else "", sampled_flag });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
@@ -2002,7 +2013,7 @@ pub const Model = struct {
             }
         };
         var early_rows: usize = std.math.maxInt(usize); // the Engram layer whose rows the layer before read early
-        const stop: usize = if (m.tail.running) 18 else cut;
+        const stop: usize = if (m.tail.running) m.tail.from else cut;
         for (0..stop) |li| {
             const lay = e.w.layers[li];
             // halves: the next layer's Engram projections and phase-0 gathers ride in this layer, A's after B's attention
@@ -2045,7 +2056,7 @@ pub const Model = struct {
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
                 // At this point the fused L18 mix posted L17 exactly once; pre is
                 // still the FFN carry. The independent replay repeats only the mix.
-                if (capture and li == 18) try m.dumpTail(ch.start, "in", &.{
+                if (capture and li == m.tail.from) try m.dumpTail(ch.start, "in", &.{
                     .{ch.h, ch.n*4*5120*2}, .{ch.pre, ch.n*4*4}, .{ch.cidx, ch.n*512*8},
                     .{m.view.comp_codes[14] + ch.start/2*256, ch.n/2*256},
                     .{m.view.comp_scales[14] + ch.start/2*32, ch.n/2*32},
@@ -2086,9 +2097,9 @@ pub const Model = struct {
             // The helper reconstructs the L18 mix without posting a second time.
             if (n != 4096 or s != 2048 or start + n > replay or sh[0].kv_layer != 14 or sh[1].kv_layer != 14 or
                 sh[0].kk != 512 or sh[1].kk != 512) return error.OutOfStep;
-            try prompt.attnMixes(e, hs[0], 18);
+            try prompt.attnMixes(e, hs[0], m.tail.from);
             if (pend) |q| try e.comm.gatherEnd(q, e.s);
-            try prompt.attnMixes(e, hs[1], 18);
+            try prompt.attnMixes(e, hs[1], m.tail.from);
             try m.tail.stage(m, hs, start);
             return false;
         }
@@ -2104,14 +2115,16 @@ pub const Model = struct {
             for (hs, 0..) |half, i| {
                 const rb = e.ringBytes();
                 const rings = if (i == 0) e.cuts[0].buf else 0;
-                try m.dumpTail(half.start, "out", &.{
+                // the helper's reply layout: the four L20 planes, then one ring per helper layer (from..19)
+                var out: [4 + 20 - @import("tail_state.zig").min_from]TailPlane = undefined;
+                out[0..4].* = .{
                     .{m.view.comp_codes[20]+half.start*256, half.n*256},
                     .{m.view.comp_scales[20]+half.start*32, half.n*32},
                     .{m.view.idx_codes[20]+half.start*64, half.n*64},
                     .{m.view.idx_scales[20]+half.start*4, half.n*4},
-                    .{if (i == 0) rings + 18*rb else m.ring_view[18], rb},
-                    .{if (i == 0) rings + 19*rb else m.ring_view[19], rb},
-                });
+                };
+                for (m.tail.from..20, 4..) |li, j| out[j] = .{ if (i == 0) rings + li*rb else m.ring_view[li], rb };
+                try m.dumpTail(half.start, "out", out[0 .. 4 + 20 - m.tail.from]);
             }
         }
         if (!past) return false;
@@ -2144,7 +2157,8 @@ pub const Model = struct {
 
     // Diagnostic replay only, never for scored runs. Capture one synthetic cold
     // request in a fresh private directory. No file is read by a serving rank.
-    fn dumpTail(m: *Model, start: usize, kind: []const u8, planes: []const struct {u64,usize}) !void {
+    const TailPlane = struct { u64, usize };
+    fn dumpTail(m: *Model, start: usize, kind: []const u8, planes: []const TailPlane) !void {
         var size: usize = 0;
         for (planes) |plane| size += plane[1];
         const bytes = try m.gpa.alloc(u8, size);

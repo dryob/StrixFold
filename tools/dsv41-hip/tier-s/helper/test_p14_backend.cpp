@@ -58,9 +58,10 @@ static int hipEventSynchronize(int e){
     logbook.push_back("observe"+std::to_string(e-streams));return !event_owner.count(e);
 }
 static int hipStreamSynchronize(int s){logbook.push_back("sync"+std::to_string(s));return 0;}
+static size_t expected_return=2048000;
 static int hipMemcpyAsync(void*,const void*,size_t n,int kind,int stream){
     if(kind==hipMemcpyHostToDevice) return stream!=streams || n!=88408064;
-    if(kind==hipMemcpyDeviceToHost) {logbook.push_back("return");return stream!=1||n!=2048000;}
+    if(kind==hipMemcpyDeviceToHost) {logbook.push_back("return");return stream!=1||n!=expected_return;}
     return stream!=1;
 }
 static int hipMemsetAsync(void*,int,size_t,int s){logbook.push_back("reset");return s!=1;}
@@ -122,16 +123,18 @@ static void pack_io() {
 int main(int argc,char** argv){
     pack_io();
     const std::string mode=argc>1?argv[1]:"legacy";
-    assert(mode=="legacy" || mode=="rank-k" || mode=="plain");
+    assert(mode=="legacy" || mode=="rank-k" || mode=="plain" || mode=="from15");
     p14::Backend b;
     b.mem.init();b.pack.limit=8192;
+    // from15: the helper runs L15..L19 (TF_DS_TAIL_FROM=15) with legacy rank-1 edits on every layer.
+    const int first=mode=="from15" ? 15 : 18, layers=20-first;
     if(mode=="rank-k") b.pack.edit_id=0x0807060504030201;
     const bool single=std::getenv("TF_P5_PREFILL_SINGLE_STREAM") && std::string(std::getenv("TF_P5_PREFILL_SINGLE_STREAM"))=="1";
     if(single && b.mem.copy && b.mem.copy!=b.mem.compute) { std::cerr<<"extra copy queue in single-stream mode\n"; return 5; }
     auto add=[&](const std::string& s,size_t bytes,uint64_t k=0){b.pack.items[s]={b.mem.alloc(bytes),bytes,k};};
     auto lin=[&](const std::string& s,int in,int out,int bits=10){add(s+".tr",uint64_t(in)*out*bits/16,bits);add(s+".suh",in*2);add(s+".svh",out*2);};
     add("cos",8192*128);add("sin",8192*128);
-    for(int l:{18,19,20}) {
+    for(int l=first;l<=20;l++) {
         const auto z=std::to_string(l);
         for(auto hc:{z+".am",z+".fm"}) {add(hc+".fn",24*4*5120*4);add(hc+".scale",12);add(hc+".base",96);add(hc+".norm",10240);}
         if(l==20) {lin(z+".idx",512,128);lin(z+".comp",5120,512);add(z+".norm",1024);add(z+".inorm",256);continue;}
@@ -143,7 +146,7 @@ int main(int argc,char** argv){
             for(int g=0;g<4;g++) lin(p+".oa."+std::to_string(g),4096,1024);
             lin(p+".ob",4096,5120);
             for(auto proj:{"oe","se"}) {
-                const uint32_t rank=mode=="legacy" ? 1 : mode=="plain" ? 0 :
+                const uint32_t rank=mode=="legacy" || mode=="from15" ? 1 : mode=="plain" ? 0 :
                     l==18 ? 2 : std::string(proj)=="oe" ? 1 : 0;
                 if(rank) {
                     const auto e=p+"."+proj;
@@ -159,6 +162,9 @@ int main(int argc,char** argv){
             }
         }
     }
+    b.first=b.pack.first_layer();
+    assert(b.first==first && b.layers()==layers && b.output_bytes()==2*(2048*356+size_t(layers)*144*512*2));
+    expected_return=b.output_bytes();
     b.modules.init("test",b.bindEdits());
     assert(b.modules.functions.count("p14_edit_k")==size_t(mode=="rank-k"));
     b.prepare();
@@ -181,10 +187,10 @@ int main(int argc,char** argv){
         const std::vector<std::string> end={"record4","return","record5","observe2","observe4","observe5","sync1"};
         if(logbook.size()<end.size() || !std::equal(end.rbegin(),end.rend(),logbook.rbegin())) return 6;
     }
-    assert(counts("p14_edit")== (mode=="legacy"?32:mode=="rank-k"?8:0));
+    assert(counts("p14_edit")== (mode=="legacy"?32:mode=="from15"?16*layers:mode=="rank-k"?8:0));
     assert(counts("p14_edit_k")== (mode=="rank-k"?16:0));
     size_t launch=0;
-    for(int half=0;half<4;half++) for(int li=0;li<2;li++) for(bool attn:{true,false}) for(int r=0;r<2;r++) {
+    for(int half=0;half<4;half++) for(int li=0;li<layers;li++) for(bool attn:{true,false}) for(int r=0;r<2;r++) {
         const auto& e=attn?b.oe[li][r]:b.se[li][r];
         if(!e.rank) continue;
         const auto& x=edit_launches.at(launch++);
@@ -192,5 +198,5 @@ int main(int argc,char** argv){
     }
     assert(launch==edit_launches.size());
     std::cout<<mode<<" edits="<<launch<<" two batches: modules="<<modules.size()<<" functions="<<names.size()<<" dispatches="<<logbook.size()<<" HC="<<counts("tf_ds_aux_hc_hot_d5120")<<" return="<<counts("return")<<" end="<<b.next<<'\n';
-    return !(b.next==8192 && streams==(single?1:2) && counts("wait1")==(single?0:2) && counts("wait2")== (single?0:2) && counts("return")==2 && counts("tf_ds_aux_hc_hot_d5120")==20 && counts("p14_quant")==8 && counts("tf_ds_aux_sparse_attn_h32_d512")==16);
+    return !(b.next==8192 && streams==(single?1:2) && counts("wait1")==(single?0:2) && counts("wait2")== (single?0:2) && counts("return")==2 && counts("tf_ds_aux_hc_hot_d5120")==4*(2*layers+1) && counts("p14_quant")==8 && counts("tf_ds_aux_sparse_attn_h32_d512")==8*layers);
 }

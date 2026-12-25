@@ -86,6 +86,9 @@ if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -
 if [[ -e "$here/tail-live" ]]; then
   extra+=(TF_DS_TAIL_LIVE=1)
   [[ $RANK != 0 ]] || extra+=(TF_DS_TAIL_SOCKET="$here/p14/tail.sock")
+  # the helper's first layer (TF_DS_TAIL_FROM, 15..18, EVERY rank alike: the same file on both hosts or on neither;
+  # the handshake refuses a pair that differs, and the helper's pack must be staged with the same --first-layer)
+  if [ -s "$here/tail-from" ]; then tf=$(tr -cd 0-9 < "$here/tail-from" | head -c 2); [ -n "$tf" ] && extra+=(TF_DS_TAIL_FROM="$tf"); fi
 fi
 [ -e "$here/prefill-wide" ] && extra+=(TF_DS_PREFILL_WIDE=1)
 # JM prefill: isolated staged launchers only; individual switches also work via extra.

@@ -36,6 +36,18 @@ For rank-k edits such as 1214, substitute the exact `TF_DS_EDIT` file used by bo
 in the `TFP14UP3` boot greeting. `TFP14IN2` / `TFP14OK2` batch frames are unchanged. Legacy rank-1 packs keep
 `TFP14W01` / `TFP14UP2`; omit `--edit` to stage a plain pack.
 
+### Earlier cut (`TF_DS_TAIL_FROM`)
+
+The helper can start at L15, L16 or L17 instead of L18. Layers 15–19 are all ratio-2 layers that read L14's
+compressed KV and top-k, so the `TFP14IN2` input is unchanged; the reply carries one window ring per helper layer
+(2,048,000 bytes at L18, 2,932,736 at L15). Stage the pack with `--first-layer F` (the helper takes F from the pack's
+layer names) and give both ranks `TF_DS_TAIL_FROM=F` (or the `tail-from` file next to `tail-live` on both hosts).
+A helper whose first layer is not 18 greets `TFP14UP4` (first layer, bound flag, edit identity); rank 0 refuses a
+helper with another first layer, and the handshake plan carries ` r9_tail_from=F`, which also keeps its disk
+namespace apart. Default 18 sends exactly the old bytes. `TF_DS_TAIL_RESULT_DUMP=DIR` (rank 0) writes each installed
+reply to `DIR/<start>.res` in the layout of `TF_DS_TAIL_CAPTURE`'s `.out` files, for comparing cuts. A pack for
+L15 holds about 2.5× the L18 weights; check the card's free memory before staging it.
+
 ## Run and compare
 
 1. Within W61 isolation, use `$PKG/helper/helper` with `$PKG/helper` as `KIT_DIR`, unchanged shared weights and drafter pack. Replace, never overlap, A's helper. Mount `PACK` read-only in this single existing helper. Share one fresh owner-only 0700 directory with rank0 (same uid, private bind mount). Set `TF_P5_PREFILL_PACK` to the in-container pack path and `TF_P5_PREFILL_SOCKET` to `<shared-dir>/tail.sock` on the helper. Record `P14 same-owner` and READY, startup time and the original decode counters. A and B can use different container paths to the same socket.
