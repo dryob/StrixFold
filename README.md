@@ -13,7 +13,8 @@
 >
 > | branch | what it is |
 > |---|---|
-> | `main` (default) | the deployed build described above |
+> | `main` (default) | the deployed build: a commit whose tests passed and that was chosen for deployment (moved only by the operator; see `AGENTS.md`) |
+> | `next` | the integration branch: open pull requests here; it may be ahead of `main` by changes not deployed yet |
 > | `w61-safety` | the same engine code without the deployment kit (`0687c24`) |
 > | `r9700-tier-s`, `w61-tierh` | earlier Tier S step, and `w61-safety` plus a measurement-only hot-expert skip switch (default off) |
 > | `prod-log-time` | the previous production build: upstream plus PR #76 only (`0337c21`) |
