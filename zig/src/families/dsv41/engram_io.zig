@@ -233,6 +233,9 @@ pub const Pool = struct {
                 if (builtin.is_test) if (p.test_read_gate) |gate| gate.beforeRead(id);
                 const w = j.out_w[i * j.t.row_w ..][0..j.t.row_w];
                 const s = j.out_s[i * j.t.row_s ..][0..j.t.row_s];
+                // the scale's page on its way while this thread waits for the weight's: a cold buffered row waits once,
+                // not twice (dturini12 cc9cbaf7)
+                if (builtin.os.tag == .linux and !(j.direct and j.t.fd_sd >= 0)) _ = std.os.linux.fadvise(j.t.fd_s, @intCast(j.t.base_s + id * j.t.row_s), @intCast(j.t.row_s), std.os.linux.POSIX_FADV.WILLNEED);
                 if (j.direct and j.t.fd_wd >= 0) {
                     readDirect(j.t.fd_wd, &bounce, w, j.t.base_w + id * j.t.row_w) catch j.failed.store(true, .monotonic);
                 } else preadAll(j.t.fd_w, w, j.t.base_w + id * j.t.row_w) catch j.failed.store(true, .monotonic);

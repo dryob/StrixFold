@@ -2836,11 +2836,17 @@ fn noteColl(m: *Model, step: u64, rank: u32, at: []const u8) void {
     if (coll_mod.Timer.line(m.coll.timer, &buf, step, rank, at)) |s| std.log.info("{s}", .{s});
 }
 
+/// A logit's sigmoid; 0 for a NaN, so that draft and its stream's later ones are the last the allocation takes. A NaN
+/// chance would be picked over another stream's finite ones, and every expected token count after it would be NaN.
+fn landing(logit: f64) f64 {
+    return if (std.math.isNan(logit)) 0 else 1.0 / (1.0 + exp(-logit));
+}
+
 /// Prefix survivals: out[j] = the product of sigmoid(conf[i]) for i <= j, in float64 (libm's exp, as chooseK).
 pub fn survivals(conf: []const f32, out: []f64) void {
     var surv: f64 = 1.0;
     for (out, conf[0..out.len]) |*o, cf| {
-        surv *= 1.0 / (1.0 + exp(-@as(f64, cf)));
+        surv *= landing(cf);
         o.* = surv;
     }
 }
@@ -3548,6 +3554,50 @@ fn followSync(gpa: std.mem.Allocator, disk: ?*disk_mod.Disk, keys: []const pd.Ke
         d.line("event=reconcile states={d} dropped={d}", .{ mine.len - dropped, dropped });
     } else try reply.appendNTimes(gpa, 0, (keys.len + 7) / 8);
     try peer.send(reply.items);
+}
+
+test "a NaN draft confidence lands nothing from its place on and leaves the other streams' drafts alone" {
+    const gpa = std.testing.allocator;
+    const nan = std.math.nan(f32);
+    const good = [_]f32{ 3, 2.5, 2, 1.5 };
+    var costs: lanes.table.Table = .{};
+    defer costs.deinit(gpa);
+    for (1..17) |rows| try costs.put(gpa, @intCast(rows), 28.0 + 5.0 * @as(f64, @floatFromInt(rows)));
+    for ([_]usize{ 2, 0 }) |at| {
+        var bad = good;
+        bad[at] = nan;
+        var a: [4]f64 = undefined;
+        var b: [4]f64 = undefined;
+        survivals(&bad, &a);
+        survivals(&good, &b);
+        try std.testing.expectEqualSlices(f64, b[0..at], a[0..at]);
+        for (a[at..]) |p| try std.testing.expectEqual(@as(f64, 0), p);
+        // the shared allocation: as if the NaN stream had only its drafts before the NaN, and the other stream drafts
+        const got = try lanes.allocate.allocate(gpa, &.{ 1, 1 }, &.{ &a, &b }, &costs, 1.0, 16);
+        defer gpa.free(got);
+        const want = try lanes.allocate.allocate(gpa, &.{ 1, 1 }, &.{ a[0..at], &b }, &costs, 1.0, 16);
+        defer gpa.free(want);
+        try std.testing.expectEqualSlices(u32, want, got);
+        try std.testing.expect(got[0] <= at and got[1] > 0);
+    }
+    // without a NaN: the plain formula's bits
+    var prng: std.Random.DefaultPrng = .init(11);
+    const rnd = prng.random();
+    for (0..20000) |_| {
+        var conf: [5]f32 = undefined;
+        for (&conf) |*c| c.* = switch (rnd.uintLessThan(u32, 8)) {
+            0 => std.math.inf(f32),
+            1 => -std.math.inf(f32),
+            else => 30 * (rnd.float(f32) - 0.5),
+        };
+        var got: [5]f64 = undefined;
+        survivals(&conf, &got);
+        var surv: f64 = 1.0;
+        for (conf, got) |c, g| {
+            surv *= 1.0 / (1.0 + exp(-@as(f64, c)));
+            try std.testing.expectEqual(@as(u64, @bitCast(surv)), @as(u64, @bitCast(g)));
+        }
+    }
 }
 
 test "draft chances are the prefix survivals chooseK sums" {
