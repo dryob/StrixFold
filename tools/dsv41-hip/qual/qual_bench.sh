@@ -77,7 +77,7 @@ if ! ql_start; then
   ql_log "the server did not come up"; exit 1
 fi
 ql_phase warmup
-ssh -n node0 "python3 ~/tfp/qual/bin/serve_qual.py http://127.0.0.1:$QPORT $QRUN0/probe.json --model $QNAME --cases probe" >> "$QOUT/driver.log" 2>&1
+ssh -n node0 "${QKEY}python3 ~/tfp/qual/bin/serve_qual.py http://127.0.0.1:$QPORT $QRUN0/probe.json --model $QNAME --cases probe" >> "$QOUT/driver.log" 2>&1
 conditions "$@"
 quiet on
 ( while sleep 300; do quiet on; done ) &
@@ -86,11 +86,11 @@ sleep 5
 ql_phase "$MODE"
 t0=$(date +%s)
 if [ "$MODE" = bench ]; then
-  ssh -n node0 "mkdir -p $QRUN0/out && python3 ~/tfp/qual/bin/benchmark.py http://127.0.0.1:$QPORT $QRUN0/out --prompts ~/tfp/qual/bin/prompts-v1.json --label $RID --model $QNAME $*" | tee "$QOUT/client.log"
+  ssh -n node0 "mkdir -p $QRUN0/out && ${QKEY}python3 ~/tfp/qual/bin/benchmark.py http://127.0.0.1:$QPORT $QRUN0/out --prompts ~/tfp/qual/bin/prompts-v1.json --label $RID --model $QNAME $*" | tee "$QOUT/client.log"
   crc=${PIPESTATUS[0]}
 else
   netcount node0 > "$QOUT/net-before-node0.json"; netcount node1 > "$QOUT/net-before-node1.json"
-  ssh -n node0 "mkdir -p $QRUN0/out && python3 ~/tfp/qual/bin/soak.py http://127.0.0.1:$QPORT $QRUN0/out --prompts ~/tfp/qual/bin/prompts-v1.json --seconds ${SOAK_S:-900} --model $QNAME $*" | tee "$QOUT/client.log"
+  ssh -n node0 "mkdir -p $QRUN0/out && ${QKEY}python3 ~/tfp/qual/bin/soak.py http://127.0.0.1:$QPORT $QRUN0/out --prompts ~/tfp/qual/bin/prompts-v1.json --seconds ${SOAK_S:-900} --model $QNAME $*" | tee "$QOUT/client.log"
   crc=${PIPESTATUS[0]}
   netcount node0 > "$QOUT/net-after-node0.json"; netcount node1 > "$QOUT/net-after-node1.json"
 fi

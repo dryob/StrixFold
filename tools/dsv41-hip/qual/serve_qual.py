@@ -39,10 +39,14 @@ import argparse
 import hashlib
 import http.client
 import json
+import os
 import sys
 import threading
 import time
 import urllib.parse
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from bench_stream import key_headers  # noqa: E402
 
 A = None
 TIMEOUT = 900
@@ -56,7 +60,7 @@ def conn():
 def request(method, path, body=None, raw=None):
     c = conn()
     data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
-    c.request(method, path, body=data, headers={"Content-Type": "application/json"} if data is not None else {})
+    c.request(method, path, body=data, headers={**({"Content-Type": "application/json"} if data is not None else {}), **key_headers()})
     r = c.getresponse()
     text = r.read().decode("utf-8", "replace")
     c.close()
@@ -92,7 +96,7 @@ def stream(messages, cancel_after=None, **kw):
     b = chat_body(messages, stream=True, stream_options={"include_usage": True}, **kw)
     c = conn()
     t0 = time.monotonic()
-    c.request("POST", "/v1/chat/completions", body=json.dumps(b).encode(), headers={"Content-Type": "application/json"})
+    c.request("POST", "/v1/chat/completions", body=json.dumps(b).encode(), headers={"Content-Type": "application/json", **key_headers()})
     r = c.getresponse()
     out = {"status": r.status, "events": 0, "text": [], "reasoning": [], "finish": None, "usage": None, "tensorfold": None,
            "error": None, "cancelled": False, "first_s": None, "last_s": None}

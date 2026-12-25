@@ -84,7 +84,7 @@ wait_gone() {
 }
 
 client_start() {  # client_start [extra fault_client args]: the streamed request in the background on node0
-  ssh -n node0 "rm -f $QRUN0/client.jsonl; setsid -f nohup python3 ~/tfp/qual/bin/fault_client.py http://127.0.0.1:$QPORT $QRUN0/client.jsonl --model $QNAME $* </dev/null >/dev/null 2>&1"
+  ssh -n node0 "rm -f $QRUN0/client.jsonl; ${QKEY}setsid -f nohup python3 ~/tfp/qual/bin/fault_client.py http://127.0.0.1:$QPORT $QRUN0/client.jsonl --model $QNAME $* </dev/null >/dev/null 2>&1"
 }
 client_events() { ssh -n node0 "cat $QRUN0/client.jsonl 2>/dev/null | grep -c '\"n\"'"; }
 client_http() { ssh -n node0 "cat $QRUN0/client.jsonl 2>/dev/null | grep -c '\"http\"'"; }
@@ -139,7 +139,7 @@ run_fault() {  # run_fault NAME RANK SIGNAL PHASE
   if [ "$gone0" = alive ]; then
     health=$(ssh -n node0 "curl -s -m 10 -w ' %{http_code}' http://127.0.0.1:$QPORT/health; echo \" \$?\"" | tr -d '\n' | cut -c1-300)
     # "<http code> <curl exit>": 7 = refused (nothing listens), 28 = timed out (a hang)
-    after_probe=$(ssh -n node0 "curl -s -m 20 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{\"model\":\"$QNAME\",\"messages\":[{\"role\":\"user\",\"content\":\"Answer in one word: what colour is the sky on a clear day?\"}],\"max_tokens\":4}' http://127.0.0.1:$QPORT/v1/chat/completions; echo \" \$?\"")
+    after_probe=$(ssh -n node0 "$QCURL -s -m 20 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{\"model\":\"$QNAME\",\"messages\":[{\"role\":\"user\",\"content\":\"Answer in one word: what colour is the sky on a clear day?\"}],\"max_tokens\":4}' http://127.0.0.1:$QPORT/v1/chat/completions; echo \" \$?\"")
   fi
   ql_sampler_stop
   ssh -n node0 "cat $QRUN0/client.jsonl" > "$QOUT/client.jsonl"

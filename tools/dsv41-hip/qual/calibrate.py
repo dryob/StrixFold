@@ -22,6 +22,9 @@ import sys
 import time
 import urllib.parse
 
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from bench_stream import key_headers  # noqa: E402
+
 PROMPTS = [("code", "Write a Python class implementing an LRU cache with get and put in O(1), with type hints."),
            ("prose", "Explain to a new manager, in about 200 words, why code review slows teams down at first."),
            ("count", "Count from 1 to 120, separated by commas, nothing else.")]
@@ -35,7 +38,7 @@ def client(a):
             body = {"model": a.model, "messages": [{"role": "user", "content": f"[cal {rep}] " + text}], "max_tokens": 200,
                     "temperature": 0, "draft": True, "chat_template_kwargs": {"enable_thinking": False}}
             c = http.client.HTTPConnection(u.hostname, u.port, timeout=600)
-            c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(), headers={"Content-Type": "application/json", **key_headers()})
             r = json.loads(c.getresponse().read().decode())
             c.close()
             tf, sp, us = r.get("tensorfold") or {}, r.get("speculative") or {}, r.get("usage") or {}

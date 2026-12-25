@@ -10,11 +10,15 @@ trend (thermal throttling, memory growth slowing the box) shows. Standard librar
 import argparse
 import http.client
 import json
+import os
 import random
 import statistics as st
 import sys
 import time
 import urllib.parse
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from bench_stream import key_headers  # noqa: E402
 
 
 def main():
@@ -51,7 +55,7 @@ def main():
         first, usage, finish, err = None, None, None, None
         try:
             c = http.client.HTTPConnection(u.hostname, u.port, timeout=600)
-            c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(), headers={"Content-Type": "application/json", **key_headers()})
             r = c.getresponse()
             rec["status"] = r.status
             if r.status != 200:

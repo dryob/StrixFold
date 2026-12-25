@@ -47,7 +47,7 @@ if [ "$MODE" = speed ]; then
   sleep 3
 fi
 state before
-ssh -n node0 "python3 $QT0/qual/a_served.py $MODE http://127.0.0.1:$QPORT $QRUN0/served.json --model $QNAME ${ARGS[*]}" | tee -a "$QOUT/driver.log"
+ssh -n node0 "${QKEY}python3 $QT0/qual/a_served.py $MODE http://127.0.0.1:$QPORT $QRUN0/served.json --model $QNAME ${ARGS[*]}" | tee -a "$QOUT/driver.log"
 rc=${PIPESTATUS[0]}
 state after
 [ "$MODE" = speed ] && quiet off

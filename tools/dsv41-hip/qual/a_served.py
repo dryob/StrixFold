@@ -39,7 +39,7 @@ def post(url, path, body, timeout=1800):
     u = urllib.parse.urlparse(url)
     c = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
     t0 = time.monotonic()
-    c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+    c.request("POST", path, json.dumps(body), {"Content-Type": "application/json", **bench_stream.key_headers()})
     r = c.getresponse()
     raw = r.read()
     wall = time.monotonic() - t0

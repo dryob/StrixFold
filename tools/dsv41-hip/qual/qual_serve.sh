@@ -37,7 +37,7 @@ suite() {  # suite TAG CASES: serve_qual.py on node0, result copied to QOUT/serv
   local args="--model $QNAME --context $QCTX --drafts $QDRAFTS --long $LONG"
   [ -n "$2" ] && args="$args --cases $2"
   [ -n "${3:-}" ] && args="$args $3"
-  ssh -n node0 "python3 ~/tfp/qual/bin/serve_qual.py http://127.0.0.1:$QPORT $QRUN0/serve_qual-$1.json $args" | tee -a "$QOUT/driver.log"
+  ssh -n node0 "${QKEY}python3 ~/tfp/qual/bin/serve_qual.py http://127.0.0.1:$QPORT $QRUN0/serve_qual-$1.json $args" | tee -a "$QOUT/driver.log"
   local rc=${PIPESTATUS[0]}
   scp -q "node0:$QRUN0/serve_qual-$1.json" "$QOUT/" || true
   return "$rc"
@@ -69,14 +69,14 @@ SS=$QTOOLS/../struct/struct_serve.py
 if [ "$STRUCT" = 1 ] && [ -f "$SS" ] && [ -z "$CASES" ]; then
   ql_phase struct
   scp -q "$SS" node0:tfp/qual/bin/
-  ssh -n node0 "python3 ~/tfp/qual/bin/struct_serve.py http://127.0.0.1:$QPORT $QRUN0/serve_struct.json --model $QNAME --drafts $QDRAFTS" | tee -a "$QOUT/driver.log"
+  ssh -n node0 "${QKEY}python3 ~/tfp/qual/bin/struct_serve.py http://127.0.0.1:$QPORT $QRUN0/serve_struct.json --model $QNAME --drafts $QDRAFTS" | tee -a "$QOUT/driver.log"
   struct_rc=${PIPESTATUS[0]}
   scp -q "node0:$QRUN0/serve_struct.json" "$QOUT/" || true
 fi
 
 ql_phase steady
 sleep 15
-ssh -n node0 "curl -fsS -m 10 http://127.0.0.1:$QPORT/metrics" > "$QOUT/metrics.txt" 2>/dev/null || true
+ssh -n node0 "$QCURL -fsS -m 10 http://127.0.0.1:$QPORT/metrics" > "$QOUT/metrics.txt" 2>/dev/null || true
 
 restart_rc=0
 if [ "$RESTART" = 1 ]; then

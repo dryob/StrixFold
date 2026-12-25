@@ -7,7 +7,7 @@ this repository's zig/src; a different slice for every request, so the prompt ca
 list of token counts (0: the task alone). Per request: prompt and completion tokens (the server's usage), TTFT, decode
 tok/s = (completion tokens - 1) / (last content event - first), prefill tok/s = prompt tokens / TTFT; given the server's
 log LOG (rank0.log), also its rounds, accepted drafts, tokens per round and ms per round. OUT gets every request; stdout
-one JSON line per request."""
+one JSON line per request. A server with API keys: API_KEY_FILE in the environment names its key file."""
 import json
 import os
 import re
@@ -15,6 +15,8 @@ import sys
 import time
 import urllib.request
 import uuid
+
+from bench_stream import key_headers
 
 TASK = ("Ignore the code above for this task. Write a Python class implementing an LRU cache with get/put in O(1), "
         "with type hints and a short usage example.")
@@ -35,7 +37,7 @@ def run(url, name, prompt, draft):
     if not draft:
         body["draft"] = False
     req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
-                                 {"Content-Type": "application/json"})
+                                 {"Content-Type": "application/json", **key_headers()})
     t0 = time.monotonic()
     first = last = None
     rid, usage = None, None

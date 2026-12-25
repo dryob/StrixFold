@@ -27,10 +27,14 @@ Cases (each ok true / false, with the replies as evidence):
 import argparse
 import http.client
 import json
+import os
 import re
 import sys
 import time
 import urllib.parse
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from bench_stream import key_headers  # noqa: E402
 
 A = None
 TIMEOUT = 900
@@ -43,7 +47,7 @@ def conn():
 
 def request(method, path, body):
     c = conn()
-    c.request(method, path, body=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    c.request(method, path, body=json.dumps(body).encode(), headers={"Content-Type": "application/json", **key_headers()})
     r = c.getresponse()
     text = r.read().decode("utf-8", "replace")
     c.close()
@@ -78,7 +82,7 @@ def stream(messages, **kw):
     b = {"model": A.model, "messages": messages, "temperature": 0, "max_tokens": 400, "stream": True}
     b.update(kw)
     c = conn()
-    c.request("POST", "/v1/chat/completions", body=json.dumps(b).encode(), headers={"Content-Type": "application/json"})
+    c.request("POST", "/v1/chat/completions", body=json.dumps(b).encode(), headers={"Content-Type": "application/json", **key_headers()})
     r = c.getresponse()
     out = {"status": r.status, "text": [], "finish": None, "error": None}
     if r.status != 200:
