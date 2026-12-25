@@ -190,6 +190,7 @@ pub const Round = struct {
     ga: u64, // fp32 [world, R, D]
     // MoE
     gl: u64, // fp32 [R, D / 256, experts]: the gate's chunk sums
+    routing_snap: u64 = 0, // P0 only; disjoint per-layer snapshots in the round arena
     pick: u64, // int32 [R, slots]
     mw: u64, // fp32 [R, slots]
     // a block whose shared expert runs alone (weights.Layer.shared; zero when none does): the routed slots' picks and
@@ -333,6 +334,11 @@ pub const Round = struct {
         rd.ga = try a.take(e.world * R * d * 4);
         rd.gl = try a.take(R * (d / 256) * c.experts * 4);
         rd.pick = try a.take(R * e.slots() * 4);
+        rd.routing_snap = 0;
+        if (routeCount.path(e) != null) {
+            if (w.layers.len != routeCount.layers or c.experts != routeCount.experts or c.top_k != 6 or e.slots() != 7) return error.BadRouteCountShape;
+            rd.routing_snap = try a.take(w.layers.len * R * e.slots() * 4);
+        }
         rd.mw = try a.take(R * e.slots() * 4);
         rd.pm = try a.take(R * d * 4);
         rd.gm = try a.take(e.world * R * d * 4);
@@ -819,6 +825,10 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
     // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - @intFromBool(lay.shared == null), rd.pick, rd.mw, R, c.experts, sl);
+    if (rd.routing_snap != 0) {
+        const stride = e.round_rows * sl * 4;
+        try gpu.copyD2DAsync(e.d, e.s.handle, rd.routing_snap + li * stride, rd.pick, R * sl * 4);
+    }
     try rd.mark(e, .m_rt);
     if (lay.shared) |sh| {
         // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
@@ -1045,6 +1055,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         ahead = true;
         li = end;
     }
+    if (rd.routing_snap != 0) try routeCount.record(e, rd);
     if (graphs != null) {
         try Probe.check(probe, .logits, w.layers.len, rd.logits);
         if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
@@ -1265,3 +1276,38 @@ test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream 
     var rd: Round = undefined;
     try std.testing.expectError(error.HcInlineHasNoSide, rd.useSide(undefined));
 }
+
+
+// P0 experiment only. The capture/replay stream gets copies, not extra host synchronization inside a graph.
+// Export only counts: one byte R then 40 x 384 u8 slot counts. Places are nonzero entries in this record.
+const routeCount = struct {
+    const layers = 40;
+    const experts = 384;
+    extern "c" fn fopen(p: [*:0]const u8, m: [*:0]const u8) ?*anyopaque;
+    extern "c" fn fwrite(ptr: *const anyopaque, size: usize, cnt: usize, f: *anyopaque) usize;
+    extern "c" fn fclose(f: *anyopaque) c_int;
+
+    fn path(e: *const Engine) ?[*:0]const u8 {
+        return if (e.comm.rank == 0) std.c.getenv("TF_DS_ROUTE_COUNTS") else null;
+    }
+
+    fn record(e: *const Engine, rd: *const Round) !void {
+        const output = path(e) orelse return error.RouteCountPath;
+        const stride = e.round_rows * 7;
+        var raw: [layers * max_rows * 7]i32 = undefined;
+        try e.s.synchronize();
+        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(raw[0 .. layers * stride]), rd.routing_snap);
+        var counts: [1 + layers * experts]u8 = @splat(0);
+        counts[0] = @intCast(rd.r);
+        for (0..layers) |l| for (0..rd.r) |r| {
+            for (raw[l * stride + r * 7 ..][0..6]) |id| {
+                if (id < 0 or id >= experts) return error.BadRouteCountId;
+                counts[1 + l * experts + @as(usize, @intCast(id))] += 1;
+            }
+        };
+        const f = fopen(output, "ab") orelse return error.RouteCountOpen;
+        const n = fwrite(&counts, counts.len, 1, f);
+        const rc = fclose(f);
+        if (n != 1 or rc != 0) return error.RouteCountWrite;
+    }
+};
