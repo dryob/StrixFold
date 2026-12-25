@@ -291,7 +291,10 @@ mv -Tf rank.sh.w61candidate rank.sh''', save=directory / f'rank{rank}.install.tx
 {ctl} show {unit} -p InvocationID -p MainPID -p ActiveState -p Result -p ExecMainCode -p ExecMainStatus
 pid=$({ctl} show {unit} -p MainPID --value)
 state=$({ctl} show {unit} -p ActiveState --value)
-test "$pid/$state" = 0/inactive
+# A stopped old production unit can retain its 143/1 exit result. For rollback,
+# also allow an exited candidate to be replaced; measurement admission below
+# still requires a successful candidate stop with its invocation journal.
+[[ "$pid" = 0 && ( "$state" = inactive || "$state" = failed ) ]]
 ! pgrep -x {COMM[rank]} >/dev/null''', root=rank == 0, cap=95, save=f'{tag}.rank{rank}.stop.txt')
             except FAILURES as exc:
                 errors.append(str(exc))
@@ -432,7 +435,8 @@ pid=$(pgrep -x {COMM[rank]})
             for line in (local_dir / f'rank{rank}.journal.jsonl').read_bytes().splitlines():
                 require(not TRIPPED.search(collect.receipt(line)['MESSAGE']), f'rank{rank}: journal tripped or forced stop')
             status = (self.out / f'{run}.rank{rank}.stop.txt').read_text()
-            require('Result=success' in status.splitlines(), f'rank{rank}: non-success unit stop')
+            require({'ActiveState=inactive', 'Result=success'} <= set(status.splitlines()),
+                    f'rank{rank}: non-success unit stop')
         fast_ranks = {r['rank'] for r in head if r['mode'] == 'argmax'}
         require(fast_ranks == ({0, 1} if boot['arm'] == 'on' else set()), 'unexpected HEAD payload rank coverage')
         self.running_receipt = None
@@ -614,7 +618,8 @@ def main(argv=None, *, synthetic_port=None, entry=None):
             (out / 'requests' / f'{case}.json').write_bytes(body)
         (out / 'window.log').touch()
         env = dict(os.environ, CAND6_HEAD_WINDOW=token, SPEED_LOG=str(out / 'window.log'),
-                   UPSWATCH_LOG=str(out / 'upswatch.log'), OUTAGE_MIN='10', QUIET_MIN='3')
+                   UPSWATCH_LOG=str(out / 'upswatch.log'), OUTAGE_MIN='10', QUIET_MIN=os.environ.get('QUIET_MIN', '3'))
+        require(env['QUIET_MIN'] in ('0', '3'), 'QUIET_MIN must be 0 or 3')
         args_for_worker = [str(x) for x in (args.site.resolve(), out / 'plan.json', out / 'requests', out)]
         rc, interrupted = supervise([*site['gate'], sys.executable, '-B', str(entry or __file__), *args_for_worker,
                                      '--pair', args.pair, '--worker', token], env)

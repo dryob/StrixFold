@@ -64,8 +64,10 @@ if name == 'systemctl':
             code, status = ('(null)', '0/0') if running else ('exited', f'{serial % 2}/FAILURE')
             return (f'{{ path={path} ; argv[]={argv} ; ignore_errors=no ; start_time=[{started}] ; '
                     f'stop_time=[{stopped}] ; pid={pid} ; code={code} ; status={status} }}')
-        vals = dict(InvocationID=inv, ActiveState=old, MainPID='0' if old == 'inactive' else '123',
-                    NRestarts='0', Result='success', ExecMainStatus='0', ExecMainCode='1',
+        stopped = old in ('inactive', 'failed')
+        vals = dict(InvocationID=inv, ActiveState=old, MainPID='0' if stopped else '123',
+                    NRestarts='0', Result='exit-code' if old == 'failed' else 'success',
+                    ExecMainStatus='143' if old == 'failed' else '0', ExecMainCode='1',
                     ExecStart=exec_prop('/usr/bin/podman', f'/usr/bin/podman run --cgroups=split '
                                         f'{host}/live/rank.sh {rank} r9', True),
                     ExecStop=exec_prop('/usr/bin/podman', '/usr/bin/podman stop --time 30 rank', False))
@@ -77,7 +79,8 @@ if name == 'systemctl':
             print('active')
     elif act == 'stop':
         assert (root / 'route').read_text() == 'cloud'
-        state.write_text(f'inactive {serial} {mode}')
+        stopped_state = 'failed' if mode == 'original' else 'inactive'
+        state.write_text(f'{stopped_state} {serial} {mode}')
         print(f'stopped {unit}')
     elif act == 'start':
         if rank == 0:
@@ -105,7 +108,7 @@ elif name == 'id':
 elif name == 'ss':
     assert '-ltn' in args
 elif name == 'pgrep':
-    if old == 'inactive':
+    if old in ('inactive', 'failed'):
         sys.exit(1)
     print(123)
 elif name == 'curl':
