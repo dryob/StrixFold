@@ -140,8 +140,21 @@ test "peer text" {
     try std.testing.expectEqualStrings("::1", peerText(&buf, .{ .ip6 = .loopback(0) }));
 }
 
+/// Whether this host can open an IPv6 socket at all (containers often cannot).
+fn ip6Available() bool {
+    const rc = posix.system.socket(posix.AF.INET6, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return false;
+    _ = posix.system.close(@intCast(rc));
+    return true;
+}
+
 test "accepted IPv4 and IPv6 TCP streams disable Nagle for incremental responses" {
+    var skipped_ip6 = false;
     for ([_]net.IpAddress{ .{ .ip4 = .loopback(0) }, .{ .ip6 = .loopback(0) } }) |address| {
+        if (address == .ip6 and !ip6Available()) {
+            skipped_ip6 = true;
+            continue;
+        }
         const listener = try Listener.open(address);
         defer listener.close();
         const rc = posix.system.socket(if (address == .ip4) posix.AF.INET else posix.AF.INET6, posix.SOCK.STREAM, 0);
@@ -160,4 +173,5 @@ test "accepted IPv4 and IPv6 TCP streams disable Nagle for incremental responses
         try std.testing.expect(std.c.getsockopt(accepted.fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, &value, &size) == 0);
         try std.testing.expect(value != 0);
     }
+    if (skipped_ip6) return error.SkipZigTest;
 }
