@@ -137,9 +137,19 @@ fn param(s: []const u8) ?struct { name: []const u8, string: bool, value: []const
     return .{ .name = r[0..at], .string = is_true, .value = value };
 }
 
+pub const Prose = struct { reasoning: []const u8, content: []const u8 };
+
+/// `text` read with no calls (tool_choice "none"): a calls block stays where it is written; `ended`: `text` is whole.
+pub fn prose(text: []const u8, thinking: bool, ended: bool) Prose {
+    if (!thinking) return .{ .reasoning = "", .content = text };
+    const r = readUntil(text, 0, &.{think_end});
+    if (r.stop != null) return .{ .reasoning = r.content, .content = text[r.next..] };
+    return .{ .reasoning = text[0 .. text.len - if (ended) 0 else reply_text.partialTag(text, think_end)], .content = "" };
+}
+
 /// What a streamed reply may show of `text` so far: the reasoning and content no later text changes (an end that
 /// could still begin </think> or the calls block held back).
-pub fn shown(text: []const u8, thinking: bool) struct { reasoning: []const u8, content: []const u8 } {
+pub fn shown(text: []const u8, thinking: bool) Prose {
     var at: usize = 0;
     var reasoning: []const u8 = "";
     if (thinking) {

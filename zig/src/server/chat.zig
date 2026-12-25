@@ -27,6 +27,8 @@ pub const Input = struct {
     edited: bool = false,
     messages: Value = .{ .array = &.{} },
     tools: []const Value = &.{},
+    /// false (``tool_choice`` "none"): a DeepSeek-V4.1 calls block is text; other dialects read calls only with tools.
+    calls: bool = true,
     prompt: ?Prompt = null,
     max_tokens: ?i64 = null,
     temperature: f64 = 0,
@@ -373,7 +375,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     };
     release(srv, preparing); // a background request waits only while a foreground one prepares
     preparing = false;
-    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = input.token_ids, .sent_ns = submitted };
+    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .read_calls = input.calls, .token_ids = input.token_ids, .sent_ns = submitted };
     defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds);
     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
     const result: Failure!Reply = blk: {
@@ -449,6 +451,7 @@ const Generation = struct {
     ignore_eos: bool,
     max_tokens: u32,
     tools: []const Value,
+    read_calls: bool = true, // Input.calls
     calls: ?tool_stream.Streamer = null,
     collected: std.ArrayList(u32) = .empty,
     token_ids: bool = false, // the request asked for its ids back (Input.token_ids)
@@ -519,7 +522,7 @@ const Generation = struct {
         if (g.visible.pending()) return; // a character still split across tokens
         if (g.srv.dialect == .deepseek_v41) {
             // the official reading's prefix: reasoning and content, the calls only when the reply ends (finish)
-            const v = reply_dsv41.shown(text, g.thinking);
+            const v = if (g.read_calls) reply_dsv41.shown(text, g.thinking) else reply_dsv41.prose(text, g.thinking, false);
             try g.showUpTo(sink, &g.streamed_reasoning, v.reasoning, "reasoning_content");
             return g.showUpTo(sink, &g.streamed, v.content, null);
         }
@@ -657,7 +660,10 @@ const Generation = struct {
         var reasoning: ?[]const u8 = null;
         var calls: ?[]Value = null;
         if (v41) {
-            const p = try reply_dsv41.parse(a, text, g.thinking);
+            const p: reply_dsv41.Parsed = if (g.read_calls) try reply_dsv41.parse(a, text, g.thinking) else blk: {
+                const t = reply_dsv41.prose(text, g.thinking, true);
+                break :blk .{ .reasoning = t.reasoning, .content = t.content, .calls = &.{} };
+            };
             content = p.content;
             reasoning = if (p.reasoning.len > 0) p.reasoning else null;
             calls = try reply_dsv41.openai(a, p.calls);

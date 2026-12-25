@@ -166,10 +166,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
             .ok => |b| b,
             .refused => |m| return refuse(conn, a, m, 400, null),
         };
-        const body = switch (json.parse(a, if (raw.len == 0) "{}" else raw) catch return) {
-            .ok => |v| v,
-            .err => return refuse(conn, a, "the request body is not JSON", 400, null),
-        };
+        const body = http_body.parseJson(&cx, raw) catch |e| return if (e == error.OutOfMemory) {} else if (cx.kind == .queue_full) refuse(conn, a, cx.message, cx.status(), null) else refuse(conn, a, "the request body is not JSON", 400, null);
         const r = translate_mod.translate(&cx, body, History{ .srv = srv }) catch return refuse(conn, a, cx.message, 400, null);
         break :blk .{ r, body };
     };

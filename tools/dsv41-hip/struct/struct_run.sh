@@ -20,7 +20,7 @@ QCONF=$CBASE QRUN=$RUN-base
 source "$HERE/../qual/qual_lib.sh"
 ql_init
 BASE_OUT=$QOUT
-ssh -n node0 "mkdir -p ~/tfp/struct/bin" && scp -q "$HERE/struct_serve.py" node0:tfp/struct/bin/
+ssh -n node0 "mkdir -p ~/tfp/struct/bin" && scp -q "$HERE/struct_serve.py" "$HERE/../bench_stream.py" node0:tfp/struct/bin/
 mkdir -p "$HOME/tfp/struct"
 
 # A holder per box: sh writes its own pid, then becomes flock, whose child marks the lock held and sleeps. Release
@@ -58,7 +58,7 @@ trap cleanup EXIT
 
 serve() {  # serve TAG ARGS...: struct_serve.py on node0, its JSON copied to QOUT
   local tag=$1; shift
-  ssh -n node0 "python3 ~/tfp/struct/bin/struct_serve.py http://127.0.0.1:$QPORT $QRUN0/struct-$tag.json --model $QNAME $*" | tee -a "$QOUT/driver.log"
+  ssh -n node0 "${QKEY}python3 ~/tfp/struct/bin/struct_serve.py http://127.0.0.1:$QPORT $QRUN0/struct-$tag.json --model $QNAME $*" | tee -a "$QOUT/driver.log"
   local rc=${PIPESTATUS[0]}
   scp -q "node0:$QRUN0/struct-$tag.json" "$QOUT/" || true
   return "$rc"

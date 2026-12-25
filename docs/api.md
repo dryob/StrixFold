@@ -15,6 +15,22 @@ All `/v1/*`, tokenization, metrics and their inference aliases require a key; `-
 routes. `/health` remains open and returns only `{"status":"ok"}` when keys are configured.
 With no keys, the existing open routes and health details stay unchanged; a non-loopback bind prints a warning.
 
+### Web pages
+
+A browser page may call the native server when it sends `Content-Type: application/json`. Any other content type from a
+page gets a 403. So does a page opened from this server's own port under a public DNS name, because the server has no
+page of its own that sends requests. Use the IP address, `localhost`, a name without dots, or one that ends in `.local`,
+`.lan`, `.internal`, `.home.arpa` or `.ts.net`. Command line clients, SDKs, browser extensions and desktop apps send no
+page address and are not affected.
+
+A reverse proxy works when it does one of these: it listens on another port than this server, it uses https, or it
+sends this server's own address as `Host` (nginx does this unless `proxy_set_header Host` changes it).
+
+### Request bodies
+
+A body may be 32 MiB and hold 1,572,864 JSON values. It must arrive within 120 seconds, plus one second for every
+32 KiB received. A request waits for a lane only once its body is in.
+
 The native server raises its soft open-file limit before listening when the platform permits it. If `accept`
 runs out of descriptors, it logs one guidance line per burst and keeps a short retry backoff.
 
@@ -78,7 +94,7 @@ For decisions, `chat_template_kwargs` may be omitted, null, or an object contain
 | --- | --- | --- |
 | `messages` | Text messages, including system, developer, assistant tool calls and tool results | Both |
 | `tools` | OpenAI function tools | Both |
-| `tool_choice` | `none` hides tools from the template; `required` or a named function makes the reply call a tool | Both |
+| `tool_choice` | `none` hides tools from the template, and the reply never holds a tool call (call markup the model writes anyway stays text); `required` or a named function makes the reply call a tool | Both |
 | `parallel_tool_calls` | False returns at most one completed call | Both |
 | `max_tokens`, `max_completion_tokens` | Explicit reply limit; rejected if prompt plus reply exceeds the window | Both |
 | `temperature`, `top_p`, `top_k`, `min_p` | Sampling overrides; zero temperature is greedy | Both |

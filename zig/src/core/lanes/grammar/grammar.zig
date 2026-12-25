@@ -4,6 +4,7 @@
 //! the reply inside its grammar. The machine runs on the host of the rank that draws; nothing here touches a device.
 const std = @import("std");
 
+pub const bounded = @import("bounded.zig");
 pub const trie = @import("trie.zig");
 pub const regex = @import("regex.zig");
 pub const program = @import("program.zig");

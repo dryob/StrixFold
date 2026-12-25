@@ -274,6 +274,19 @@ class Doctor:
                             "smallest value.", "docs/BOSGAME-M5.md, step 1")
         self.say("The box", "bad", "Memory", f"{gib + vram:.0f} GiB", "Each box needs 128 GB.", "docs/HARDWARE.md")
 
+    def held_memory(self):
+        """Memory Linux counts as free and the GPU can't have. Kexec HandOver (on by default in Ubuntu 26.04's kernels) keeps blocks only
+        for pages that can be moved: they are in CmaFree and, unlike everyone else's, not in CmaTotal (issue #94)."""
+        info = {k: int(v) for k, v in re.findall(r"(?m)^(\w+):\s+(\d+) kB", self.b.read("/proc/meminfo") or "")}
+        held = (info.get("CmaFree", 0) - info.get("CmaTotal", 0)) / 1048576
+        if held < 1 or re.search(r"(?:^|\s)kho=(?:off|0|n)", self.b.read("/proc/cmdline") or ""):
+            return
+        dump = sum(self.numbers("/sys/kernel/kexec_crash_size")) / 2 ** 30
+        self.say("The box", "note", "Held memory", f"the kernel keeps about {held:.0f} GiB for Kexec HandOver (KHO): it counts as free, but the GPU can't have it" +
+                 (f"; {dump:.0f} GiB more are kept for crash dumps" if dump >= 1 else ""),
+                 "If a rank runs out of memory, this may be why. Add kho=off to the kernel options, beside the GPU memory's, and restart. KHO only carries memory over to a new kernel without a full restart." +
+                 (" The crash dumps' part goes with the kdump-tools package." if dump >= 1 else ""), self.where("gpu memory"))
+
     def numbers(self, pattern):
         return [int(v) for v in (self.b.read(f) for f in self.b.glob(pattern)) if (v or "").strip().isdigit()]
 
@@ -390,6 +403,49 @@ class Doctor:
         b = self.vars.get("TP_STRIPE", "10.40.1.1")
         return {x.rsplit(".", 1)[0] + ".": x for x in (a, b) if re.fullmatch(r"\d+(\.\d+){3}", x)}
 
+    def cables(self):
+        """The cables on which another computer is seen, network or not: {"0-2": "2 lanes at 10 Gb/s"}. The number before the dash is the
+        USB4 controller's. (maxhopid: only a computer has it, a dock or a drive doesn't.)"""
+        seen = {}
+        for f in self.b.glob("/sys/bus/thunderbolt/devices/*/maxhopid"):
+            d = os.path.dirname(f)
+            speed, lanes = (re.match(r"\d+", self.b.read(f"{d}/{x}") or "") for x in ("rx_speed", "rx_lanes"))
+            seen[os.path.basename(d)] = f"{lanes[0]} lane{'' if lanes[0] == '1' else 's'} at {speed[0]} Gb/s" if speed and lanes else ""
+        return seen
+
+    def no_link(self):
+        """What to do about a missing link, with what on this box is known to have kept one down, each on somebody's pair."""
+        if self.refuses():  # (no port or cable helps)
+            return ("This box is set to refuse links to other computers (the thunderbolt module's option xdomain is off). Take xdomain=0 out of its line in /etc/modprobe.d, or thunderbolt.xdomain=0 "
+                    "out of the kernel options, whichever is there. The initramfs may hold a copy: rebuild it (Debian and Ubuntu: sudo update-initramfs -u). Then restart." + self.blacklisted())
+        why, vendor, model = [], self.b.read("/sys/class/dmi/id/sys_vendor") or "", self.b.read("/sys/class/dmi/id/product_name") or ""
+        bios = re.match(r"(\d+)\.(\d+)\s*$", self.b.read("/sys/class/dmi/id/bios_version") or "")
+        if "framework" in vendor.lower() and "desktop" in model.lower() and bios and (int(bios[1]), int(bios[2])) < (3, 6):
+            why.append(f"This BIOS is {bios[0].strip()}: a pair of Framework Desktops made no link before 3.06 (docs/FRAMEWORK-DESKTOP.md, section 1).")
+        off = re.search(r"(?:^|\s)((?:amd_)?iommu=off)(?:\s|$)", self.b.read("/proc/cmdline") or "")
+        if off:
+            why.append(f"This box starts with {off[1]}: a pair of Framework Desktops needed amd_iommu=pt instead (docs/FRAMEWORK-DESKTOP.md, section 2).")
+        return ("Join the boxes' USB4 ports with two cables, both boxes on; sudo modprobe thunderbolt_net on both if it isn't loaded. Not every port links to another computer: try another "
+                "pair of ports." + "".join(" " + x for x in why) + self.blacklisted() + self.may_sleep())
+
+    def refuses(self):
+        """The kernel's own answer, Y or N; not there or not readable: not known, so no."""
+        return (self.b.read("/sys/module/thunderbolt/parameters/xdomain") or "").strip() in ("N", "0")
+
+    def blacklisted(self):
+        """A blacklist line keeps the driver from loading by itself; once it is loaded, the line is in nobody's way."""
+        lines = "\n".join(self.b.read(f) or "" for f in self.b.glob("/etc/modprobe.d/*.conf"))
+        if self.b.size("/sys/module/thunderbolt_net") is None and re.search(r"(?m)^\s*blacklist\s+thunderbolt[-_]net\s*$", lines):
+            return " A blacklist line in /etc/modprobe.d keeps thunderbolt_net from loading by itself: take that line out."
+        return ""
+
+    def may_sleep(self):
+        """An idle USB4 controller may sleep and not notice the other box come back."""
+        if any((self.b.read(f) or "").strip() == "auto" for f in self.b.glob("/sys/bus/pci/drivers/thunderbolt/0000:*/power/control")):
+            return (" If the other box was restarted while this one stayed on, restart this one too: its USB4 controllers may sleep, and then miss it "
+                    "(docs/BOSGAME-M5.md, Keep the USB4 controllers awake).")
+        return ""
+
     def link(self):
         rc, out = self.b.run(["ip", "-j", "-4", "addr", "show"])
         try:
@@ -408,9 +464,20 @@ class Doctor:
         if addr is None:
             return self.say("The link", "note", "Cables", "could not be looked at: no working `ip`", "Install iproute2.")
         cards = [os.path.basename(p) for p in self.b.glob("/sys/class/net/thunderbolt*")]
+        seen = self.cables()
         if len(cards) < len(nets) and not all(here.values()):
-            self.say("The link", "todo", "Cables", f"{len(cards)} of {len(nets)} USB4 links seen", "Join the boxes' USB4 ports with two cables, both boxes on; sudo modprobe thunderbolt_net on both if "
-                     "it isn't loaded. Not every port links to another computer: try another pair of ports.", guide)
+            mute = len(seen) - len(cards)
+            if mute > 0:  # the cable and the ports are fine: never "try other ports" first
+                fix = "The ports and the cable work, only the network on it is missing. " + (
+                    "Load its driver on both boxes (sudo modprobe thunderbolt_net). If it is loaded: unplug both ends of each cable" if not cards else "Unplug both ends of that cable") + (
+                    ", wait ten seconds, and plug them back in.") + ("" if cards else self.blacklisted())
+                if cards and len(seen) > 1 and len({x.split("-")[0] for x in seen}) == 1:
+                    fix += (" Both cables are on one USB4 controller here: on a pair of MS-S1 MAX, most starts then brought up only one. If it comes back, "
+                            "move one cable to a port of another controller (on that box: one at the front, one at the back).")
+            else:
+                fix = self.no_link()
+            self.say("The link", "todo", "Cables", f"{len(cards)} of {len(nets)} USB4 links seen" + (f"; {mute} more cable{'s' if mute > 1 else ''} with a computer on it, but no network" if mute > 0 else "; this box refuses them" if self.refuses() else ""),
+                     fix, guide)
             if not cards:
                 return
         bare = [n for n in cards if n not in {x[0] for x in here.values() if x}]
@@ -422,10 +489,13 @@ class Doctor:
                 continue
             n, a = here[net]
             if (self.b.read(f"/sys/class/net/{n}/operstate") or "").strip() != "up":
-                self.say("The link", "wait", n, f"{a}, but the cable has no link yet", "Set up the link on the other box (it must be on). If it is set up there: both ends of the cable, or another pair of ports.", guide)
+                self.say("The link", "wait", n, f"{a}, but the cable has no link yet", "Set up the link on the other box (it must be on). If it is set up there: both ends of the cable, or another pair of ports." + self.may_sleep(), guide)
                 continue
             mtu = (self.b.read(f"/sys/class/net/{n}/mtu") or "").strip()
-            self.say("The link", "ok" if mtu == "1500" else "note", n, f"up, {a}" + ("" if mtu == "1500" else f", MTU {mtu}"),
+            m = re.search(r"/(\d+-[0-9a-f]+)\.\d+$", self.b.real(f"/sys/class/net/{n}/device"))  # its cable
+            speed = seen.get(m[1] if m else None)
+            usual = " (Gen 2, as many pairs run; Gen 3 alone moves no more data)" if speed == "2 lanes at 10 Gb/s" else ""
+            self.say("The link", "ok" if mtu == "1500" else "note", n, f"up, {a}" + (f", {speed}{usual}" if speed else "") + ("" if mtu == "1500" else f", MTU {mtu}"),
                      "" if mtu == "1500" else "Ours is 1500 on both boxes: larger ones lost packets.", "" if mtu == "1500" else "docs/TUNING.md")
         got = {}
         for net, x in here.items():
@@ -813,7 +883,7 @@ class Doctor:
     def run(self):
         self.sha = None
         self.path = self.config()
-        for check in (self.the_system, self.chip, self.memory, self.kernel, self.gpu_memory, self.sleep, self.rocm, self.access, self.link, self.ssh,
+        for check in (self.the_system, self.chip, self.memory, self.held_memory, self.kernel, self.gpu_memory, self.sleep, self.rocm, self.access, self.link, self.ssh,
                       self.tools, self.models, self.inputs, self.serving):
             try:
                 check()

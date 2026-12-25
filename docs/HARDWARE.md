@@ -15,7 +15,7 @@ for on each.
 | Framework Desktop + Minisforum MS-S1 Max | Measured by a user, in a container on Fedora | [FEDORA-PODMAN.md](FEDORA-PODMAN.md) | Cable the Framework to the MS-S1 Max's rear USB4 v2 ports |
 | 2 × Framework Desktop | Measured by a user, with 1M-token context | [FRAMEWORK-DESKTOP.md](FRAMEWORK-DESKTOP.md) | BIOS 3.06 and `amd_iommu=pt` before the link comes up; rear USB-C ports only; a load-wedge workaround on the stock Ubuntu kernel (guide §9) |
 | 2 × Minisforum MS-S1 Max | Reported working, with 1M-token context | | |
-| 2 × GMKtec EVO-X2 | Measured by a user, with the links at Gen 2 | | One USB4 port on the front and one on the back: cable front to front and back to back |
+| 2 × GMKtec EVO-X2 | Measured by two users, with the links at Gen 2 and at Gen 3 | | One USB4 port on the front and one on the back: cable front to front and back to back |
 | 2 × Beelink GTR9 Pro | Reported working, two USB4 cables | | |
 | Minisforum MS-S1 Max + GMKtec EVO-X2 | Reported working | | 40 Gb/s through the MS-S1 Max's USB4 v2 ports, 20 Gb/s through its other USB4 ports |
 
@@ -35,7 +35,9 @@ link, and a port that works for a USB4 drive may still refuse one. What owners h
 - **Framework Desktop:** only the rear USB-C ports are USB4; the front ones are USB 3.2. On BIOS 3.05 no port made an
   interface; BIOS 3.06 together with the kernel option `amd_iommu=pt` fixed it (the kernel refuses host-to-host links
   with the IOMMU off).
-- **GMKtec EVO-X2:** one USB4 port on the front and one on the back. An owner cabled front to front and back to back.
+- **GMKtec EVO-X2:** one USB4 port on the front and one on the back. Two owners cabled front to front and back to back.
+  One found both cables back at Gen 2 after a full power-off; unplugging both ends brought them up at Gen 3, with two
+  tries for one cable ([#145](https://github.com/Shoestring-dev/StrixFold/issues/145)).
 - **Bosgame M5:** both of its USB4 ports link, but at Gen 2 until both ends are unplugged and plugged back in
   ([The USB4 links](BOSGAME-M5.md#the-usb4-links)).
 - **Cables:** use cables rated for 40 Gb/s or more. A Framework Desktop owner found the cable made the difference.

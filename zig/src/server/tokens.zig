@@ -98,5 +98,5 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator, detok: bool) void {
     o.put(a, "type", .{ .string = "invalid_request_error" }) catch return;
     const wrapped = json.newObject(a) catch return;
     wrapped.put(a, "error", .{ .object = o }) catch return;
-    routes.sendValue(conn, a, if (cx.kind == .capacity) 503 else 400, .{ .object = wrapped });
+    routes.sendValue(conn, a, if (cx.kind == .server) 400 else cx.status(), .{ .object = wrapped });
 }

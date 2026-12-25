@@ -30,6 +30,10 @@ serve_load() {
   [ -n "$VISION_DIR" ] && eval "VISION_DIR=\"$VISION_DIR\""
   EDIT=${EDIT:-} EDIT_SHA256=${EDIT_SHA256:-}
   [ -n "$EDIT" ] && eval "EDIT=\"$EDIT\""
+  API_KEY_FILE=${API_KEY_FILE:-}
+  [ -n "$API_KEY_FILE" ] && eval "API_KEY_FILE=\"$API_KEY_FILE\""
+  # (the value is not printed: someone may have put the key itself here)
+  case $API_KEY_FILE in ""|/*) ;; *) die "API_KEY_FILE must be the absolute path of a file with the keys in it, not a key or a relative path (value not shown)";; esac
   case $MODALITIES in text|text_image) ;; *) die "MODALITIES must be text or text_image, not $MODALITIES";; esac
   BIN=$DEPLOY_DIR/native-hip/bin
   KIT=$DEPLOY_DIR/$KIT_SUBDIR
@@ -126,9 +130,25 @@ serve_head_argmax_check() {
 # serve_disk_on: true when the configuration turns sf-disk on (PROMPT_DISK_GIB > 0).
 serve_disk_on() { awk -v g="${PROMPT_DISK_GIB:-0}" 'BEGIN { exit !(g > 0) }'; }
 
+# serve_key_check (rank 0 with API_KEY_FILE): a plain file of this user's that nobody else can touch, with something in
+# it. The server checks its type, read bits and keys again as it opens it, and closes the routes if they change later.
+serve_key_check() {
+  [ "$RANK" = 0 ] && [ -n "$API_KEY_FILE" ] || return 0
+  # (no message prints the value: someone may have put the key itself here, and base64 keys can start with /)
+  [ ! -L "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE names a symlink; name the file itself (value not shown)"
+  [ -e "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE names no file on this box (value not shown). It takes the path of the key file, not the key, and the file must be on the box that runs rank 0 (node0)"
+  [ -f "$API_KEY_FILE" ] || die "rank 0: what API_KEY_FILE names is not a plain file (value not shown)"
+  [ -O "$API_KEY_FILE" ] || die "rank 0: the file API_KEY_FILE names belongs to another user (value not shown)"
+  local mode; mode=$(stat -c %a "$API_KEY_FILE")
+  [ $((8#$mode & 8#077)) = 0 ] || die "rank 0: the file API_KEY_FILE names has mode $mode, open to other users: chmod 600 it, and change the key if others use this box (value not shown)"
+  [ -r "$API_KEY_FILE" ] || die "rank 0: the file API_KEY_FILE names is not readable (mode $mode): chmod 600 it (value not shown)"
+  [ -s "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE names an empty file (value not shown); put a key in it, one a line"
+}
+
 # serve_check: every input this rank reads is here (paths only; verify_inputs.sh checks the bytes).
 serve_check() {
   local f
+  serve_key_check
   for f in "$MODEL_DIR/config.json" "$MODEL_DIR/tokenizer.json" "$MODEL_DIR/chat_template.jinja" "$RANK_CACHE" "$DS_KIT/engram.json" "$ENGRAM_DIR" "$TOKEN_MAP" "$KIT/manifest.json" \
            "$BIN/tensorfold-native" "$BIN/tf-dsv41-lanes" "$BUNDLE/inputs_manifest.json" "$DEPLOY_DIR/DEPLOY.json"; do
     [ -e "$f" ] || die "rank $RANK: missing $f"
@@ -360,6 +380,8 @@ serve_cmd() {
     [ -z "$MAX_IMAGES" ] || SERVE_CMD+=(--vision-max-images "$MAX_IMAGES")
     # (0: the flag is left out, the argv of a build without it)
     [ "$IMAGE_MEMO" = 0 ] || SERVE_CMD+=(--vision-image-memo "$IMAGE_MEMO")
+    # (empty: the flag is left out; the argv has the file's path, never a key)
+    [ -z "$API_KEY_FILE" ] || SERVE_CMD+=(--api-key-file "$API_KEY_FILE")
   else
     serve_lanes_cmd
     [ -n "${LOGITS_SHA:-}" ] && SERVE_CMD+=(--logits-sha "$LOGITS_SHA")

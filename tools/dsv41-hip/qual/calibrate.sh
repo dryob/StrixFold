@@ -29,7 +29,7 @@ for R in "${ROWS[@]}"; do
   ql_lock || { echo "R=$R: locks not free" >&2; trap - EXIT; continue; }
   if ql_start; then
     ql_quiet on "$QTAG" >/dev/null; sleep 5
-    ssh -n node0 "python3 ~/tfp/qual/bin/calibrate.py client http://127.0.0.1:$QPORT $QRUN0/calibrate.json --rows $R --model $QNAME" | tee "$QOUT/client.log"
+    ssh -n node0 "${QKEY}python3 ~/tfp/qual/bin/calibrate.py client http://127.0.0.1:$QPORT $QRUN0/calibrate.json --rows $R --model $QNAME" | tee "$QOUT/client.log"
     ql_quiet off "$QTAG" >/dev/null
     scp -q "node0:$QRUN0/calibrate.json" "$QOUT/" && dirs+=("$QOUT")
   elif ql_env_refusal; then

@@ -30,6 +30,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import os
 import random
 import statistics as st
 import sys
@@ -37,13 +38,16 @@ import threading
 import time
 import urllib.parse
 
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from bench_stream import key_headers  # noqa: E402
+
 A = None
 
 
 def post(path, body, timeout=1800):
     u = urllib.parse.urlparse(A.url)
     c = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
-    c.request("POST", path, body=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    c.request("POST", path, body=json.dumps(body).encode(), headers={"Content-Type": "application/json", **key_headers()})
     return c, c.getresponse()
 
 

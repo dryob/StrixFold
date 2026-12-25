@@ -18,6 +18,12 @@ pub const script =
     \\from PIL import Image
     \\warnings.simplefilter("ignore")
     \\Image.MAX_IMAGE_PIXELS = 67108864
+    \\# no EPS: Pillow hands it to Ghostscript, which would run a client's PostScript
+    \\Image.preinit()
+    \\Image.init()
+    \\if "EPS" in Image.ID:
+    \\    Image.ID.remove("EPS")
+    \\Image.OPEN.pop("EPS", None)
     \\inp, out = sys.stdin.buffer, sys.stdout.buffer
     \\def take(n):
     \\    b = inp.read(n)
@@ -124,6 +130,18 @@ pub const Pil = struct {
         };
     }
 };
+
+test "EPS is not a picture here: Pillow would run Ghostscript on a client's PostScript" {
+    const p = Pil.start(std.testing.allocator, std.testing.io) catch return error.SkipZigTest; // no python3 with Pillow
+    defer p.stop(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\nshowpage\n%%EOF\n";
+    const refused = try p.decode(arena.allocator(), eps);
+    try std.testing.expect(std.mem.startsWith(u8, refused.refused, "image input: cannot identify image file"));
+    const ppm = try p.decode(arena.allocator(), "P6 1 1 255\n\x01\x02\x03"); // the others are decoded as before
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, ppm.rgb.px);
+}
 
 test "the child puts TF_PIL_PATH first on sys.path before it imports PIL" {
     const insert = "sys.path.insert(0, os.environ[\"TF_PIL_PATH\"])";

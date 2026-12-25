@@ -21,6 +21,7 @@ const messages_mod = @import("messages.zig");
 const log = @import("log.zig");
 const queue_cap = @import("queue_cap.zig");
 const image_memo = @import("image_memo.zig");
+const browser = @import("browser.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
@@ -96,11 +97,17 @@ pub const Server = struct {
     open_connections: std.atomic.Value(u32) = .init(0),
     connections_mutex: std.Io.Mutex = .init,
     connections: std.DoublyLinkedList = .{},
+    /// The port it listens on, for browser.zig.
+    port: u16 = 0,
     /// The idle keepalive on the engine's queue, armed by --keep-warm; null when off or not Metal.
     keepalive: ?*api.keepalive.Keepalive = null,
     preparing: std.atomic.Value(i64) = .init(0),
     /// Generation requests in flight and the bytes they hold, refused past the cap with 429 (queue_cap.zig).
     queue: queue_cap.Gate = .{},
+    /// The bodies being read, before their requests take a place in a queue.
+    uploads: http_conn.Uploads = .{},
+    /// The routes that answer without the engine's lanes: tokenize, count_tokens, decisions.
+    aside: queue_cap.Gate = .{ .limits = .{ .waiting = 64 } },
     /// Config.image_memo > 0 and an encoder that prepares from source (Vision.source_prepare); null: the payload path.
     memo: ?*image_memo.Memo = null,
     arena: std.heap.ArenaAllocator,
@@ -116,6 +123,8 @@ pub const Server = struct {
             };
         };
         srv.queue = .{ .limits = config.queue orelse queue_cap.Limits.fromEnv(), .lanes = @max(1, srv.info.lanes) };
+        srv.aside.limits.bytes = srv.queue.limits.bytes;
+        srv.aside.limits.retry_s = srv.queue.limits.retry_s;
         if (config.queue == null) {
             const l = srv.queue.limits;
             if (l.waiting) |w| log.line("queue cap: {d} requests may wait past the {d} lanes", .{ w, srv.queue.lanes }) else log.line("queue cap: no count cap", .{});
@@ -274,11 +283,10 @@ pub const Server = struct {
         }
     }
 
-    /// A structure the engine's grammar compiler refuses (a schema keyword it cannot enforce, a bad regex), refused
-    /// here before any header with the compiler's words.
+    /// A structure the engine's grammar compiler refuses, refused here before any header with the compiler's words.
     fn supported(cx: *Cx, s: api.Structure, field: []const u8) errors.Refused!void {
         var diag: api.grammar.Diag = .{};
-        if (try api.grammar.check(cx.a, s, &diag)) |why| return cx.fail(.request, "{s}: {s}", .{ field, why });
+        if (try api.grammar.check(std.heap.page_allocator, s, &diag)) |why| return cx.fail(.request, "{s}: {s}", .{ field, why });
     }
 
     const Form = struct { opener: []const u8, lead: ?[]const u8, tail: ?[]const u8 };
@@ -315,6 +323,7 @@ pub const Server = struct {
 
     /// Accepts connections until ``stop`` is set, each on its own thread.
     pub fn serve(srv: *Server, listener: listener_mod.Listener, stop: *const std.atomic.Value(bool)) void {
+        srv.port = listener.port();
         while (listener.accept(stop)) |c| {
             // Count ownership before spawn so even a worker that has not started keeps the server alive.
             _ = srv.open_connections.fetchAdd(1, .acq_rel);
@@ -366,6 +375,7 @@ pub const Server = struct {
         var arena: std.heap.ArenaAllocator = .init(srv.gpa);
         defer arena.deinit();
         conn.arena = &arena;
+        conn.uploads = &srv.uploads;
         conn.retry_after_s = srv.queue.limits.retry_s;
         while (!stop.load(.acquire)) {
             // an idle kept-alive connection keeps its read buffer and up to idle_keep, not its last prompt
@@ -380,6 +390,11 @@ pub const Server = struct {
             }
             if (stop.load(.acquire)) break;
             if (!srv.authenticate(&conn, a)) break;
+            if (browser.refusal(&conn, srv.port)) |why| {
+                conn.close = true; // its body is not read
+                conn.sendJson(403, std.fmt.allocPrint(a, "{{\"error\": {{\"message\": \"{s}\", \"type\": \"invalid_request_error\"}}}}", .{why}) catch break);
+                break;
+            }
             if (conn.header("Expect")) |expect| if (std.ascii.eqlIgnoreCase(expect, "100-continue") and std.mem.order(u8, conn.version, "HTTP/1.1") != .lt) conn.sendContinue();
             srv.dispatch(&conn, a);
             if (conn.close or conn.broken) break;

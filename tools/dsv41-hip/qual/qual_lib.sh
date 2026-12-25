@@ -49,9 +49,16 @@ ql_init() {
   # a mismatch case: one rank from another configuration (the same file on both boxes)
   [ -n "${QCONF_RANK0:-}" ] && QCONF0=${QCONF_RANK0//\$HOME/$QHOME0}
   [ -n "${QCONF_RANK1:-}" ] && QCONF1=${QCONF_RANK1//\$HOME/$HOME}
+  # rank 0's API_KEY_FILE for the clients on node0: QKEY goes before a client's command and names the file (its path; the
+  # client reads the key), QCURL is curl with the key's header on its stdin. No key set: empty, and plain curl
+  # shellcheck disable=SC1090
+  QKEY=$(unset API_KEY_FILE; c=${QCONF_RANK0:-$QCONF}; source "${c//\$HOME/$HOME}" >/dev/null
+    f=${API_KEY_FILE:-}; [ -z "$f" ] || printf 'API_KEY_FILE=%q ' "${f//\$HOME/$QHOME0}")
+  QCURL=curl
+  [ -z "$QKEY" ] || QCURL="PYTHONPATH=$QHOME0/tfp/qual/bin ${QKEY}python3 -c 'import bench_stream as b; print(\"Authorization: \" + b.key_headers()[\"Authorization\"])' | curl -H @-"
   mkdir -p "$QOUT" "$QRUN1"
   ssh -n node0 "mkdir -p $QRUN0 ~/tfp/qual/bin"
-  scp -q "$QTOOLS/serve_qual.py" "$QTOOLS/memledger.py" "$QTOOLS/fault_client.py" node0:tfp/qual/bin/
+  scp -q "$QTOOLS/serve_qual.py" "$QTOOLS/memledger.py" "$QTOOLS/fault_client.py" "$QTOOLS/../bench_stream.py" node0:tfp/qual/bin/
   cp "$QTOOLS/memledger.py" "$HOME/tfp/qual/bin/" 2>/dev/null || { mkdir -p "$HOME/tfp/qual/bin"; cp "$QTOOLS/memledger.py" "$HOME/tfp/qual/bin/"; }
 }
 

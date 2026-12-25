@@ -11,9 +11,14 @@ Standard library only.
 import argparse
 import http.client
 import json
+import os
 import socket
+import sys
 import time
 import urllib.parse
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from bench_stream import key_headers  # noqa: E402
 
 
 def main():
@@ -37,7 +42,7 @@ def main():
     n, finish, err, end = 0, None, None, None
     try:
         c = http.client.HTTPConnection(u.hostname, u.port, timeout=a.timeout)
-        c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(), headers={"Content-Type": "application/json", **key_headers()})
         r = c.getresponse()
         out.write(json.dumps({"t": round(time.monotonic() - t0, 3), "http": r.status}) + "\n")
         if r.status != 200:

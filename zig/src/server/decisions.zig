@@ -49,7 +49,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
 
 fn sendErr(conn: *Conn, a: Allocator, cx: *Cx) void {
     // This route's client errors all name the type, including a body that is not an object.
-    if (cx.kind != .server) cx.kind = .request;
+    if (cx.kind != .server and cx.kind != .queue_full) cx.kind = .request;
     const err = openai.errorBody(a, cx, null) catch return;
     routes.sendValue(conn, a, cx.status(), openai.wrapError(a, err) catch return);
 }
