@@ -5,6 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TREES = ("zig", "tools/zig")
+COUNT = Path(__file__).with_name("lean_count.txt")
 MAX_LINES = 600
 MAX_COLUMNS = 120
 COMMENT = {".zig": re.compile(r"^\s*//"), ".metal": re.compile(r"^\s*//"), ".cu": re.compile(r"^\s*//"),
@@ -66,9 +67,22 @@ def problems(path: Path) -> list[str]:
     return found
 
 
+def against_count(found: int) -> int:
+    """--count: 1 when there are more problems than lean_count.txt allows; the list is what a run without it prints."""
+    allowed = int(COUNT.read_text())
+    print(f"{found} problems, {COUNT.name} allows {allowed}")
+    if found > allowed:
+        print(f"{found - allowed} new: run tools/zig/lean_check.py here and on main, and compare the two lists")
+    elif found < allowed:
+        print(f"fewer than before: lower {COUNT.name} to {found}, so they stay gone")
+    return 1 if found > allowed else 0
+
+
 def main() -> int:
     files = [p for t in TREES for p in sorted((ROOT / t).rglob("*")) if p.is_file() and p.suffix in COMMENT]
     found = [f for p in files for f in problems(p)]
+    if sys.argv[1:] == ["--count"]:
+        return against_count(len(found))
     for f in found:
         print(f)
     print(f"{len(files)} files, {len(found)} problems")
