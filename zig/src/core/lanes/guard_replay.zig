@@ -1,7 +1,10 @@
 //! Offline replay of a reply's committed token ids through the thinking guards (no model, no GPU).
 //! Usage: guard_replay <ids-file> <think-end-id> [novelty-windows] [novelty-pct]
 //! The ids file holds the reply's tokens in order (reasoning first), decimal, separated by whitespace or commas.
-//! Prints where the exact-cycle guard and, separately, the novelty guard would close thinking, or that neither does.
+//! Prints where the exact-cycle guard and, separately, the novelty guard would close thinking, or that neither does,
+//! and each block's self-copy rate: the share of tokens the reply's own earlier text predicts (the 8 tokens before it
+//! were seen before, followed by this token). A copy drafter's acceptance follows this rate; rumination that rewords
+//! itself keeps it high without an exact period. It is printed for reading, not acted on.
 const std = @import("std");
 const stream = @import("stream.zig");
 
@@ -48,6 +51,31 @@ fn report(name: []const u8, r: Result) void {
     } else std.debug.print("{s}: does not fire; thinking never closes\n", .{name});
 }
 
+/// Each block's share of tokens predicted by the reply's own earlier 8-grams (the last seen follower).
+fn copyRates(gpa: std.mem.Allocator, ids: []const u32, block: usize) ![]f64 {
+    const n = 8;
+    var follow: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    defer follow.deinit(gpa);
+    var rates: std.ArrayList(f64) = .empty;
+    errdefer rates.deinit(gpa);
+    var hit: usize = 0;
+    var seen: usize = 0;
+    for (ids, 0..) |t, i| {
+        if (i >= n) {
+            const h = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids[i - n .. i]));
+            if (follow.get(h)) |f| hit += @intFromBool(f == t);
+            try follow.put(gpa, h, t);
+        }
+        seen += 1;
+        if (seen == block or i + 1 == ids.len) {
+            try rates.append(gpa, @as(f64, @floatFromInt(hit)) / @as(f64, @floatFromInt(seen)));
+            hit = 0;
+            seen = 0;
+        }
+    }
+    return rates.toOwnedSlice(gpa);
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const a = init.arena.allocator();
@@ -67,6 +95,11 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("tokens {d}, think_end {d}, novelty windows {d} pct {d}\n", .{ ids.len, think_end, novelty.windows, novelty.pct });
     report("exact guard (served today)", try replay(gpa, ids, think_end, null));
     report("exact + novelty (TF_LANES_LOOP_NOVELTY=1)", try replay(gpa, ids, think_end, novelty));
+    const rates = try copyRates(gpa, ids, 1024);
+    defer gpa.free(rates);
+    std.debug.print("self-copy rate per 1024 tokens:", .{});
+    for (rates) |r| std.debug.print(" {d:.0}", .{r * 100});
+    std.debug.print("\n", .{});
 }
 
 test "a paragraph loop longer than 64 tokens passes the exact guard and trips the novelty guard" {
@@ -97,4 +130,20 @@ test "a short exact cycle trips the exact guard; a reply that closes thinking tr
     for (0..50) |i| try ok.append(gpa, @intCast(40_000 + i));
     const c = try replay(gpa, ok.items, 7, .{});
     try std.testing.expect(c.at == null and c.think_closed_at.? == 301);
+}
+
+test "self-copy rate: varied text is low, a reworded paragraph loop is high" {
+    const gpa = std.testing.allocator;
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    for (0..1024) |i| try ids.append(gpa, @intCast(10_000 + i));
+    // the same 200-token paragraph with one token changed each time: no exact period, little new text
+    for (0..10) |r| for (0..200) |k| try ids.append(gpa, @intCast(if (k == 100) 50_000 + r else 20_000 + k));
+    const rates = try copyRates(gpa, ids.items, 1024);
+    defer gpa.free(rates);
+    try std.testing.expect(rates[0] == 0);
+    try std.testing.expect(rates[1] > 0.6 and rates[2] > 0.9);
+    // neither guard catches it: no exact period, and each pass brings 8 new 8-grams (about 4%, above the 2% default)
+    try std.testing.expect((try replay(gpa, ids.items, 7, null)).at == null);
+    try std.testing.expect((try replay(gpa, ids.items, 7, .{})).at == null);
 }
