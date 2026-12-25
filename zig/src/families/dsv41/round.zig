@@ -797,11 +797,15 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     try rd.mark(e, .a_woa);
     if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
     try rd.mark(e, .a_x);
+    if (xb_capture.want(e, li)) try xb_capture.take(e, rd.xb, R, lay.wo_b.k);
     if (dense_wo_b) {
         try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
     } else {
         var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
         try prompt.groupedRotated(e, ch, R, &cb_call);
+        // TEMPORARY (W45 sensitivity probe, never deployed): TF_DS_WOB_REPEAT=N recomputes the same wo_b N more times
+        // (identical output, overwritten in place) to measure how decode speed reacts to wo_b time on rank 0
+        for (0..wob_repeat.get()) |_| try prompt.groupedRotated(e, ch, R, &cb_call);
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
@@ -1265,3 +1269,71 @@ test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream 
     var rd: Round = undefined;
     try std.testing.expectError(error.HcInlineHasNoSide, rd.useSide(undefined));
 }
+
+/// TEMPORARY (W45 R9700 wo_b fixture capture; never deployed): TF_DS_CAPTURE_XB=PATH on rank 0 writes the first six
+/// distinct, finite, nonzero rows of layer 10's wo_b input (rd.xb: fp16 [4096], rotated by wo_a's epilogue, before
+/// wo_b) to PATH as raw little-endian fp16 (49,152 bytes), then stops looking. Eager rounds only (TF_DS_GRAPHS=0).
+const xb_capture = struct {
+    const layer = 10;
+    const want_rows = 6;
+    const k_expect = 4096;
+    var state: enum { unknown, off, on, done } = .unknown;
+    var path: [*:0]const u8 = "";
+    var rows: [want_rows][k_expect]u16 = undefined;
+    var n: usize = 0;
+    var buf: [max_rows * k_expect]u16 = undefined;
+    extern "c" fn fopen(p: [*:0]const u8, m: [*:0]const u8) ?*anyopaque;
+    extern "c" fn fwrite(ptr: *const anyopaque, size: usize, cnt: usize, f: *anyopaque) usize;
+    extern "c" fn fclose(f: *anyopaque) c_int;
+
+    fn want(e: *const Engine, li: usize) bool {
+        if (state == .unknown) {
+            if (std.c.getenv("TF_DS_CAPTURE_XB")) |v| {
+                path = v;
+                state = .on;
+            } else state = .off;
+        }
+        return state == .on and li == layer and e.comm.rank == 0;
+    }
+
+    fn take(e: *const Engine, xb: u64, R: usize, k: usize) !void {
+        if (k != k_expect) {
+            std.debug.print("xb_capture: wo_b.k={d}, expected {d}; capture off\n", .{ k, k_expect });
+            state = .done;
+            return;
+        }
+        if (try gpu.streamCapturing(e.s)) return; // inside a graph capture: no host read (run with TF_DS_GRAPHS=0)
+        try e.s.synchronize();
+        const rr = @min(R, max_rows);
+        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(buf[0 .. rr * k]), xb);
+        rows_loop: for (0..rr) |r| {
+            const row = buf[r * k ..][0..k];
+            var nonzero = false;
+            for (row) |h| {
+                if ((h >> 10) & 0x1f == 0x1f) continue :rows_loop; // inf or nan
+                if (h & 0x7fff != 0) nonzero = true;
+            }
+            if (!nonzero) continue;
+            for (rows[0..n]) |*p| if (std.mem.eql(u16, p, row)) continue :rows_loop;
+            @memcpy(&rows[n], row);
+            n += 1;
+            if (n == want_rows) break;
+        }
+        std.debug.print("xb_capture: layer {d} round rows={d}, kept {d}/{d}\n", .{ layer, R, n, want_rows });
+        if (n < want_rows) return;
+        state = .done;
+        const f = fopen(path, "wb") orelse return error.CaptureOpen;
+        const wrote = fwrite(@ptrCast(&rows), @sizeOf(@TypeOf(rows)), 1, f);
+        _ = fclose(f);
+        if (wrote != 1) return error.CaptureWrite;
+        std.debug.print("xb_capture: wrote {d} bytes to {s}\n", .{ @sizeOf(@TypeOf(rows)), path });
+    }
+};
+
+const wob_repeat = struct {
+    var n: ?usize = null;
+    fn get() usize {
+        if (n == null) n = if (std.c.getenv("TF_DS_WOB_REPEAT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
+        return n.?;
+    }
+};
