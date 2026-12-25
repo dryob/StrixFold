@@ -51,7 +51,7 @@ check() {
 check "off by default: no TF_DS_HC_INLINE (rank 0)" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_HC_INLINE.*' 0
 check "off by default: no TF_DS_HC_INLINE (rank 1)" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_HC_INLINE.*' 1
 check "a conf written before the key: off" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_HC_INLINE.*' 0 'unset HC_INLINE'
-check "HC_INLINE=0 exports nothing" 0 'ENV TF_DS_REPLAY_FLOOR=0' 'ENV TF_DS_HC_INLINE.*' 0 HC_INLINE=0
+check "HC_INLINE=0 exports nothing" 0 'ENV TF_DS_REPLAY_FLOOR=1' 'ENV TF_DS_HC_INLINE.*' 0 HC_INLINE=0
 check "HC_INLINE=1 reaches rank 0" 0 'ENV TF_DS_HC_INLINE=1' '' 0 HC_INLINE=1
 check "HC_INLINE=1 reaches rank 1 (environment)" 0 'ENV TF_DS_HC_INLINE=1' '' 1 HC_INLINE=1
 check "HC_INLINE=1 adds no rank 1 argument" 0 'CMD --side' 'CMD (--hc-inline|--inline).*' 1 HC_INLINE=1
