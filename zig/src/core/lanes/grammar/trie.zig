@@ -79,7 +79,9 @@ pub const Builder = struct {
                 const n: u32 = @intCast(b.kids.items.len);
                 try b.kids.append(a, .empty);
                 try b.values.append(a, -1);
-                try b.kids.items[at].append(a, .{ .byte = c, .next = n });
+                const grown = &b.kids.items[at];
+                if (grown.capacity == 0) try grown.ensureTotalCapacityPrecise(a, 1); // most nodes have one edge
+                try grown.append(a, .{ .byte = c, .next = n });
                 next = n;
             }
             at = next.?;

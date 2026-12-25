@@ -106,6 +106,14 @@ pub const Program = struct {
 const dsml = "\u{ff5c}DSML\u{ff5c}";
 pub const param_close = "</" ++ dsml ++ " parameter>";
 
+/// What one request's grammar may compile to, all its schemas and patterns together: a small schema can otherwise ask
+/// for gigabytes (an object of n optional properties holds n tries, one for each property already behind).
+const max_trie_nodes = 1 << 21;
+const max_dfa_states = 1 << 17;
+/// Schemas `modes` may visit for one parameter, and how deep: it follows $ref, which may lead back to itself.
+const max_mode_visits = 4096;
+const max_mode_depth = 64;
+
 const Compiler = struct {
     a: Allocator,
     nodes: std.ArrayList(Node) = .empty,
@@ -116,6 +124,9 @@ const Compiler = struct {
     refs: std.StringHashMapUnmanaged(NodeId) = .empty,
     diag: *Diag,
     depth: u32 = 0,
+    dfa_states: usize = 0,
+    mode_visits: u32 = 0,
+    mode_depth: u32 = 0,
 
     fn fail(c: *Compiler, comptime fmt: []const u8, args: anytype) Error {
         c.diag.set(fmt, args);
@@ -129,8 +140,15 @@ const Compiler = struct {
 
     fn lits(c: *Compiler, items: []const []const u8) Error!u32 {
         var b = try trie.Builder.init(c.a);
-        for (items, 0..) |it, i| try b.add(c.a, it, @intCast(i));
+        for (items, 0..) |it, i| try c.put(&b, it, @intCast(i));
         return b.finish(c.a, &c.flat);
+    }
+
+    /// `bytes` ending in `v` into `b`, while the program's tries stay within max_trie_nodes.
+    fn put(c: *Compiler, b: *trie.Builder, bytes: []const u8, v: i32) Error!void {
+        if (c.flat.nodes.items.len + b.kids.items.len + bytes.len > max_trie_nodes)
+            return c.fail("the names and values of this schema or these tools are too large to compile together", .{});
+        try b.add(c.a, bytes, v);
     }
 
     fn builtins(c: *Compiler) Error!void {
@@ -283,6 +301,14 @@ const Compiler = struct {
         return c.add(.{ .number = .{ .integer = integer, .lo = lo, .hi = hi } });
     }
 
+    /// A regex's DFA, while the program's DFAs together stay within max_dfa_states.
+    fn dfaOf(c: *Compiler, src: []const u8, mode: regex.Mode) Error!regex.Dfa {
+        const d = try regex.compile(c.a, src, mode, c.diag);
+        c.dfa_states += d.accept.len;
+        if (c.dfa_states > max_dfa_states) return c.fail("the patterns together are too complex (over {d} DFA states)", .{max_dfa_states});
+        return d;
+    }
+
     fn string(c: *Compiler, o: std.json.ObjectMap) Error!NodeId {
         const min = try c.count(o, "minLength") orelse 0;
         const max = try c.count(o, "maxLength") orelse std.math.maxInt(u32);
@@ -307,7 +333,7 @@ const Compiler = struct {
             };
         };
         if (pattern) |p| {
-            const d = regex.compile(c.a, p, mode, c.diag) catch |e| switch (e) {
+            const d = c.dfaOf(p, mode) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Unsupported => {
                     var inner: [240]u8 = undefined;
@@ -400,7 +426,7 @@ const Compiler = struct {
             }
             var b = try trie.Builder.init(c.a);
             for (pos..n) |i| {
-                try b.add(c.a, try c.json(.{ .string = names.items[i] }), @intCast(i));
+                try c.put(&b, try c.json(.{ .string = names.items[i] }), @intCast(i));
                 if (required.items[i]) break;
             }
             keys[pos] = try b.finish(c.a, &c.flat);
@@ -523,8 +549,8 @@ const Compiler = struct {
         var head = try trie.Builder.init(c.a);
         var next = try trie.Builder.init(c.a);
         for (names.items, 0..) |n, i| {
-            try head.add(c.a, try std.mem.concat(c.a, u8, &.{ open, invoke, n, "\">\n" }), @intCast(i));
-            if (parallel) try next.add(c.a, try std.mem.concat(c.a, u8, &.{ "\n", invoke, n, "\">\n" }), @intCast(i));
+            try c.put(&head, try std.mem.concat(c.a, u8, &.{ open, invoke, n, "\">\n" }), @intCast(i));
+            if (parallel) try c.put(&next, try std.mem.concat(c.a, u8, &.{ "\n", invoke, n, "\">\n" }), @intCast(i));
         }
         try next.add(c.a, "\n</" ++ dsml ++ " calls>", end_mark);
         return c.add(.{ .calls = .{ .head = try head.finish(c.a, &c.flat), .next = try next.finish(c.a, &c.flat), .params = params.items } });
@@ -534,6 +560,10 @@ const Compiler = struct {
     const Modes = struct { raw: bool, json: bool, raw_enum: ?[]const []const u8 = null };
 
     fn modes(c: *Compiler, v: Value) Error!Modes {
+        c.mode_visits += 1;
+        c.mode_depth += 1;
+        defer c.mode_depth -= 1;
+        if (c.mode_visits > max_mode_visits or c.mode_depth > max_mode_depth) return c.fail("a parameter's schema refers to itself or nests too deeply before it reaches a type", .{});
         if (v != .object) return .{ .raw = true, .json = true };
         const o = v.object;
         if (o.get("$ref")) |r| {
@@ -611,6 +641,7 @@ const Compiler = struct {
         const values = try c.a.alloc(NodeId, n);
         const raw_enums = try c.a.alloc(u32, n);
         for (po.keys(), po.values(), 0..) |_, v, i| {
+            c.mode_visits = 0;
             const m = try c.modes(v);
             var fb = try trie.Builder.init(c.a);
             if (m.raw or m.raw_enum != null) try fb.add(c.a, "true\">", 0);
@@ -621,7 +652,7 @@ const Compiler = struct {
             raw_enums[i] = trie.none;
             if (m.raw_enum) |items| {
                 var eb = try trie.Builder.init(c.a);
-                for (items) |it| try eb.add(c.a, try std.mem.concat(c.a, u8, &.{ it, param_close }), 0);
+                for (items) |it| try c.put(&eb, try std.mem.concat(c.a, u8, &.{ it, param_close }), 0);
                 raw_enums[i] = try eb.finish(c.a, &c.flat);
             }
         }
@@ -630,7 +661,7 @@ const Compiler = struct {
             var b = try trie.Builder.init(c.a);
             const lead: []const u8 = if (pos == 0) "" else "\n";
             for (pos..n) |i| {
-                try b.add(c.a, try std.mem.concat(c.a, u8, &.{ lead, p_open, po.keys()[i], p_mid }), @intCast(i));
+                try c.put(&b, try std.mem.concat(c.a, u8, &.{ lead, p_open, po.keys()[i], p_mid }), @intCast(i));
                 if (required[i]) break;
             }
             const can_end = for (required[pos..]) |r| {
@@ -676,7 +707,7 @@ pub fn compile(gpa: Allocator, s: Structure, diag: *Diag) Error!*Program {
             root = try c.add(.{ .lits = try c.lits(items.items) });
         },
         .regex => {
-            try c.dfas.append(c.a, try regex.compile(c.a, s.text, .full, diag));
+            try c.dfas.append(c.a, try c.dfaOf(s.text, .full));
             root = try c.add(.{ .regex = @intCast(c.dfas.items.len - 1) });
         },
         .grammar => return c.fail("guided_grammar (EBNF) is not supported by this engine: use response_format, guided_json, guided_regex or guided_choice", .{}),
@@ -707,6 +738,55 @@ pub fn check(gpa: Allocator, s: Structure, diag: *Diag) error{OutOfMemory}!?[]co
     p.deinit();
     gpa.destroy(p);
     return null;
+}
+
+test "a tool parameter whose schema only refers to itself is refused, not followed for ever" {
+    var diag: Diag = .{};
+    const gpa = std.testing.allocator;
+    const tool = "[{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": ";
+    for ([_][]const u8{
+        "{\"$ref\": \"#/properties/a\"}",
+        "{\"anyOf\": [{\"$ref\": \"#/properties/a\"}, {\"type\": \"null\"}]}",
+    }) |a| {
+        const text = try std.mem.concat(gpa, u8, &.{ tool, a, "}}}}]" });
+        defer gpa.free(text);
+        try std.testing.expect((try check(gpa, .{ .kind = .calls, .text = text }, &diag)) != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.text(), "refers to itself") != null);
+    }
+    // a schema that recurses through a value is the common case, and compiles
+    const tree = try std.mem.concat(gpa, u8, &.{ tool, "{\"type\": \"object\", \"properties\": {\"next\": {\"anyOf\": [{\"$ref\": \"#/properties/a\"}, {\"type\": \"null\"}]}}}}}}}]" });
+    defer gpa.free(tree);
+    try std.testing.expectEqual(@as(?[]const u8, null), try check(gpa, .{ .kind = .calls, .text = tree }, &diag));
+}
+
+test "a small schema cannot compile to gigabytes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diag = .{};
+    const objectOf = struct {
+        fn f(al: Allocator, n: usize, name_len: usize) ![]const u8 {
+            const pad = try al.alloc(u8, name_len);
+            @memset(pad, 'k');
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(al, "{\"type\": \"object\", \"properties\": {");
+            for (0..n) |i| try out.print(al, "{s}\"{d}{s}\": {{}}", .{ if (i == 0) "" else ", ", i, pad });
+            try out.appendSlice(al, "}}");
+            return out.items;
+        }
+    }.f;
+    try std.testing.expectEqual(@as(?[]const u8, null), try check(a, .{ .kind = .json_schema, .text = try objectOf(a, 255, 30) }, &diag));
+    try std.testing.expect((try check(a, .{ .kind = .json_schema, .text = try objectOf(a, 255, 1000) }, &diag)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "too large") != null);
+    // patterns are counted together too, 1,000 states each here
+    for ([_]usize{ 20, 140 }) |n| {
+        var many: std.ArrayList(u8) = .empty;
+        try many.appendSlice(a, "{\"prefixItems\": [");
+        for (0..n) |i| try many.print(a, "{s}{{\"type\": \"string\", \"pattern\": \"^[a-z]{{1000}}$\"}}", .{if (i == 0) "" else ", "});
+        try many.appendSlice(a, "]}");
+        try std.testing.expectEqual(n == 20, (try check(a, .{ .kind = .json_schema, .text = many.items }, &diag)) == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "patterns together") != null);
 }
 
 test "schemas outside the subset are refused with their keyword" {
