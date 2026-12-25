@@ -526,6 +526,22 @@ class Wrong(unittest.TestCase):
                      {"model": "Laptop 13\n", "line": "amd_iommu=offx\n"}):
             fix = look(self.with_(lambda b: none(b, **fine)))[1]["Cables"]["fix"]
             self.assertTrue(fix.endswith("try another pair of ports."), fix)
+        # links between computers turned off (thunderbolt's xdomain, printed Y or N): that comes first, and no port helps
+        X, C = "/sys/module/thunderbolt/parameters/xdomain", "/etc/modprobe.d/usb4.conf"
+        for off in ("N\n", "0\n"):
+            _, r = self.one("Cables", "todo", "update-initramfs", lambda b: (none(b, awake="auto\n"), b.files.update({X: off})))
+            self.assertTrue(r["Cables"]["fix"].startswith("This box is set to refuse links"), r["Cables"])
+            self.assertIn("this box refuses them", r["Cables"]["detail"])
+            for other in ("ports", "BIOS", "iommu", "may sleep", "blacklist"):
+                self.assertNotIn(other, r["Cables"]["fix"])
+        for on in ("Y\n", "", "?\n"):
+            fix = look(self.with_(lambda b: (none(b), b.files.update({X: on}))))[1]["Cables"]["fix"]
+            self.assertTrue(fix.startswith("Join the boxes'"), fix)
+        # a blacklist line counts only while the driver isn't loaded
+        self.one("Cables", "todo", "blacklist line", lambda b: (none(b), b.files.update({X: "N\n", C: "options thunderbolt xdomain=0\nblacklist thunderbolt_net\n"})))
+        self.one("Cables", "todo", "blacklist line", lambda b: (none(b), b.files.update({C: "blacklist thunderbolt-net\n"})))
+        for quiet in ({C: "blacklist thunderbolt_net\n", "/sys/module/thunderbolt_net": ""}, {C: "#blacklist thunderbolt_net\nblacklist thunderbolt_ibverbs\n"}):
+            self.assertNotIn("blacklist", look(self.with_(lambda b: (none(b), b.files.update(quiet))))[1]["Cables"]["fix"])
         # with the links up, none of it is worth a word
         d, r = look(self.with_(lambda b: b.files.update({"/proc/cmdline": "amd_iommu=off\n", "/sys/bus/pci/drivers/thunderbolt/0000:c5:00.5/power/control": "auto\n"})))
         self.assertIsNone(d.next())
