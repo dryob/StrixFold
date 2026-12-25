@@ -16,6 +16,7 @@ BLAS = "TF_DS_SPLIT_BLAS_WS"
 INDEXER = "TF_DS_PREFILL_SHARE_INDEXER"
 COPY_ADAPTIVE = "TF_DS_COPY_ADAPTIVE_DEPTH"
 FAST_DRAFT_REARM = "TF_DS_R9700_FAST_DRAFT_REARM"
+PROBE = "TF_DS_R9700_PROBE"
 
 
 class RankScratchTest(unittest.TestCase):
@@ -74,6 +75,14 @@ class RankScratchTest(unittest.TestCase):
             for argv, env in baseline.values():
                 self.assertTrue(argv)
                 self.assertFalse({BLAS, INDEXER, COPY_ADAPTIVE, FAST_DRAFT_REARM, "PARENT_ONLY"} & env.keys())
+                # the shared-expert skip probe is a measurement: absent unless R9_PROBE=1 asks for it
+                self.assertNotIn(PROBE, env)
+            for rank in homes:
+                argv, env = launch(rank, extra_env={"R9_PROBE": "1"})
+                expected = baseline[rank][1].copy()
+                expected[PROBE] = str(homes[rank] / "tier-s" / "skip")
+                self.assertEqual(baseline[rank][0], argv)
+                self.assertEqual(expected, env)
             for rank in homes:
                 for value in ("0", "1"):
                     argv, env = launch(rank, extra_env={FAST_DRAFT_REARM: value})

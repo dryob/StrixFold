@@ -28,7 +28,10 @@ if [ -e "$here/head-argmax" ]; then
 fi
 serve_env
 serve_cmd
-extra=(TF_DS_R9700_PROBE="$here/skip" TF_DS_PROMPT_DISK_DIR="$pd")
+extra=(TF_DS_PROMPT_DISK_DIR="$pd")
+# R9_PROBE=1 (a measurement, both ranks alike): while $here/skip exists a decode round leaves the shared expert out
+# (round.zig skipMode), so the replies are not the model's. Off unless asked: a file must not change a serving pair.
+[ "${R9_PROBE:-0}" = 1 ] && extra+=(TF_DS_R9700_PROBE="$here/skip")
 [ "$MODE" = fuse ] && extra+=(TF_DS_SHARED_FUSE=1)
 # the probe build's own kit (r9700.hip's kernels), both ranks alike: the handshake compares its manifest
 kit=$here/kit/gfx1151/dsv41
