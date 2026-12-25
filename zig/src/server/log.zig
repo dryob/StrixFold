@@ -109,7 +109,38 @@ fn label_suffix(label: []const u8) []const u8 {
 
 /// The access line ``send_response`` prints: ``ip "GET / HTTP/1.1" 200 -``.
 pub fn request(c: *const Conn, code: u16) void {
-    line("{s} \"{s}\" {d} -{s}", .{ c.peer, c.requestline, code, keySuffix(c) });
+    var buf: [1024]u8 = undefined;
+    line("{s} \"{s}\" {d} -{s}", .{ c.peer, printable(&buf, c.requestline), code, keySuffix(c) });
+}
+
+/// ``text`` with its control characters as ``\x1b`` (what Python's http.server logs too), so a client cannot drive the
+/// terminal that shows the log; text without any is returned as it is, longer than ``buf`` with some is cut.
+pub fn printable(buf: []u8, text: []const u8) []const u8 {
+    const plain = for (text, 0..) |b, i| {
+        if (control(text, i, b)) break false;
+    } else true;
+    if (plain) return text;
+    var w: std.Io.Writer = .fixed(buf);
+    for (text, 0..) |b, i| if (control(text, i, b)) w.print("\\x{x:0>2}", .{b}) catch break else w.writeByte(b) catch break;
+    return w.buffered();
+}
+
+/// C0, DEL and C1; ``text`` is UTF-8 made from latin-1, where a C1 character is 0xc2 and a byte of 0x80 to 0x9f.
+fn control(text: []const u8, i: usize, b: u8) bool {
+    if (b < 0x20 or b == 0x7f) return true;
+    if (b == 0xc2) return i + 1 < text.len and text[i + 1] >= 0x80 and text[i + 1] < 0xa0;
+    return b >= 0x80 and b < 0xa0 and i > 0 and text[i - 1] == 0xc2;
+}
+
+test "a request line's control characters are shown, not sent to the terminal" {
+    var buf: [64]u8 = undefined;
+    const line_ = "GET /v1/models?q=caf\xc3\xa9 HTTP/1.1";
+    try std.testing.expectEqual(line_.ptr, printable(&buf, line_).ptr);
+    try std.testing.expectEqualStrings("GET /\\x1b[2J\\x07 x", printable(&buf, "GET /\x1b[2J\x07 x"));
+    try std.testing.expectEqualStrings("a\\xc2\\x9b31m", printable(&buf, "a\xc2\x9b31m"));
+    try std.testing.expectEqualStrings("\\x0db", printable(&buf, "\rb"));
+    var small: [6]u8 = undefined;
+    try std.testing.expect(printable(&small, "\x1b\x1b\x1b").len <= small.len);
 }
 
 /// ``refused <id>: <message>``, the message cut to 300 characters: why a request got an error reply.
