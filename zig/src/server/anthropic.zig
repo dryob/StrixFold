@@ -73,10 +73,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
             .ok => |b| b,
             .refused => |m| return sendError(conn, a, m, 400),
         };
-        const body = switch (json.parse(a, if (raw.len == 0) "{}" else raw) catch return) {
-            .ok => |v| v,
-            .err => |m| return sendError(conn, a, m, 400),
-        };
+        const body = http_body.parseJson(&cx, raw) catch |e| return if (e == error.OutOfMemory) {} else sendError(conn, a, cx.message, cx.status());
         const chat = translate(&cx, body, count) catch return sendError(conn, a, cx.message, cx.status());
         if (count) {
             const n = countTokens(srv, &cx, chat) catch return sendError(conn, a, cx.message, if (cx.kind == .capacity) 503 else 400);

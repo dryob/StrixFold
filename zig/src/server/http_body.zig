@@ -4,6 +4,7 @@ const json = @import("json.zig");
 const clock = @import("clock.zig");
 const log = @import("log.zig");
 const errors = @import("errors.zig");
+const queue_cap = @import("queue_cap.zig");
 const Conn = @import("http_conn.zig").Conn;
 const Allocator = std.mem.Allocator;
 
@@ -181,10 +182,25 @@ pub fn readJson(conn: *Conn, cx: *errors.Cx) errors.Refused!json.Value {
         .ok => |b| b,
         .refused => |message| return cx.refuse(message),
     };
-    return switch (try json.parse(cx.a, if (raw.len == 0) "{}" else raw)) {
-        .ok => |v| v,
-        .err => |message| cx.other(message),
-    };
+    return parseJson(cx, raw);
+}
+
+/// Long bodies are parsed one at a time: the values take many times their text, and are counted before the next.
+const parse_alone = 1 << 20;
+var parsing: std.Io.Mutex = .init;
+
+/// A read body as JSON, what it holds charged to its request's queue cap (a 429 past the cap, as at the render).
+pub fn parseJson(cx: *errors.Cx, raw: []const u8) errors.Refused!json.Value {
+    const alone = raw.len > parse_alone;
+    if (alone) parsing.lockUncancelable(log.io());
+    defer if (alone) parsing.unlock(log.io());
+    switch (try json.parse(cx.a, if (raw.len == 0) "{}" else raw)) {
+        .ok => |v| {
+            try queue_cap.charge(cx);
+            return v;
+        },
+        .err => |message| return cx.other(message),
+    }
 }
 
 test "a discarded body is read whole and none of it kept, fixed or chunked" {

@@ -107,7 +107,7 @@ pub const Server = struct {
     /// The bodies being read, before their requests take a place in a queue.
     uploads: http_conn.Uploads = .{},
     /// The routes that answer without the engine's lanes (tokenize, count_tokens, decisions): their bodies are held too.
-    aside: queue_cap.Gate = .{ .limits = .{ .waiting = 64, .bytes = null } },
+    aside: queue_cap.Gate = .{ .limits = .{ .waiting = 64 } },
     /// Config.image_memo > 0 and an encoder that prepares from source (Vision.source_prepare); null: the payload path.
     memo: ?*image_memo.Memo = null,
     arena: std.heap.ArenaAllocator,
@@ -123,6 +123,7 @@ pub const Server = struct {
             };
         };
         srv.queue = .{ .limits = config.queue orelse queue_cap.Limits.fromEnv(), .lanes = @max(1, srv.info.lanes) };
+        srv.aside.limits.bytes = srv.queue.limits.bytes;
         srv.aside.limits.retry_s = srv.queue.limits.retry_s;
         if (config.queue == null) {
             const l = srv.queue.limits;

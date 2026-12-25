@@ -523,3 +523,27 @@ test "the bodies on their way in hold a bounded memory, and small ones always ha
     try std.testing.expectEqual(@as(u16, 200), try small.end());
     try std.testing.expectEqual(@as(u64, 1 << 20), f.srv.uploads.held.load(.acquire)); // its own share given back
 }
+
+test "a parsed body counts against its queue's byte cap, on the routes beside the lanes too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = .{};
+    try f.start(.{ .waiting = 8 });
+    defer f.stop();
+    const many = try std.mem.concat(a, u8, &.{ "{\"prompt\": \"hi\", \"model\": \"m\", \"pad\": [", try a.dupe(u8, std.mem.sliceAsBytes(&@as([50_000][3]u8, @splat("{},".*)))), "0]}" });
+    for ([_]*queue_cap.Gate{ &f.srv.aside, &f.srv.queue }) |g| {
+        g.limits.bytes = 1 << 20;
+        var other: queue_cap.Ticket = undefined;
+        try std.testing.expect(g.enter(&other, null)); // the one lane is taken: the next request would wait
+        defer other.leave();
+        const paths: []const []const u8 = if (g == &f.srv.aside) &.{ "/tokenize", "/v1/messages/count_tokens", "/v1/decisions" } else &.{ "/v1/completions", "/v1/messages", "/v1/responses" };
+        for (paths) |path| {
+            try std.testing.expectEqualStrings("429", code(try post(a, f.srv, path, many, false)));
+            const small = code(try post(a, f.srv, path, "{\"prompt\": \"hi\"}", false));
+            try std.testing.expect(!std.mem.eql(u8, small, "429"));
+        }
+        try std.testing.expectEqual(@as(u32, 1), g.count.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), g.bytes.load(.acquire));
+    }
+}
