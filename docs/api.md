@@ -94,7 +94,7 @@ For decisions, `chat_template_kwargs` may be omitted, null, or an object contain
 | --- | --- | --- |
 | `messages` | Text messages, including system, developer, assistant tool calls and tool results | Both |
 | `tools` | OpenAI function tools | Both |
-| `tool_choice` | `none` hides tools from the template; `required` or a named function makes the reply call a tool | Both |
+| `tool_choice` | `none` hides tools from the template, and the reply never holds a tool call (call markup the model writes anyway stays text); `required` or a named function makes the reply call a tool | Both |
 | `parallel_tool_calls` | False returns at most one completed call | Both |
 | `max_tokens`, `max_completion_tokens` | Explicit reply limit; rejected if prompt plus reply exceeds the window | Both |
 | `temperature`, `top_p`, `top_k`, `min_p` | Sampling overrides; zero temperature is greedy | Both |

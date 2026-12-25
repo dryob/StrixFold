@@ -147,6 +147,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     if (is_chat) {
         input.messages = try messages.normalizeImages(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.dialect, take);
         input.tools = try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
+        input.calls = !tool_specs.choiceDisables(body.get("tool_choice"));
     } else if (body.get("messages")) |m| if (m == .array and m.array.len > 0) {
         input.messages = try messages.normalizeImages(cx, m, "system", srv.needs_user_after_tool, srv.dialect, take);
     };

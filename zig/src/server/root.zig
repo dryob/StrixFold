@@ -40,6 +40,7 @@ test {
     _ = @import("messages.zig");
     _ = @import("stream_preflight_test.zig");
     _ = @import("structure_test.zig");
+    _ = @import("tool_choice_none_test.zig");
     _ = @import("top_k_test.zig");
     _ = @import("image_limits_test.zig");
     _ = @import("sse_keepalive_test.zig");
