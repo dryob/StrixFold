@@ -50,6 +50,16 @@ jobs:
         run: |
           c++ -std=c++17 -Wall -Wextra -Werror tools/dsv41-hip/tier-s/helper/test_slab.cpp -o "$RUNNER_TEMP/test_slab"
           "$RUNNER_TEMP/test_slab"
+      - name: Tier S P14 and tail host checks
+        # Host-only C++20 tests (P14 CPU oracle, AF_UNIX server, launch plan, tail pipeline): no ROCm needed.
+        run: |
+          for t in tools/dsv41-hip/tier-s/helper/test_p14_math.cpp tools/dsv41-hip/tier-s/helper/test_p14_server.cpp \
+                   tools/dsv41-hip/tier-s/helper/test_p14_backend.cpp tools/dsv41-hip/tier-s/tail/test_pipeline.cpp; do
+            n=$(basename "$t" .cpp)
+            c++ -std=c++20 -Wall -Wextra -Werror -pthread -I zig/kernels/hip/dsv41 -I tools/dsv41-hip/tier-s/helper \
+              "$t" -o "$RUNNER_TEMP/$n"
+            "$RUNNER_TEMP/$n"
+          done
       - name: Server shutdown regression
         if: ${{ hashFiles('zig/tests/server/shutdown_test.py') != '' }}
         run: |
