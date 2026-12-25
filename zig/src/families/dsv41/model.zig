@@ -2961,6 +2961,25 @@ test "TF_DS_DRAFT_EXPERTS=r9700 is in the handshake's plan and in neither sf-dis
     defer a.free(seed_on);
     try std.testing.expectEqualStrings(id_off, id_on);
     try std.testing.expectEqualStrings(seed_off, seed_on);
+    // and so does a pair started with and without the decode offload (TF_DS_R9700=shared): a prompt pass's bytes are
+    // the same either way; only the prompt tail on the card (its own token) gets a namespace of its own
+    p.draft_experts = false;
+    p.r9700 = false;
+    var pb: [512]u8 = undefined;
+    const plain = try Model.planText(&pb, p);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "r9700") == null);
+    parts.plan = plain;
+    const id_plain = try di.identityText(a, parts);
+    defer a.free(id_plain);
+    const seed_plain = try di.seedText(a, parts);
+    defer a.free(seed_plain);
+    try std.testing.expectEqualStrings(id_off, id_plain);
+    try std.testing.expectEqualStrings(seed_off, seed_plain);
+    var tb: [600]u8 = undefined;
+    parts.plan = try std.fmt.bufPrint(&tb, "{s} r9_tail_v2=1", .{off});
+    const id_tail = try di.identityText(a, parts);
+    defer a.free(id_tail);
+    try std.testing.expect(!std.mem.eql(u8, id_off, id_tail));
 }
 
 test "HEAD_ARGMAX check refuses a tie resolved to the wrong rank on a later row" {
