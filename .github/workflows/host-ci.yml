@@ -32,6 +32,11 @@ jobs:
         run: |
           python3 -m pip install --quiet numpy
           python3 -m unittest discover -s tools/dsv41-hip -p 'test_*.py' -v
+          # discover does not descend into tier-s (no __init__.py): its tests run one directory at a time
+          # (tier-s/tail's test_replay.py needs torch, so it is left to hosts that have it)
+          for d in tools/dsv41-hip/tier-s tools/dsv41-hip/tier-s/helper; do
+            python3 -m unittest discover -s "$d" -p 'test_*.py' -v
+          done
       - name: Launcher checks
         shell: bash
         run: |
