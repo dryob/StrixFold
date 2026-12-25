@@ -253,6 +253,8 @@ const Slices = struct {
     chunks: [2]usize = .{ 0, 0 },
     tokens: [3]std.ArrayList(u32) = .{ .empty, .empty, .empty },
     done: [3]?Reason = .{ null, null, null },
+    host: ?*LaneHost = null,
+    pause: enum { none, cancel, closing } = .none, // done once, in the first of the two rounds after the second pass's third chunk
 
     fn hook(ctx: *anyopaque, s: *lanes.stream.Stream, _: usize) void {
         const q: *Slices = @ptrCast(@alignCast(ctx));
@@ -266,11 +268,29 @@ const Slices = struct {
     fn event(ctx: *anyopaque, id: Id, e: *const Event) void {
         const q: *Slices = @ptrCast(@alignCast(ctx));
         q.mutex.lockUncancelable(std.testing.io);
-        defer q.mutex.unlock(std.testing.io);
         switch (e.*) {
             .tokens => |t| q.tokens[@intCast(id)].appendSlice(std.testing.allocator, t) catch {},
             .finished => |f| q.done[@intCast(id)] = f.reason,
             else => {},
+        }
+        const pause = if (q.chunks[1] == 3) q.pause else .none;
+        if (pause != .none) q.pause = .none;
+        q.mutex.unlock(std.testing.io);
+        switch (pause) {
+            .none => {},
+            .cancel => q.host.?.engine().cancel(2),
+            .closing => q.waitClosing(),
+        }
+    }
+    /// The engine thread held between two slices until the test's thread has called stop().
+    fn waitClosing(q: *Slices) void {
+        const h = q.host.?;
+        for (0..5000) |_| {
+            h.mutex.lockUncancelable(std.testing.io);
+            const closing = h.closing;
+            h.mutex.unlock(std.testing.io);
+            if (closing) return;
+            std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
         }
     }
     fn count(q: *Slices, id: usize) usize {
@@ -362,7 +382,9 @@ test "a paused prompt pass cancelled between slices frees its lane; the decoding
     var clock: lanes.fake.FixedClock = .{};
     var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
     defer core.deinit();
-    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2, .fill_slice_ns = std.time.ns_per_s });
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2, .fill_slice_ns = std.time.ns_per_s, .fill_rounds = 2 });
+    q.host = &host;
+    q.pause = .cancel;
     try host.start();
     defer host.stop();
     const prompt = [_]u32{ 2, 7, 1, 8 };
@@ -370,21 +392,13 @@ test "a paused prompt pass cancelled between slices frees its lane; the decoding
     try e.submit(1, &.{ .prompt = &prompt, .max_tokens = 1 << 30 }, .{ .ctx = &q, .event = Slices.event });
     while (q.count(1) < 3) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
     try e.submit(2, &.{ .prompt = &prompt, .max_tokens = 4 }, .{ .ctx = &q, .event = Slices.event });
-    for (0..5000) |_| {
-        q.mutex.lockUncancelable(std.testing.io);
-        const n = q.chunks[1];
-        q.mutex.unlock(std.testing.io);
-        if (n >= 3) break;
-        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
-    }
-    e.cancel(2);
     try std.testing.expectEqual(@as(?Reason, Reason.cancelled), q.waitDone(2));
     try std.testing.expectEqual(@as(usize, 0), q.count(2));
     const before = q.count(1);
     while (q.count(1) < before + 3) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
     e.cancel(1);
     try std.testing.expectEqual(@as(?Reason, Reason.cancelled), q.waitDone(1));
-    try std.testing.expect(q.chunks[1] < 200);
+    try std.testing.expectEqual(@as(usize, 3), q.chunks[1]);
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
 }
 
@@ -401,9 +415,12 @@ test "stopping the host while a prompt pass is paused frees every lane" {
     var clock: lanes.fake.FixedClock = .{};
     var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
     defer core.deinit();
-    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2, .fill_slice_ns = std.time.ns_per_s });
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2, .fill_slice_ns = std.time.ns_per_s, .fill_rounds = 2 });
+    q.host = &host;
+    q.pause = .closing;
     try host.start();
-    errdefer host.stop();
+    var up = true;
+    defer if (up) host.stop();
     const prompt = [_]u32{ 2, 7, 1, 8 };
     const e = host.engine();
     try e.submit(1, &.{ .prompt = &prompt, .max_tokens = 1 << 30 }, .{ .ctx = &q, .event = Slices.event });
@@ -419,7 +436,8 @@ test "stopping the host while a prompt pass is paused frees every lane" {
         if (n >= 3) break;
         std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
     }
+    up = false;
     host.stop(); // the second request's pass paused between slices, the first decoding
-    try std.testing.expect(q.chunks[1] < 200);
+    try std.testing.expectEqual(@as(usize, 3), q.chunks[1]);
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
 }
