@@ -363,6 +363,28 @@ test "past lanes + waiting a request is refused with 429 and Retry-After before 
     try f.expectEmpty();
 }
 
+test "the routes beside the lanes have a cap of their own, and a full one leaves generation alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = .{};
+    try f.start(.{ .waiting = 4, .retry_s = 7 });
+    defer f.stop();
+    const g = &f.srv.aside;
+    g.limits.waiting = 2;
+    var tickets: [3]queue_cap.Ticket = undefined;
+    for (&tickets) |*t| try std.testing.expect(g.enter(t, null));
+    for ([_][]const u8{ "/tokenize", "/v1/detokenize", "/v1/messages/count_tokens", "/v1/decisions" }) |path| {
+        const reply = try post(a, f.srv, path, "{}", false);
+        try std.testing.expectEqualStrings("429", code(reply));
+        try std.testing.expect(std.mem.indexOf(u8, reply, "\r\nRetry-After: 7\r\n") != null);
+    }
+    try std.testing.expectEqualStrings("200", code(try post(a, f.srv, "/v1/chat/completions", chat_body, false)));
+    for (0..tickets.len) |i| tickets[tickets.len - 1 - i].leave();
+    try std.testing.expectEqualStrings("200", code(try post(a, f.srv, "/tokenize", "{\"prompt\": \"hi\"}", false)));
+    try std.testing.expectEqual(@as(u32, 0), g.count.load(.acquire));
+}
+
 test "a request that would wait while the requests in flight hold past the byte cap is refused with 429 before its reply opens" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

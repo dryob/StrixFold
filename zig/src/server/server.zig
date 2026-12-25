@@ -104,6 +104,8 @@ pub const Server = struct {
     preparing: std.atomic.Value(i64) = .init(0),
     /// Generation requests in flight and the bytes they hold, refused past the cap with 429 (queue_cap.zig).
     queue: queue_cap.Gate = .{},
+    /// The routes that answer without the engine's lanes (tokenize, count_tokens, decisions): their bodies are held too.
+    aside: queue_cap.Gate = .{ .limits = .{ .waiting = 64, .bytes = null } },
     /// Config.image_memo > 0 and an encoder that prepares from source (Vision.source_prepare); null: the payload path.
     memo: ?*image_memo.Memo = null,
     arena: std.heap.ArenaAllocator,
@@ -119,6 +121,7 @@ pub const Server = struct {
             };
         };
         srv.queue = .{ .limits = config.queue orelse queue_cap.Limits.fromEnv(), .lanes = @max(1, srv.info.lanes) };
+        srv.aside.limits.retry_s = srv.queue.limits.retry_s;
         if (config.queue == null) {
             const l = srv.queue.limits;
             if (l.waiting) |w| log.line("queue cap: {d} requests may wait past the {d} lanes", .{ w, srv.queue.lanes }) else log.line("queue cap: no count cap", .{});

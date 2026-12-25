@@ -54,10 +54,10 @@ fn discardBody(conn: *Conn, a: Allocator) void {
 
 fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     const route = auth.routePath(conn.path);
-    if (std.mem.endsWith(u8, route, "/decisions")) return decisions.post(srv, conn, a);
-    if (anthropic.route(conn.path)) return if (std.mem.endsWith(u8, route, "/count_tokens")) anthropic.post(srv, conn, a) else gated(srv, conn, a, .messages);
+    if (std.mem.endsWith(u8, route, "/decisions")) return gated(srv, conn, a, .decisions);
+    if (anthropic.route(conn.path)) return gated(srv, conn, a, if (std.mem.endsWith(u8, route, "/count_tokens")) .count_tokens else .messages);
     if (responses.route(route)) |rid| if (rid.len == 0) return gated(srv, conn, a, .responses);
-    for (tokens.paths) |r| if (std.mem.eql(u8, route, r)) return tokens.post(srv, conn, a, std.mem.endsWith(u8, route, "/detokenize"));
+    for (tokens.paths) |r| if (std.mem.eql(u8, route, r)) return gated(srv, conn, a, if (std.mem.endsWith(u8, route, "/detokenize")) .detokenize else .tokenize);
     const is_chat = std.mem.endsWith(u8, route, "/chat/completions");
     if (!is_chat and !std.mem.endsWith(u8, route, "/completions")) {
         discardBody(conn, a);
@@ -66,20 +66,34 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     gated(srv, conn, a, if (is_chat) .chat else .completions);
 }
 
-const Generation = enum { chat, completions, messages, responses };
+const Gated = enum {
+    chat,
+    completions,
+    messages,
+    responses,
+    // answered beside the lanes, under their own cap (Server.aside)
+    count_tokens,
+    tokenize,
+    detokenize,
+    decisions,
+};
 
 /// The longest body a refused request has read and dropped before its 429.
 const drain_max = 1 << 20;
 
-/// A generating route behind the queue cap: its place is held to the end of its reply; when full, 429 at the head.
-fn gated(srv: *Server, conn: *Conn, a: Allocator, which: Generation) void {
+/// A route that reads a body, behind its queue cap: its place is held to the end of its reply; when full, 429 at the head.
+fn gated(srv: *Server, conn: *Conn, a: Allocator, which: Gated) void {
     var ticket: queue_cap.Ticket = undefined;
-    if (!srv.queue.enter(&ticket, conn.arena)) {
+    const gate = switch (which) {
+        .chat, .completions, .messages, .responses => &srv.queue,
+        .count_tokens, .tokenize, .detokenize, .decisions => &srv.aside,
+    };
+    if (!gate.enter(&ticket, conn.arena)) {
         const length = if (conn.header("Content-Length")) |v| std.fmt.parseInt(u64, std.mem.trim(u8, v, " "), 10) catch null else null;
         // drained, not closed: a close over unread bytes resets the connection and the client may lose the 429
         if (length != null and length.? <= drain_max and conn.header("Transfer-Encoding") == null) discardBody(conn, a) else conn.close = true;
-        const message = json.quote(a, queue_cap.fullMessage(a, &srv.queue) catch return, .{}) catch return;
-        const body = if (which == .messages)
+        const message = json.quote(a, queue_cap.fullMessage(a, gate) catch return, .{}) catch return;
+        const body = if (which == .messages or which == .count_tokens)
             std.fmt.allocPrint(a, "{{\"type\": \"error\", \"error\": {{\"type\": \"rate_limit_error\", \"message\": {s}}}}}", .{message}) catch return
         else
             std.fmt.allocPrint(a, "{{\"error\": {{\"message\": {s}, \"type\": \"requests\", \"param\": null, \"code\": \"rate_limit_exceeded\"}}}}", .{message}) catch return;
@@ -88,7 +102,9 @@ fn gated(srv: *Server, conn: *Conn, a: Allocator, which: Generation) void {
     defer ticket.leave();
     switch (which) {
         .chat, .completions => openai.post(srv, conn, a, which == .chat),
-        .messages => anthropic.post(srv, conn, a),
+        .messages, .count_tokens => anthropic.post(srv, conn, a),
         .responses => responses.post(srv, conn, a),
+        .tokenize, .detokenize => tokens.post(srv, conn, a, which == .detokenize),
+        .decisions => decisions.post(srv, conn, a),
     }
 }
