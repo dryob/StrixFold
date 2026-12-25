@@ -1,10 +1,4 @@
-//! Posts a web page may not make. A browser lets any site send a "simple" POST to an address its visitor can reach,
-//! this server included, without asking first: the site cannot read the reply, but the model runs. Two rules, for
-//! requests that carry an Origin (browsers add it to every POST; curl and the API clients send none):
-//! - the body must be declared application/json, which a browser sends to another origin only after a preflight, and
-//!   this server grants none (a proxy that does decides for itself);
-//! - the page must not have been loaded from this server's own port under a DNS name: this server has no page that
-//!   posts, so that name was pointed here by its owner (DNS rebinding), whose page could read the replies too.
+//! Posts a web page may not make: any site may send a plain one here from its visitor's browser, and the model runs.
 const std = @import("std");
 const Conn = @import("http_conn.zig").Conn;
 
@@ -15,9 +9,11 @@ pub fn refusal(conn: *const Conn, port: u16) ?[]const u8 {
     // extensions and desktop apps (chrome-extension://, app://, file://) are not web pages
     const http = std.ascii.startsWithIgnoreCase(origin, "http://");
     if (!http and !std.ascii.startsWithIgnoreCase(origin, "https://") and !std.mem.eql(u8, origin, "null")) return null;
+    // a browser sends JSON to another origin only after a preflight, which this server never grants
     if (!isJson(conn.header("Content-Type") orelse ""))
         return "a request from a web page must have Content-Type: application/json";
-    if (http and rebound(origin["http://".len..], port))
+    // no page of ours posts: a public name here is DNS rebinding, unless the Host differs (a proxy forwarded it)
+    if (http and rebound(origin["http://".len..], port) and std.ascii.eqlIgnoreCase(origin["http://".len..], conn.header("Host") orelse ""))
         return "a web page cannot post to this server under a public DNS name: use its IP address, localhost or a local name";
     return null;
 }
@@ -40,12 +36,18 @@ fn rebound(authority: []const u8, port: u16) bool {
 }
 
 fn asked(method: []const u8, origin: ?[]const u8, content_type: ?[]const u8) !?[]const u8 {
+    const o = origin orelse "";
+    return askedAt(if (std.mem.indexOf(u8, o, "://")) |i| o[i + 3 ..] else "node0:8080", method, origin, content_type);
+}
+
+fn askedAt(host: []const u8, method: []const u8, origin: ?[]const u8, content_type: ?[]const u8) !?[]const u8 {
     var conn = try Conn.init(std.testing.allocator, -1, "test");
     defer conn.deinit();
     conn.method = method;
     const Header = @import("http_conn.zig").Header;
-    var headers: [2]Header = undefined;
-    var n: usize = 0;
+    var headers: [3]Header = undefined;
+    headers[0] = .{ .name = "Host", .value = host };
+    var n: usize = 1;
     if (origin) |o| {
         headers[n] = .{ .name = "Origin", .value = o };
         n += 1;
@@ -80,6 +82,10 @@ test "a web page's post must be JSON, which a browser asks about first" {
 test "a page loaded from this port under a public name was rebound" {
     const t = std.testing;
     try t.expect(try asked("POST", "http://evil.example:8080", "application/json") != null);
+    try t.expect(try askedAt("EVIL.example:8080", "POST", "http://evil.example:8080", "application/json") != null);
+    // a proxy on another machine with the same port: it asks this server by the server's own name
+    try t.expect(try askedAt("node0:8080", "POST", "http://chat.example:8080", "application/json") == null);
+    try t.expect(try askedAt("node0:8080", "POST", "http://chat.example:8080", "text/plain") != null);
     for ([_][]const u8{
         "http://localhost:8080",    "http://127.0.0.1:8080", "http://192.168.1.20:8080",  "http://[::1]:8080",
         "http://node0:8080",        "http://node0.lan:8080", "http://box.tail1.ts.net:8080", "https://chat.example:8080",
