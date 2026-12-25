@@ -153,16 +153,25 @@ pub const LaneHost = struct {
     }
 
     fn loopNoveltyFromEnv() ?lanes.stream.LoopNovelty {
-        const enabled = std.c.getenv("TF_LANES_LOOP_NOVELTY") orelse return null;
-        if (!std.mem.eql(u8, std.mem.span(enabled), "1")) return null;
+        const env = struct {
+            fn get(name: [*:0]const u8) ?[]const u8 {
+                return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+            }
+        };
+        return loopNovelty(env.get("TF_LANES_LOOP_NOVELTY"), env.get("TF_LANES_LOOP_NOVELTY_WINDOWS"), env.get("TF_LANES_LOOP_NOVELTY_PCT"));
+    }
+
+    /// The novelty check is on unless TF_LANES_LOOP_NOVELTY is "0"; bad thresholds keep their defaults.
+    fn loopNovelty(enabled: ?[]const u8, windows: ?[]const u8, pct: ?[]const u8) ?lanes.stream.LoopNovelty {
+        if (enabled) |v| if (std.mem.eql(u8, v, "0")) return null;
         var settings: lanes.stream.LoopNovelty = .{};
-        if (std.c.getenv("TF_LANES_LOOP_NOVELTY_WINDOWS")) |v| {
-            const windows = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
-            if (windows > 0) settings.windows = windows;
+        if (windows) |v| {
+            const n = std.fmt.parseInt(u32, v, 10) catch 0;
+            if (n > 0) settings.windows = n;
         }
-        if (std.c.getenv("TF_LANES_LOOP_NOVELTY_PCT")) |v| {
-            const pct = std.fmt.parseInt(u8, std.mem.span(v), 10) catch 101;
-            if (pct <= 100) settings.pct = pct;
+        if (pct) |v| {
+            const n = std.fmt.parseInt(u8, v, 10) catch 101;
+            if (n <= 100) settings.pct = n;
         }
         return settings;
     }
@@ -1125,3 +1134,15 @@ test { _ = @import("lane_host_hint_test.zig"); }
 test { _ = @import("lane_host_cut_test.zig"); }
 test { _ = @import("lane_host_gate_test.zig"); }
 test { _ = @import("lane_host_failed_test.zig"); }
+
+test "the thinking novelty check is on by default and off only with TF_LANES_LOOP_NOVELTY=0" {
+    const d = LaneHost.loopNovelty(null, null, null).?;
+    try std.testing.expectEqual(@as(u32, 10), d.windows);
+    try std.testing.expectEqual(@as(u8, 2), d.pct);
+    try std.testing.expect(LaneHost.loopNovelty("1", null, null) != null);
+    try std.testing.expect(LaneHost.loopNovelty("0", "4", "5") == null);
+    const t = LaneHost.loopNovelty(null, "4", "5").?;
+    try std.testing.expect(t.windows == 4 and t.pct == 5);
+    const bad = LaneHost.loopNovelty("1", "0", "200").?;
+    try std.testing.expect(bad.windows == 10 and bad.pct == 2);
+}

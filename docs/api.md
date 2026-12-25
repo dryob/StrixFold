@@ -244,8 +244,9 @@ the forced close, and reports `runtime.loop: {"period": N}` plus `loop=period:N`
 repeats one short line exactly for that long, such as identical table rows, trips it too; the reply still goes on. The
 native engine refuses the flag on backends that do not enforce it, and prints that refusal as a startup error.
 
-On the lane engine, `TF_LANES_LOOP_NOVELTY=1` also checks for low novelty on loop-guarded requests. It is off
-by default and does not change the exact-cycle check. The lane sees token IDs, not decoded text, so each emitted
+On the lane engine, loop-guarded requests are also checked for low novelty (`TF_LANES_LOOP_NOVELTY=0` turns it
+off). It does not change the exact-cycle check, and catches thinking that loops over a paragraph longer than 64 tokens
+or not repeated token for token. The lane sees token IDs, not decoded text, so each emitted
 reasoning token counts as one word. Every 64 tokens it measures the share of sliding 8-grams ending in that window
 that are new to the stream's reasoning. Novelty strictly below `TF_LANES_LOOP_NOVELTY_PCT` (default `2`, integer
 `0`–`100`) for `TF_LANES_LOOP_NOVELTY_WINDOWS` consecutive windows (default `10`, positive integer) forces the
