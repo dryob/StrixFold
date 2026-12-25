@@ -14,7 +14,7 @@ for c in modprobe insmod rmmod; do printf '#!/bin/bash\necho "%s $*" >>"%s/calls
 printf '#!/bin/bash\necho root:644\n' >"$tmp/bin/stat"
 printf '#!/bin/bash\necho "cafe  $1"\n' >"$tmp/bin/sha256sum"
 printf '#!/bin/bash\nexit 0\n' | tee "$tmp/bin/sleep" >"$tmp/bin/ifup"
-printf '#!/bin/bash\necho "[    1.000000] bos_usb4h2h: router: response 0x1"\n' >"$tmp/bin/dmesg"
+printf '#!/bin/bash\ncat "%s/dmesg"\n' "$tmp" >"$tmp/bin/dmesg"
 chmod +x "$tmp/bin/"*
 
 # device ADDRESS VENDOR DEVICE [DOMAIN PARTNER]: one PCI function, with a cable's partner on it when given
@@ -31,8 +31,16 @@ device() {
   ln -s "$p" "$tmp/sys/bus/thunderbolt/devices/$4-2"
 }
 
+# chip ANSWER ANSWER: what the module logs for the two routers (a real M5's lines)
+chip() {
+  echo "[    1.000000] bos_usb4h2h: SMU test message: response 0x1, arg0 0x1234 -> 0x1235 (expect 0x1235)" >"$tmp/dmesg"
+  echo "[    1.000000] bos_usb4h2h: router 0x1500003: USB config update 0xD44EC mask 0xC000 value 0xc000 -> response $1, args back 000d44ec" >>"$tmp/dmesg"
+  echo "[    1.000000] bos_usb4h2h: router 0x1700003: USB config update 0xD44EC mask 0xC000 value 0xc000 -> response $2, args back 000d44ec" >>"$tmp/dmesg"
+}
+
 # box BOARD: start a fresh fake machine
 box() {
+  chip 0x1 0x1
   rm -rf "$tmp/sys"; : >"$tmp/calls"
   mkdir -p "$tmp/sys/class/dmi/id" "$tmp/sys/bus/thunderbolt/devices"
   echo "$1" >"$tmp/sys/class/dmi/id/board_name"
@@ -79,16 +87,33 @@ run h2h; check "another board" refused "not an AXB35-02"
 
 box GMKtec
 device 0000:c5:00.5 0x1022 0x1234 0; device 0000:c5:00.6 0x8086 0x158e 1
-run h2h; check "a GMKtec box without these controllers" refused "found: none"
+run h2h; check "a GMKtec box without these controllers" refused "found neither"
 
 box AXB35-02
 device 0000:c5:00.5 0x1022 0x158d 0 node1
-run h2h; check "one controller missing" refused "found: 0000:c5:00.5"
+run h2h; check "one controller missing: no h2h" refused "found: 0000:c5:00.5"
+run awake; check "one controller missing: awake still works" eval 'ok && [ "$(cat "$tmp/sys/bus/pci/devices/0000:c5:00.5/power/control")" = on ]'
 
 box AXB35-02
 device 0000:c5:00.5 0x1022 0x158d 0 node1; device 0000:c5:00.6 0x1022 0x158e 1 node1
 echo pm >"$tmp/sys/bus/pci/devices/0000:c5:00.6/reset_method"
 run h2h; check "no ACPI reset: refused with the driver still loaded" refused "0000:c5:00.6 has no ACPI reset"
+
+m5() { box AXB35-02; device 0000:c5:00.5 0x1022 0x158d 0 node1; device 0000:c5:00.6 0x1022 0x158e 1 node1; }
+none_reset() { ! was_reset 0000:c5:00.5 && ! was_reset 0000:c5:00.6; }
+driver_back() { [ "$(tail -2 "$tmp/calls" | tr '\n' ';')" = "modprobe thunderbolt;modprobe thunderbolt_net;" ] && grep -q '^rmmod bos_usb4h2h' "$tmp/calls"; }
+
+m5; chip 0x1 0xfe
+run h2h; check "a refused message: no reset, driver back" eval '[ "$rc" = 2 ] && has "did not accept" && none_reset && driver_back'
+m5; : >"$tmp/dmesg"
+run h2h; check "no word from the module: no reset, driver back" eval '[ "$rc" = 2 ] && has "did not accept" && none_reset && driver_back'
+
+m5; echo "Fast Disk" >"$tmp/sys/bus/pci/devices/0000:c5:00.6/domain1/1-0/1-2/device_name"
+echo 1 >"$tmp/sys/bus/pci/devices/0000:c5:00.6/domain1/1-0/1-2/authorized"
+run h2h; check "a disk on a port: refused with the driver still loaded" refused "Fast Disk is plugged into 0000:c5:00.6"
+
+m5; rm "$tmp/sys/bus/pci/devices/0000:c5:00.6/reset"; mkdir "$tmp/sys/bus/pci/devices/0000:c5:00.6/reset"  # writing to it fails
+run h2h; check "a failed reset: reset_method and driver back" eval '[ "$rc" != 0 ] && driver_back && [ "$(cat "$tmp/sys/bus/pci/devices/0000:c5:00.6/reset_method")" = "acpi pm" ]'
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

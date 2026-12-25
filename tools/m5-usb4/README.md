@@ -54,7 +54,8 @@ sudo systemctl daemon-reload
 
 ## Use
 
-Stop the model on the pair first: the cables drop for about 10–20 s.
+Stop the model on the pair first: the cables drop for about 10–20 s. `h2h` stops before touching anything if a USB4 disk or
+dock is plugged in, and resets nothing if the chip doesn't accept the setting.
 
 ```bash
 sudo m5-usb4 status    # cable 0 and cable 1: partner, speed per lane, lanes

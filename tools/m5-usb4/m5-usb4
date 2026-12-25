@@ -15,7 +15,7 @@ MOD=/usr/local/lib/m5-usb4/bos_usb4h2h.ko
 SHA=  # the sha256sum of YOUR signed bos_usb4h2h.ko (README.md); h2h refuses to run while this is empty
 die() { echo "m5-usb4: $*" >&2; exit 2; }
 case "$(cat /sys/class/dmi/id/board_name 2>/dev/null)" in
-  AXB35-02|GMKtec) ;;  # GMKtec: the EVO-X2; other GMKtec boxes are stopped by the controller check below
+  AXB35-02|GMKtec) ;;  # GMKtec: what the EVO-X2 says; a GMKtec box with another chip stops at the controller check
   *) die "not an AXB35-02 (Bosgame M5) or GMKtec EVO-X2 board" ;;
 esac
 nhis() { ls -d /sys/bus/pci/drivers/thunderbolt/0000:* 2>/dev/null | xargs -rn1 basename; }
@@ -31,7 +31,7 @@ usb4s() {
   return 0
 }
 USB4=$(usb4s)
-[ "$(wc -w <<< "$USB4")" -eq 2 ] || die "expected this chip's two USB4 controllers (1022:158d and 1022:158e), found: $(echo ${USB4:-none})"
+[ -n "$USB4" ] || die "found neither of this chip's USB4 controllers (1022:158d and 1022:158e)"
 
 # partner ADDRESS: the sysfs folder of whatever is on the other end of that controller's cable; empty when nothing is
 partner() {
@@ -56,6 +56,21 @@ speeds() {
   done
 }
 
+# plugged ADDRESS: the name of a disk, dock or other device on that controller; a partner box has no `authorized` file
+plugged() {
+  local d
+  for d in "/sys/bus/pci/devices/$1"/domain*/*-0/*-[1-9]; do
+    [ -e "$d/authorized" ] && { cat "$d/device_name" 2>/dev/null || echo "a device"; break; }
+  done
+  return 0
+}
+
+RESETTING='' RM_WAS=''
+restore() {  # however h2h ends: the driver comes back, and the controllers' own reset method
+  [ -z "$RESETTING" ] || echo "$RM_WAS" > "$RESETTING/reset_method" || true
+  modprobe thunderbolt || true; modprobe thunderbolt_net || true; awake || true
+}
+
 linked() {
   local c
   for c in $USB4; do [ -n "$(partner "$c")" ] || return 1; done
@@ -68,20 +83,26 @@ case "${1:-status}" in
   awake)
     awake; echo "kept awake" ;;
   h2h)
+    [ "$(wc -w <<< "$USB4")" -eq 2 ] || die "h2h needs both USB4 controllers (1022:158d and 1022:158e), found: $(echo $USB4)"
     [ -n "$SHA" ] || die "pin your module's SHA-256 in $0 first (SHA=)"
     [ "$(stat -c %U:%a "$MOD")" = "root:644" ] || die "$MOD is not root-owned 644"
     [ "$(sha256sum "$MOD" | cut -d' ' -f1)" = "$SHA" ] || die "$MOD does not match the pinned SHA-256"
     for p in $USB4; do  # checked before the driver goes: without this reset the routers never read the setting
       grep -qw acpi "/sys/bus/pci/devices/$p/reset_method" || die "$p has no ACPI reset"
     done
-    trap 'modprobe thunderbolt || true; modprobe thunderbolt_net || true; awake || true' EXIT  # the driver always comes back
+    for p in $(nhis); do  # unloading the driver would cut it off
+      d=$(plugged "$p"); [ -z "$d" ] || die "$d is plugged into $p: h2h would cut it off. Unplug it first"
+    done
+    trap restore EXIT
     modprobe -r thunderbolt_net thunderbolt
     insmod "$MOD" enable=1
-    dmesg | grep bos_usb4h2h | tail -2 | cut -c16-150
+    said=$(dmesg | grep 'bos_usb4h2h: router' | tail -2 | cut -c16-150 || true)
     rmmod bos_usb4h2h
+    echo "$said"
+    [ "$(grep -c 'response 0x1,' <<< "$said")" -eq 2 ] || die "the chip did not accept the setting for both routers: nothing was reset"
     for p in $USB4; do
-      d=/sys/bus/pci/devices/$p; rm_was=$(cat $d/reset_method)
-      echo acpi > $d/reset_method; echo 1 > $d/reset; echo "$rm_was" > $d/reset_method; echo "$p reset"
+      d=/sys/bus/pci/devices/$p; RM_WAS=$(cat $d/reset_method); RESETTING=$d
+      echo acpi > $d/reset_method; echo 1 > $d/reset; echo "$RM_WAS" > $d/reset_method; RESETTING=''; echo "$p reset"
     done
     modprobe thunderbolt; modprobe thunderbolt_net; awake
     for _ in $(seq 1 30); do linked && break; sleep 1; done
