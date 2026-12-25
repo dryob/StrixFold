@@ -351,6 +351,21 @@ class Wrong(unittest.TestCase):
         self.one("System", "bad", "Linux on the box itself", lambda b: setattr(b, "kern", "6.6.87.2-microsoft-standard-WSL2"))
         self.one("User", "note", "without sudo", lambda b: setattr(b, "root_now", True))
 
+    def test_memory_the_kernel_keeps(self):
+        def kho(b, total=0, free=13 * 2 ** 20, **files):
+            b.files["/proc/meminfo"] += f"CmaTotal: {total} kB\nCmaFree: {free} kB\n"
+            b.files.update(files)
+        d, r = self.one("Held memory", "note", "kho=off", kho)
+        self.assertIn("about 13 GiB", r["Held memory"]["detail"])
+        self.assertNotIn("crash", str(r["Held memory"]))
+        self.assertIsNone(d.next())  # it may well run: never what comes next
+        self.one("Held memory", "note", "2 GiB more are kept for crash dumps", lambda b: kho(b, **{"/sys/kernel/kexec_crash_size": f"{2 << 30}\n"}))
+        self.one("Held memory", "note", "kho=off", lambda b: kho(b, **{"/proc/cmdline": "quiet kho=on\n"}))
+        # nothing held: no such kernel, someone else's CMA, a rounding, or kho=off already; and crash dumps alone are the owner's choice
+        for quiet in (lambda b: None, lambda b: kho(b, 65536, 60000), lambda b: kho(b, 0, 0), lambda b: kho(b, 0, 9000), lambda b: kho(b, **{"/proc/cmdline": "quiet kho=off\n"}),
+                      lambda b: b.files.update({"/sys/kernel/kexec_crash_size": f"{2 << 30}\n"})):
+            self.assertNotIn("Held memory", look(self.with_(quiet))[1])
+
     def test_the_kernel_and_secure_boot(self):
         old = "6.12.57+deb13-amd64"
         def none(b):

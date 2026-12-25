@@ -274,6 +274,19 @@ class Doctor:
                             "smallest value.", "docs/BOSGAME-M5.md, step 1")
         self.say("The box", "bad", "Memory", f"{gib + vram:.0f} GiB", "Each box needs 128 GB.", "docs/HARDWARE.md")
 
+    def held_memory(self):
+        """Memory Linux counts as free and the GPU can't have. Kexec HandOver (on by default in Ubuntu 26.04's kernels) keeps blocks only
+        for pages that can be moved: they are in CmaFree and, unlike everyone else's, not in CmaTotal (issue #94)."""
+        info = {k: int(v) for k, v in re.findall(r"(?m)^(\w+):\s+(\d+) kB", self.b.read("/proc/meminfo") or "")}
+        held = (info.get("CmaFree", 0) - info.get("CmaTotal", 0)) / 1048576
+        if held < 1 or re.search(r"(?:^|\s)kho=(?:off|0|n)", self.b.read("/proc/cmdline") or ""):
+            return
+        dump = sum(self.numbers("/sys/kernel/kexec_crash_size")) / 2 ** 30
+        self.say("The box", "note", "Held memory", f"the kernel keeps about {held:.0f} GiB for Kexec HandOver (KHO): it counts as free, but the GPU can't have it" +
+                 (f"; {dump:.0f} GiB more are kept for crash dumps" if dump >= 1 else ""),
+                 "If a rank runs out of memory, this may be why. Add kho=off to the kernel options, beside the GPU memory's, and restart. KHO only carries memory over to a new kernel without a full restart." +
+                 (" The crash dumps' part goes with the kdump-tools package." if dump >= 1 else ""), self.where("gpu memory"))
+
     def numbers(self, pattern):
         return [int(v) for v in (self.b.read(f) for f in self.b.glob(pattern)) if (v or "").strip().isdigit()]
 
@@ -813,7 +826,7 @@ class Doctor:
     def run(self):
         self.sha = None
         self.path = self.config()
-        for check in (self.the_system, self.chip, self.memory, self.kernel, self.gpu_memory, self.sleep, self.rocm, self.access, self.link, self.ssh,
+        for check in (self.the_system, self.chip, self.memory, self.held_memory, self.kernel, self.gpu_memory, self.sleep, self.rocm, self.access, self.link, self.ssh,
                       self.tools, self.models, self.inputs, self.serving):
             try:
                 check()
