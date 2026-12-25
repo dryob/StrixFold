@@ -76,9 +76,14 @@ pub fn seedText(a: std.mem.Allocator, parts: Parts) ![]u8 {
 /// Plan tokens that change no kept state's bytes, so a pair that turns them on or off keeps its states on disk:
 /// embed_link (the same embedding rows by another way), keep_grain (the disk's states are chunk ends either way) and
 /// draft_experts (where the drafter's experts run: drafts are proposals, a kept state holds nothing of the drafter).
+/// r9700 (TF_DS_R9700=shared: the decode rounds' experts on the helper): a kept state is made by a prompt pass, and
+/// a prompt pass runs on the two ranks alone whether the offload is on or off, so a pair started with the card and
+/// the same pair started without it read and write the same states. The prompt tail on the card is another thing:
+/// it changes a prompt pass's bytes, and its own token (r9_tail_v2=1) stays in the identity.
 fn noStateBytes(tok: []const u8) bool {
     // Kept states also contain neither the decode head output nor its verdict.
     return std.mem.startsWith(u8, tok, "embed_link=") or std.mem.startsWith(u8, tok, "keep_grain=") or
+        std.mem.eql(u8, tok, "r9700=shared") or
         std.mem.startsWith(u8, tok, "draft_experts=") or std.mem.startsWith(u8, tok, "head_argmax=") or std.mem.startsWith(u8, tok, "head_ack=");
 }
 
