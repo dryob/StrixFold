@@ -6,7 +6,7 @@ const server = @import("root.zig");
 const json = server.json;
 const openai = @import("openai.zig");
 const Conn = @import("http_conn.zig").Conn;
-const Rig = @import("dsv41_schema_prompt_test.zig").Rig;
+const Rig = @import("dsv41_rig_test.zig").Rig;
 const Value = json.Value;
 
 const D = "\u{ff5c}DSML\u{ff5c}";
