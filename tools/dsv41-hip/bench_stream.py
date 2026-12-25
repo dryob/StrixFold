@@ -25,13 +25,17 @@ def key_headers():
     path = os.environ.get("API_KEY_FILE")
     if not path:
         return {}
-    with open(path, encoding="utf-8") as f:
-        lines = [line.strip() for line in f]
+    # (the value is not printed: someone may have put the key itself there)
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [line.strip() for line in f]
+    except OSError as e:
+        raise SystemExit(f"API_KEY_FILE names a file that cannot be read on this box ({e.strerror}; value not shown)") from None
     for line in lines:
         if line and not line.startswith("#"):
             label, colon, key = line.partition(":")
             return {"Authorization": "Bearer " + (key if colon else label).strip()}
-    raise ValueError(f"no key in {path}")
+    raise SystemExit("the file API_KEY_FILE names has no key in it (value not shown)")
 
 
 def prefill_prompt(repeat):

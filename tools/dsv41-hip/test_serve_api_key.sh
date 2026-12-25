@@ -80,12 +80,13 @@ else bad "resolved.json"; fi
 
 refused "the key itself in place of the path refused, and not printed" 'must be the absolute path.*value not shown' "API_KEY_FILE=$key"
 refused "a relative path refused" 'must be the absolute path' API_KEY_FILE=keys
-refused "a missing file refused" 'is not a file' "API_KEY_FILE='$tmp/none'"
-refused "a directory refused" 'is not a file' "API_KEY_FILE='$tmp/runs'"
+refused "a key that starts with / refused, and not printed" 'names no file on this box.*node0' "API_KEY_FILE=/$key+abc="
+refused "a missing file refused" 'names no file on this box' "API_KEY_FILE='$tmp/none'"
+refused "a directory refused" 'is not a plain file' "API_KEY_FILE='$tmp/runs'"
 ln -s "$keys" "$tmp/link"
-refused "a symlink refused" 'is a symlink' "API_KEY_FILE='$tmp/link'"
+refused "a symlink refused" 'names a symlink' "API_KEY_FILE='$tmp/link'"
 : >"$tmp/empty"; chmod 600 "$tmp/empty"
-refused "an empty file refused" 'is empty' "API_KEY_FILE='$tmp/empty'"
+refused "an empty file refused" 'names an empty file' "API_KEY_FILE='$tmp/empty'"
 for mode in 644 640 604 620 602 610; do
   chmod "$mode" "$keys"
   refused "mode $mode refused" "has mode $mode, open to other users: chmod 600" "API_KEY_FILE='$keys'"
@@ -125,6 +126,10 @@ if [ "$st" = 0 ] && grep -q '"reply": "four"' <<<"$out"; then ok "the probe send
 if [ -n "$(ls "$tmp/runs/test")" ] && ! grep -rqF "$key" "$tmp/runs" "$tmp/serve.conf" && ! grep -qF "$key" <<<"$out"; then
   ok "the run directory, the conf and the output do not have the key"
 else bad "the key is in the run directory, the conf or the output"; fi
+out=$(probe "API_KEY_FILE=/$key+abc="); st=$?
+if [ "$st" != 0 ] && grep -q 'API_KEY_FILE names a file that cannot be read' <<<"$out" && ! grep -qF "$key" <<<"$out"; then
+  ok "the probe does not print a key put in place of the path"
+else bad "the probe with a key in place of the path (status $st)" "${out//$key/(THE KEY)}"; fi
 out=$(probe); st=$?
 if [ "$st" != 0 ] && grep -q '401' <<<"$out"; then ok "without API_KEY_FILE the probe sends none (401)"; else bad "the probe without a key (status $st)" "$out"; fi
 

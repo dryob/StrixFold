@@ -134,13 +134,15 @@ serve_disk_on() { awk -v g="${PROMPT_DISK_GIB:-0}" 'BEGIN { exit !(g > 0) }'; }
 # it. The server checks its type, read bits and keys again as it opens it, and closes the routes if they change later.
 serve_key_check() {
   [ "$RANK" = 0 ] && [ -n "$API_KEY_FILE" ] || return 0
-  [ ! -L "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE $API_KEY_FILE is a symlink; name the file itself"
-  [ -f "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE $API_KEY_FILE is not a file"
-  [ -O "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE $API_KEY_FILE belongs to another user"
+  # (no message prints the value: someone may have put the key itself here, and base64 keys can start with /)
+  [ ! -L "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE names a symlink; name the file itself (value not shown)"
+  [ -e "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE names no file on this box (value not shown). It takes the path of the key file, not the key, and the file must be on the box that runs rank 0 (node0)"
+  [ -f "$API_KEY_FILE" ] || die "rank 0: what API_KEY_FILE names is not a plain file (value not shown)"
+  [ -O "$API_KEY_FILE" ] || die "rank 0: the file API_KEY_FILE names belongs to another user (value not shown)"
   local mode; mode=$(stat -c %a "$API_KEY_FILE")
-  [ $((8#$mode & 8#077)) = 0 ] || die "rank 0: API_KEY_FILE $API_KEY_FILE has mode $mode, open to other users: chmod 600 it, and change the key if others use this box"
-  [ -r "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE $API_KEY_FILE is not readable (mode $mode): chmod 600 it"
-  [ -s "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE $API_KEY_FILE is empty"
+  [ $((8#$mode & 8#077)) = 0 ] || die "rank 0: the file API_KEY_FILE names has mode $mode, open to other users: chmod 600 it, and change the key if others use this box (value not shown)"
+  [ -r "$API_KEY_FILE" ] || die "rank 0: the file API_KEY_FILE names is not readable (mode $mode): chmod 600 it (value not shown)"
+  [ -s "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE names an empty file (value not shown); put a key in it, one a line"
 }
 
 # serve_check: every input this rank reads is here (paths only; verify_inputs.sh checks the bytes).
