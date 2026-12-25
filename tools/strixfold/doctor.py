@@ -413,6 +413,24 @@ class Doctor:
             seen[os.path.basename(d)] = f"{lanes[0]} lane{'' if lanes[0] == '1' else 's'} at {speed[0]} Gb/s" if speed and lanes else ""
         return seen
 
+    def no_link(self):
+        """What on this box is known to have kept a link from coming up, each on somebody's pair."""
+        why, vendor, model = [], self.b.read("/sys/class/dmi/id/sys_vendor") or "", self.b.read("/sys/class/dmi/id/product_name") or ""
+        bios = re.match(r"(\d+)\.(\d+)\s*$", self.b.read("/sys/class/dmi/id/bios_version") or "")
+        if "framework" in vendor.lower() and "desktop" in model.lower() and bios and (int(bios[1]), int(bios[2])) < (3, 6):
+            why.append(f"This BIOS is {bios[0].strip()}: a pair of Framework Desktops made no link before 3.06 (docs/FRAMEWORK-DESKTOP.md, section 1).")
+        off = re.search(r"(?:^|\s)((?:amd_)?iommu=off)(?:\s|$)", self.b.read("/proc/cmdline") or "")
+        if off:
+            why.append(f"This box starts with {off[1]}: a pair of Framework Desktops needed amd_iommu=pt instead (docs/FRAMEWORK-DESKTOP.md, section 2).")
+        return "".join(" " + x for x in why)
+
+    def may_sleep(self):
+        """An idle USB4 controller may sleep and not notice the other box come back."""
+        if any((self.b.read(f) or "").strip() == "auto" for f in self.b.glob("/sys/bus/pci/drivers/thunderbolt/0000:*/power/control")):
+            return (" If the other box was restarted while this one stayed on, restart this one too: its USB4 controllers may sleep, and then miss it "
+                    "(docs/BOSGAME-M5.md, Keep the USB4 controllers awake).")
+        return ""
+
     def link(self):
         rc, out = self.b.run(["ip", "-j", "-4", "addr", "show"])
         try:
@@ -443,7 +461,7 @@ class Doctor:
                             "move one cable to a port of another controller (on that box: one at the front, one at the back).")
             else:
                 fix = ("Join the boxes' USB4 ports with two cables, both boxes on; sudo modprobe thunderbolt_net on both if it isn't loaded. Not every port links to another computer: try another "
-                       "pair of ports.")
+                       "pair of ports." + self.no_link() + self.may_sleep())
             self.say("The link", "todo", "Cables", f"{len(cards)} of {len(nets)} USB4 links seen" + (f"; {mute} more cable{'s' if mute > 1 else ''} with a computer on it, but no network" if mute > 0 else ""),
                      fix, guide)
             if not cards:
@@ -457,7 +475,7 @@ class Doctor:
                 continue
             n, a = here[net]
             if (self.b.read(f"/sys/class/net/{n}/operstate") or "").strip() != "up":
-                self.say("The link", "wait", n, f"{a}, but the cable has no link yet", "Set up the link on the other box (it must be on). If it is set up there: both ends of the cable, or another pair of ports.", guide)
+                self.say("The link", "wait", n, f"{a}, but the cable has no link yet", "Set up the link on the other box (it must be on). If it is set up there: both ends of the cable, or another pair of ports." + self.may_sleep(), guide)
                 continue
             mtu = (self.b.read(f"/sys/class/net/{n}/mtu") or "").strip()
             m = re.search(r"/(\d+-[0-9a-f]+)\.\d+$", self.b.real(f"/sys/class/net/{n}/device"))  # its cable

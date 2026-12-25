@@ -510,6 +510,27 @@ class Wrong(unittest.TestCase):
         dock = self.with_(lambda b: (off(b, 1), [b.files.pop(f"{X}/1-2/{x}") for x in ("maxhopid", "rx_lanes")], b.files.update({f"{X}/1-2/authorized": "1\n"})))
         self.assertIn("another pair of ports", look(dock)[1]["Cables"]["fix"])  # a dock or a drive is no computer
 
+    def test_why_there_is_no_link(self):
+        def none(b, vendor="Framework\n", model="Desktop (AMD Ryzen AI Max 300 Series)\n", bios="03.05\n", line="quiet amd_iommu=off\n", awake="on\n"):
+            for p in [p for p in b.files if "thunderbolt" in p]:
+                del b.files[p]
+            b.addr, b.alive = {}, set()
+            b.files.update({"/sys/class/dmi/id/sys_vendor": vendor, "/sys/class/dmi/id/product_name": model, "/sys/class/dmi/id/bios_version": bios, "/proc/cmdline": line,
+                            "/sys/bus/pci/drivers/thunderbolt/0000:c5:00.5/power/control": awake})
+        _, r = self.one("Cables", "todo", "This BIOS is 03.05", none)
+        self.assertIn("starts with amd_iommu=off", r["Cables"]["fix"])
+        self.assertNotIn("may sleep", r["Cables"]["fix"])
+        self.one("Cables", "todo", "restart this one too", lambda b: none(b, awake="auto\n"))
+        self.one("thunderbolt0", "wait", "restart this one too", lambda b: b.files.update({"/sys/class/net/thunderbolt0/operstate": "down\n", "/sys/bus/pci/drivers/thunderbolt/0000:c5:00.5/power/control": "auto\n"}))
+        for fine in ({"bios": "03.06\n", "line": "amd_iommu=pt\n"}, {"bios": "1.05\n", "vendor": "Bosgame\n", "line": "iommu=pt\n"}, {"bios": "beta\n", "line": ""},
+                     {"model": "Laptop 13\n", "line": "amd_iommu=offx\n"}):
+            fix = look(self.with_(lambda b: none(b, **fine)))[1]["Cables"]["fix"]
+            self.assertTrue(fix.endswith("try another pair of ports."), fix)
+        # with the links up, none of it is worth a word
+        d, r = look(self.with_(lambda b: b.files.update({"/proc/cmdline": "amd_iommu=off\n", "/sys/bus/pci/drivers/thunderbolt/0000:c5:00.5/power/control": "auto\n"})))
+        self.assertIsNone(d.next())
+        self.assertNotIn("iommu", doctor.text(d))
+
     def test_tools(self):
         fresh = lambda b: b.files.pop(f"{DEP}/DEPLOY.json")  # noqa: E731
         self.one("Packages", "todo", "python3-venv", lambda b: (fresh(b), b.files.pop("/usr/lib/python3.13/ensurepip")))
@@ -729,6 +750,8 @@ class AsTheDocsSay(unittest.TestCase):
             self.assertTrue([h for h in heads[path] if h.startswith(n + ".")], (path, n))
         for words in ("Operating systems", "USB4 ports"):
             self.assertIn(words, heads["docs/HARDWARE.md"])
+        self.assertIn("Keep the USB4 controllers awake", heads["docs/BOSGAME-M5.md"])
+        self.assertIn("3.06", heads["docs/FRAMEWORK-DESKTOP.md"][[h[:2] for h in heads["docs/FRAMEWORK-DESKTOP.md"]].index("1.")])
 
     def test_ai_setup_names_files_that_are_there(self):
         page = self.text("docs/AI-SETUP.md")
