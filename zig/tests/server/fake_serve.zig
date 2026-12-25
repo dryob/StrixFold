@@ -55,8 +55,9 @@ pub fn main(init: std.process.Init) !u8 {
     const context: u32 = if (init.environ_map.get("TF_FAKE_CONTEXT")) |c| try std.fmt.parseInt(u32, c, 10) else 0;
     var engine: ScriptEngine = .{ .gpa = gpa, .io = io, .text = text, .scripts = scripts, .info_ = .{ .lanes = server.cli.parallel(args.parallel) orelse 8, .context_window = context, .call_gates = true } };
     if (init.environ_map.get("TF_FAKE_VISION")) |v| if (std.mem.eql(u8, v, "1")) {
+        engine.image_tokens = if (init.environ_map.get("TF_FAKE_VISION_MAX")) |m| std.fmt.parseInt(u32, m, 10) catch 0 else 0;
         const placeholder = "<\u{ff5c}deepseek_image\u{ff5c}>";
-        engine.info_.vision = .{ .ctx = &engine, .placeholder = placeholder, .token = text.tokenId(placeholder) orelse return error.NoImageToken, .prepare = imagePrepare, .max_tokens = if (init.environ_map.get("TF_FAKE_VISION_MAX")) |m| std.fmt.parseInt(u32, m, 10) catch 0 else 0, .max_pixels = if (init.environ_map.get("TF_FAKE_VISION_MAX_PIXELS")) |m| std.fmt.parseInt(u64, m, 10) catch 0 else 0 };
+        engine.info_.vision = .{ .ctx = &engine, .placeholder = placeholder, .token = text.tokenId(placeholder) orelse return error.NoImageToken, .prepare = imagePrepare, .max_pixels = if (init.environ_map.get("TF_FAKE_VISION_MAX_PIXELS")) |m| std.fmt.parseInt(u64, m, 10) catch 0 else 0 };
     };
     // A synthetic engine close lives outside serve.run, as the real engine's close does.
     defer if (init.environ_map.get("TF_FAKE_CLOSE")) |mode| {
