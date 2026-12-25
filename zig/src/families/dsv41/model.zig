@@ -1229,6 +1229,7 @@ pub const Model = struct {
             .draft_experts = weights.draft_experts_r9700,
             .keep_grain = keep_grain,
             .head_argmax = m.head_argmax,
+            .vision = if (o.modalities == .text_image) visionId(if (std.c.getenv("TF_DS_VISION_ID")) |v| std.mem.span(v) else null) else "",
         });
         return id;
     }
@@ -1298,6 +1299,7 @@ pub const Model = struct {
         draft_experts: bool = false, // TF_DS_DRAFT_EXPERTS=r9700 (weights.draft_experts_r9700): " draft_experts=r9700", only when on
         keep_grain: usize = chunk_rows, // TF_DS_KEEP_GRAIN: " keep_grain=N", only when not the chunk
         head_argmax: HeadArgmax = .off, // TF_DS_HEAD_ARGMAX: " head_argmax=1|check" last, only when on
+        vision: []const u8 = "", // text_image: TF_DS_VISION_ID (serve_lib.sh: the routing bias's and the tower sidecar's hashes), " vision=<id>" before head_argmax
     };
 
     /// The handshake's plan text (identity), in `buf`.
@@ -1313,7 +1315,7 @@ pub const Model = struct {
             .on => " head_argmax=1",
             .check => " head_argmax=check head_ack=1",
         };
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -1324,6 +1326,7 @@ pub const Model = struct {
             if (p.embed_link) " embed_link=1" else "",
             if (p.draft_experts) " draft_experts=r9700" else "",
             grain,
+            if (p.vision.len > 0) " vision=" else "", p.vision,
             ha,
             p.loop_key,
         });
@@ -1345,6 +1348,14 @@ pub const Model = struct {
     /// A launch identity from the environment (launchWord).
     fn launchId(name: [*:0]const u8) []const u8 {
         return launchWord(if (std.c.getenv(name)) |v| std.mem.span(v) else null);
+    }
+
+    /// TF_DS_VISION_ID (serve_lib.sh: "<bias 16 hex>-<sidecar SHA256SUMS 16 hex>"): at most 33 characters up to the
+    /// first space, "-" when unset or empty (a text_image launch outside serve_lib.sh).
+    fn visionId(v: ?[]const u8) []const u8 {
+        const s = v orelse return "-";
+        const end = @min(33, std.mem.indexOfScalar(u8, s, ' ') orelse s.len);
+        return if (end == 0) "-" else s[0..end];
     }
 
     /// At most 16 characters up to the first space (one key=value token of the plan), "-" when unset or empty.
@@ -3048,4 +3059,18 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     // the namespace's directory name (pd.namespaceOf) differs too
     const pd = @import("core").prompt_disk;
     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
+}
+
+test "the plan text names the vision files' hashes only when set" {
+    var gb: [128]u8 = undefined;
+    var buf: [768]u8 = undefined;
+    var want: [768]u8 = undefined;
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = try Model.gatherOrder(&gb, chunk_rows, false, false), .engram_rows = true, .deploy = "a", .bundle = "b", .conf = "c", .strict = false, .disk = true };
+    const stock = try std.fmt.bufPrint(&want, "{s}", .{try Model.planText(&buf, p)});
+    try std.testing.expect(std.mem.indexOf(u8, stock, "vision") == null);
+    p.vision = Model.visionId("0123456789abcdef-fedcba9876543210 rest");
+    var want2: [768]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want2, "{s} vision=0123456789abcdef-fedcba9876543210", .{stock}), try Model.planText(&buf, p));
+    p.vision = Model.visionId(null);
+    try std.testing.expect(std.mem.endsWith(u8, try Model.planText(&buf, p), " vision=-"));
 }
