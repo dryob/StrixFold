@@ -119,7 +119,7 @@ pub const Corpus = struct {
         const take = tokens[tokens.len - @min(tokens.len, c.cap / 2) ..];
         if (c.toks.items.len + take.len + 1 > c.cap) {
             // keep the newer half: drop the rest, renumber by rebuilding the index
-            const keep = @min(c.toks.items.len, c.cap / 2 -| (take.len + 1));
+            const keep = @min(c.toks.items.len, @min(c.cap / 2, c.cap -| (take.len + 1)));
             const drop = c.toks.items.len - keep;
             std.mem.copyForwards(u32, c.toks.items, c.toks.items[drop..]);
             c.toks.shrinkRetainingCapacity(keep);
@@ -423,7 +423,7 @@ test "corpus copies stop at an output's end, and a full corpus keeps its newer h
     var big: [600]u32 = undefined;
     for (&big, 0..) |*t, k| t.* = @intCast(1000 + k);
     try c.add(&big); // (its newest cap / 2 tokens)
-    try c.add(&big); // past the cap: everything older goes
+    try c.add(&big); // past the cap: the older outputs go, the newer half stays
     try c.add(&[_]u32{ 30, 31, 32, 33, 34, 35 });
     try std.testing.expect(c.toks.items.len <= c.cap);
     out.clearRetainingCapacity();
@@ -431,4 +431,26 @@ test "corpus copies stop at an output's end, and a full corpus keeps its newer h
     try std.testing.expectEqualSlices(u32, &.{ 33, 34 }, out.items);
     out.clearRetainingCapacity();
     try std.testing.expectEqual(@as(i64, 0), try c.lookup(&[_]u32{ 1, 2, 3 }, 2, 64, &out, gpa));
+}
+
+test "a long output past the cap keeps the newer half of the older outputs" {
+    const gpa = std.testing.allocator;
+    var c = Corpus.init(gpa, 1024);
+    defer c.deinit();
+    var a: [400]u32 = undefined;
+    for (&a, 0..) |*t, k| t.* = @intCast(1000 + k);
+    var b: [700]u32 = undefined;
+    for (&b, 0..) |*t, k| t.* = @intCast(10000 + k);
+    var d: [700]u32 = undefined;
+    for (&d, 0..) |*t, k| t.* = @intCast(20000 + k);
+    try c.add(&a);
+    try c.add(&b); // its newest cap / 2 tokens still fit beside a
+    try c.add(&d); // past the cap with a cap / 2 output: b's newest tokens must stay
+    try std.testing.expect(c.toks.items.len <= c.cap);
+    var out: std.ArrayList(u32) = .empty;
+    defer out.deinit(gpa);
+    try std.testing.expectEqual(@as(i64, 3), try c.lookup(&[_]u32{ 10690, 10691, 10692 }, 2, 64, &out, gpa));
+    try std.testing.expectEqualSlices(u32, &.{ 10693, 10694 }, out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(i64, 3), try c.lookup(&[_]u32{ 20690, 20691, 20692 }, 2, 64, &out, gpa));
 }
