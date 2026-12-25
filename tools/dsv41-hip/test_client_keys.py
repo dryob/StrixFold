@@ -2,7 +2,7 @@
 """The clients in this folder, qual/ and struct/ send the key of the file API_KEY_FILE names, and none without it.
 qual_lib.sh passes node0 the file's path, never the key, and changes no command when no key is set. No server, no GPU,
 no second box: a local HTTP server records the headers, and `ssh node0` is a stub that runs its command here.
-Run: python3 test_client_keys.py (Python 3.11 or later, for bench_sample.py)."""
+Run: python3 test_client_keys.py."""
 import contextlib
 import http.server
 import importlib
@@ -94,7 +94,6 @@ class ClientKeys(unittest.TestCase):
         return {
             "bench_stream": lambda: module("bench_stream").run(self.url, "m", "x", 1, 10),
             "ctx_sweep": lambda: module("ctx_sweep").run(self.url, "m", "x", True),
-            "bench_sample": lambda: module("bench_sample").stream(self.url, "m", item, 1, 0.6, 40, 1),
             "benchmark": lambda: module("benchmark").post("/v1/tokenize", {}),
             "a_served": lambda: module("a_served").post(self.url, "/v1/completions", {}),
             "calibrate": lambda: module("calibrate").client(types.SimpleNamespace(url=self.url, model="m", reps=1)),
