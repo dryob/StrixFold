@@ -3,6 +3,8 @@ const std = @import("std");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const log = @import("log.zig");
+const clock = @import("clock.zig");
+const Body = @import("http_body.zig").Body;
 
 pub const max_line = 65536;
 pub const max_headers = 100;
@@ -13,6 +15,26 @@ pub const Timeouts = struct {
     idle_ms: i32 = 900_000, // a kept-alive connection waiting for its next request
     read_ms: i32 = 120_000, // a request whose next bytes stop arriving
     write_ms: i32 = 300_000, // a client that stops reading
+    /// A whole body: this long, and as long again as what has come takes at the rate (0.26 Mbit/s: 32 MiB in 17 minutes).
+    body_ms: i64 = 120_000,
+    body_rate: u32 = 32 << 10, // bytes a second
+};
+
+/// The memory of the bodies on their way in, which hold no place in a queue yet (http_body.zig counts them here).
+pub const Uploads = struct {
+    max: u64 = 2 << 30, // 64 of the longest
+    held: std.atomic.Value(u64) = .init(0),
+};
+
+/// A body on its way in: when it began and the bytes the connection has taken since.
+pub const Upload = struct {
+    began: i96,
+    got: u64 = 0,
+
+    fn leftMs(u: *const Upload, t: Timeouts) i64 {
+        const spent: i64 = @intCast(@divTrunc(clock.nowNs(log.io()) - u.began, std.time.ns_per_ms));
+        return t.body_ms + @as(i64, @intCast(u.got * 1000 / t.body_rate)) - spent;
+    }
 };
 
 pub const IoError = error{ Closed, Timeout };
@@ -54,6 +76,14 @@ pub const Conn = struct {
     retry_after_s: u32 = 0,
     /// The arena the server reads each request into, for the queue cap's byte count; null: not counted.
     arena: ?*std.heap.ArenaAllocator = null,
+    /// Where bodies on their way in are counted (null: not), this request's share, and whether it was refused for room.
+    uploads: ?*Uploads = null,
+    uploading: u64 = 0,
+    crowded: bool = false,
+    /// The body being read, for its deadline.
+    upload: ?Upload = null,
+    /// This request's body, read before its route took a place in the queue; ``http_body.read`` answers with it.
+    body: ?Body = null,
 
     pub fn init(gpa: Allocator, fd: posix.socket_t, peer: []const u8) !Conn {
         return .{ .fd = fd, .peer = peer, .gpa = gpa, .buf = try gpa.alloc(u8, 2 * max_line + 8192) };
@@ -79,10 +109,13 @@ pub const Conn = struct {
             c.start = 0;
         }
         var fds = [_]posix.pollfd{.{ .fd = c.fd, .events = posix.POLL.IN, .revents = 0 }};
-        const ready = posix.poll(&fds, timeout_ms) catch return error.Closed;
+        const left: i64 = if (c.upload) |*u| u.leftMs(c.timeouts) else timeout_ms;
+        if (left <= 0) return error.Timeout;
+        const ready = posix.poll(&fds, @intCast(@min(timeout_ms, left))) catch return error.Closed;
         if (ready == 0) return error.Timeout;
         const got = posix.read(c.fd, c.buf[c.end..]) catch return error.Closed;
         c.end += got;
+        if (c.upload) |*u| u.got += got;
         return got;
     }
 
@@ -117,6 +150,24 @@ pub const Conn = struct {
             want -= take;
         }
         return n - want;
+    }
+
+    /// Counts `n` more bytes of this request's body; false: the bodies on their way in hold all they may.
+    pub fn countUpload(c: *Conn, n: u64) bool {
+        const u = c.uploads orelse return true;
+        if (u.held.fetchAdd(n, .acq_rel) + n > u.max) {
+            _ = u.held.fetchSub(n, .acq_rel);
+            c.crowded = true;
+            return false;
+        }
+        c.uploading += n;
+        return true;
+    }
+
+    /// The body is in, and its queue counts it from here (or it was refused).
+    pub fn uploaded(c: *Conn) void {
+        if (c.uploads) |u| _ = u.held.fetchSub(c.uploading, .acq_rel);
+        c.uploading = 0;
     }
 
     /// Whether the peer has gone: readable with nothing to read (Python's socket_cancellation).
@@ -180,6 +231,8 @@ pub const Conn = struct {
         c.key_label = null;
         c.counted = false;
         c.response_complete = false;
+        c.body = null;
+        c.crowded = false;
         const raw = c.readLine(a, max_line + 1, if (idle) c.timeouts.idle_ms else c.timeouts.read_ms) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {

@@ -1,12 +1,16 @@
 //! Bounded request bodies, fixed-length or chunked, refused as the Python server refuses them.
 const std = @import("std");
 const json = @import("json.zig");
+const clock = @import("clock.zig");
+const log = @import("log.zig");
 const errors = @import("errors.zig");
 const Conn = @import("http_conn.zig").Conn;
 const Allocator = std.mem.Allocator;
 
 pub const limit = 32 * 1024 * 1024;
 const metadata_limit = 65536;
+/// A body is counted against Conn.uploads in pieces of this size, the first one not: small requests always have room.
+const piece = 256 << 10;
 
 /// A body, or the refusal a RequestError carries (the connection then closes).
 pub const Body = union(enum) { ok: []const u8, refused: []const u8 };
@@ -33,6 +37,7 @@ fn strip(s: []const u8) []const u8 {
 
 /// Reads one body without consuming the next request on the connection.
 pub fn read(c: *Conn, a: Allocator, max: usize) Allocator.Error!Body {
+    if (c.body) |b| return b; // read already (routes.gated)
     var body: std.ArrayList(u8) = .empty;
     return switch (try readInto(c, a, max, &body)) {
         .ok => .{ .ok = body.items },
@@ -46,6 +51,8 @@ pub fn discard(c: *Conn, a: Allocator, max: usize) Allocator.Error!void {
 }
 
 fn readInto(c: *Conn, a: Allocator, max: usize, body: ?*std.ArrayList(u8)) Allocator.Error!Body {
+    c.upload = .{ .began = clock.nowNs(log.io()) };
+    defer c.upload = null;
     const too_big = try std.fmt.allocPrint(a, "request body exceeds the {d} MiB limit", .{max / (1024 * 1024)});
     var transfers = false;
     var lengths = false;
@@ -89,11 +96,25 @@ fn readInto(c: *Conn, a: Allocator, max: usize, body: ?*std.ArrayList(u8)) Alloc
         const room = a.rawAlloc(@intCast(size.?), .@"1", @returnAddress()) orelse return error.OutOfMemory;
         b.* = .initBuffer(room[0..@intCast(size.?)]);
     };
-    if ((c.readExact(a, body, size.?) catch |e| switch (e) {
+    if ((keep(c, a, body, size.?) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => 0,
     }) != size.?) return refuse(c, "incomplete request body");
     return .{ .ok = "" };
+}
+
+/// ``Conn.readExact`` into `body`, a piece at a time, as long as the bodies on their way in have room (else short).
+fn keep(c: *Conn, a: Allocator, body: ?*std.ArrayList(u8), n: usize) !usize {
+    const b = body orelse return c.readExact(a, null, n);
+    var got: usize = 0;
+    while (got < n) {
+        const want = @min(n - got, piece);
+        if (b.items.len + want > piece and !c.countUpload(want)) break;
+        const read_ = try c.readExact(a, b, want);
+        got += read_;
+        if (read_ < want) break;
+    }
+    return got;
 }
 
 fn metaLine(c: *Conn, a: Allocator) Allocator.Error!?[]const u8 {
@@ -128,7 +149,7 @@ fn chunks(c: *Conn, a: Allocator, max: usize, too_big: []const u8, body: ?*std.A
                 if (trailers > metadata_limit or !trailerName(trailer)) return refuse(c, "invalid or oversized request trailers");
             }
         }
-        const got = c.readExact(a, body, size) catch |e| switch (e) {
+        const got = keep(c, a, body, size) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => 0,
         };

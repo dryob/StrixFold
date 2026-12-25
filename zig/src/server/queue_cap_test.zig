@@ -410,3 +410,116 @@ test "a request that would wait while the requests in flight hold past the byte 
     lane.leave();
     try f.expectEmpty();
 }
+
+/// One request on a socket pair, answered on a thread of its own; the test holds the client's end.
+const Client = struct {
+    fd: std.c.fd_t,
+    far: std.c.fd_t,
+    srv: *server.Server,
+    timeouts: @FieldType(Conn, "timeouts") = .{ .idle_ms = 5000, .read_ms = 5000, .write_ms = 5000 },
+    thread: std.Thread = undefined,
+    code: u32 = 0,
+
+    fn start(c: *Client, head: []const u8) !void {
+        if (std.c.write(c.fd, head.ptr, head.len) != head.len) return error.Closed;
+        c.thread = try std.Thread.spawn(.{}, serve, .{c});
+    }
+
+    fn open(srv: *server.Server) !Client {
+        var pair: [2]std.c.fd_t = undefined;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
+        return .{ .fd = pair[0], .far = pair[1], .srv = srv };
+    }
+
+    fn serve(c: *Client) void {
+        var conn = Conn.init(std.testing.allocator, c.far, "test") catch return;
+        defer conn.deinit();
+        conn.timeouts = c.timeouts;
+        conn.uploads = &c.srv.uploads;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        conn.arena = &arena;
+        if ((conn.readRequest(arena.allocator(), false) catch return) != .ready) return;
+        routes.dispatch(c.srv, &conn, arena.allocator());
+        _ = std.c.shutdown(c.far, std.posix.SHUT.WR);
+    }
+
+    /// The reply's status, once the thread has ended.
+    fn end(c: *Client) !u16 {
+        c.thread.join();
+        defer _ = std.c.close(c.fd);
+        defer _ = std.c.close(c.far);
+        var tmp: [64]u8 = undefined;
+        const n = std.posix.read(c.fd, &tmp) catch 0;
+        return std.fmt.parseInt(u16, code(tmp[0..n]), 10) catch 0;
+    }
+};
+
+fn pause(ms: i64) void {
+    std.Io.sleep(std.testing.io, .fromMilliseconds(ms), .awake) catch {};
+}
+
+test "an upload that stalls holds no place in the queue" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = .{};
+    try f.start(.{ .waiting = 0 }); // one place in all
+    defer f.stop();
+    var slow = try Client.open(f.srv);
+    try slow.start("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 100\r\n\r\n{");
+    pause(100);
+    try std.testing.expectEqual(@as(u32, 0), f.srv.queue.count.load(.acquire));
+    try std.testing.expectEqualStrings("200", code(try post(a, f.srv, "/v1/chat/completions", chat_body, false)));
+    _ = std.c.shutdown(slow.fd, std.posix.SHUT.WR);
+    try std.testing.expectEqual(@as(u16, 400), try slow.end());
+    try f.expectEmpty();
+}
+
+test "a body that trickles in ends at its deadline; one that keeps the rate is read however long it takes" {
+    var f: Fixture = .{};
+    try f.start(.{});
+    defer f.stop();
+    for ([_]bool{ true, false }) |trickles| {
+        var c = try Client.open(f.srv);
+        c.timeouts.body_ms = 200;
+        c.timeouts.body_rate = 1000; // a byte a millisecond
+        const body = "{\"prompt\": \"" ++ @as([2000]u8, @splat('h')) ++ "\"}";
+        var head: [128]u8 = undefined;
+        const began = std.Io.Clock.awake.now(std.testing.io).toNanoseconds();
+        try c.start(try std.fmt.bufPrint(&head, "POST /tokenize HTTP/1.1\r\nContent-Length: {d}\r\n\r\n", .{body.len}));
+        const step: usize = if (trickles) 1 else body.len / 20 + 1;
+        var sent: usize = 0;
+        for (0..40) |_| { // a piece each 20 ms: 50 bytes a second, or 5,000 (all of it in 400 ms, past body_ms)
+            const n = @min(step, body.len - sent);
+            if (n > 0 and std.c.write(c.fd, body[sent..].ptr, n) <= 0) break;
+            sent += n;
+            pause(20);
+        }
+        try std.testing.expectEqual(@as(u16, if (trickles) 400 else 200), try c.end());
+        const took = @divTrunc(std.Io.Clock.awake.now(std.testing.io).toNanoseconds() - began, std.time.ns_per_ms);
+        try std.testing.expect(took < 5000); // read_ms alone would never end the first: a byte always comes in time
+    }
+}
+
+test "the bodies on their way in hold a bounded memory, and small ones always have room" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = .{};
+    try f.start(.{});
+    defer f.stop();
+    f.srv.uploads.max = 1 << 20;
+    const big = try std.mem.concat(a, u8, &.{ "{\"prompt\": \"", try a.dupe(u8, &@as([1 << 20]u8, @splat('h'))), "\"}" });
+    f.srv.uploads.held.store(1 << 20, .release); // other clients' bodies
+    var refused = try Client.open(f.srv);
+    try refused.start(try std.fmt.allocPrint(a, "POST /tokenize HTTP/1.1\r\nContent-Length: {d}\r\n\r\n", .{big.len}));
+    const first = std.c.write(refused.fd, big.ptr, 1 << 18);
+    try std.testing.expect(first > 0);
+    if (first < 1 << 18) _ = std.c.write(refused.fd, big.ptr, (1 << 18) - @as(usize, @intCast(first)));
+    try std.testing.expectEqual(@as(u16, 429), try refused.end());
+    var small = try Client.open(f.srv);
+    try small.start("POST /tokenize HTTP/1.1\r\nContent-Length: 15\r\n\r\n{\"prompt\":\"hi\"}");
+    try std.testing.expectEqual(@as(u16, 200), try small.end());
+    try std.testing.expectEqual(@as(u64, 1 << 20), f.srv.uploads.held.load(.acquire)); // its own share given back
+}

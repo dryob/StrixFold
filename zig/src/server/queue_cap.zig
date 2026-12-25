@@ -74,6 +74,14 @@ pub const Gate = struct {
         return true;
     }
 
+    /// Whether ``enter`` would refuse now (counted as its refusal): a full queue answers before it reads a body.
+    pub fn full(g: *Gate) bool {
+        const w = g.limits.waiting orelse return false;
+        if (g.count.load(.acquire) < g.lanes +| w) return false;
+        g.note(&g.refused_count, "in flight");
+        return true;
+    }
+
     /// Counts a refusal, logged at the 1st, 2nd, 4th, 8th... of its kind so a flood writes few lines.
     fn note(g: *Gate, counter: *std.atomic.Value(u64), what: []const u8) void {
         const n = counter.fetchAdd(1, .monotonic) + 1;

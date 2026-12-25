@@ -104,6 +104,8 @@ pub const Server = struct {
     preparing: std.atomic.Value(i64) = .init(0),
     /// Generation requests in flight and the bytes they hold, refused past the cap with 429 (queue_cap.zig).
     queue: queue_cap.Gate = .{},
+    /// The bodies being read, before their requests take a place in a queue.
+    uploads: http_conn.Uploads = .{},
     /// The routes that answer without the engine's lanes (tokenize, count_tokens, decisions): their bodies are held too.
     aside: queue_cap.Gate = .{ .limits = .{ .waiting = 64, .bytes = null } },
     /// Config.image_memo > 0 and an encoder that prepares from source (Vision.source_prepare); null: the payload path.
@@ -373,6 +375,7 @@ pub const Server = struct {
         var arena: std.heap.ArenaAllocator = .init(srv.gpa);
         defer arena.deinit();
         conn.arena = &arena;
+        conn.uploads = &srv.uploads;
         conn.retry_after_s = srv.queue.limits.retry_s;
         while (!stop.load(.acquire)) {
             // an idle kept-alive connection keeps its read buffer and up to idle_keep, not its last prompt

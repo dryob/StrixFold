@@ -81,18 +81,29 @@ const Gated = enum {
 /// The longest body a refused request has read and dropped before its 429.
 const drain_max = 1 << 20;
 
-/// A route that reads a body, behind its queue cap: its place is held to the end of its reply; when full, 429 at the head.
+/// A route that reads a body, behind its queue cap: 429 at the head when full, else the body is read, and only then does
+/// the request take a place, which it holds to the end of its reply: a slow or stalled upload holds none.
 fn gated(srv: *Server, conn: *Conn, a: Allocator, which: Gated) void {
     var ticket: queue_cap.Ticket = undefined;
     const gate = switch (which) {
         .chat, .completions, .messages, .responses => &srv.queue,
         .count_tokens, .tokenize, .detokenize, .decisions => &srv.aside,
     };
-    if (!gate.enter(&ticket, conn.arena)) {
-        const length = if (conn.header("Content-Length")) |v| std.fmt.parseInt(u64, std.mem.trim(u8, v, " "), 10) catch null else null;
-        // drained, not closed: a close over unread bytes resets the connection and the client may lose the 429
-        if (length != null and length.? <= drain_max and conn.header("Transfer-Encoding") == null) discardBody(conn, a) else conn.close = true;
-        const message = json.quote(a, queue_cap.fullMessage(a, gate) catch return, .{}) catch return;
+    const full = gate.full();
+    if (!full) conn.body = http_body.read(conn, a, http_body.limit) catch {
+        conn.uploaded();
+        conn.close = true;
+        return;
+    };
+    const entered = !full and !conn.crowded and gate.enter(&ticket, conn.arena);
+    conn.uploaded();
+    if (!entered) {
+        if (full) { // (else the body is read already, or was refused for room and the connection closes)
+            const length = if (conn.header("Content-Length")) |v| std.fmt.parseInt(u64, std.mem.trim(u8, v, " "), 10) catch null else null;
+            // drained, not closed: a close over unread bytes resets the connection and the client may lose the 429
+            if (length != null and length.? <= drain_max and conn.header("Transfer-Encoding") == null) discardBody(conn, a) else conn.close = true;
+        }
+        const message = json.quote(a, if (conn.crowded) "the server is receiving too many large requests at once; retry shortly" else queue_cap.fullMessage(a, gate) catch return, .{}) catch return;
         const body = if (which == .messages or which == .count_tokens)
             std.fmt.allocPrint(a, "{{\"type\": \"error\", \"error\": {{\"type\": \"rate_limit_error\", \"message\": {s}}}}}", .{message}) catch return
         else
