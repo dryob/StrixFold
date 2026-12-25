@@ -393,15 +393,17 @@ const Compiler = struct {
         try required.appendNTimes(c.a, false, names.items.len);
         if (o.get("required")) |r| {
             if (r != .array) return c.fail("required must be a list of property names", .{});
+            var index: std.StringHashMapUnmanaged(usize) = .empty;
+            for (names.items, 0..) |name, i| try index.put(c.a, name, i);
             for (r.array.items) |x| {
                 if (x != .string) return c.fail("required must be a list of property names", .{});
-                const at = for (names.items, 0..) |n, i| {
-                    if (std.mem.eql(u8, n, x.string)) break i;
-                } else blk: {
+                const at = index.get(x.string) orelse blk: {
+                    if (names.items.len >= 255) return c.fail("objects with more than 255 properties are not supported", .{});
                     // required without a schema: any value, after the declared ones
                     try names.append(c.a, x.string);
                     try values.append(c.a, any_value);
                     try required.append(c.a, false);
+                    try index.put(c.a, x.string, names.items.len - 1);
                     break :blk names.items.len - 1;
                 };
                 required.items[at] = true;
@@ -765,6 +767,21 @@ test "a tool parameter whose schema only refers to itself is refused, not follow
     const tree = try std.mem.concat(gpa, u8, &.{ tool, "{\"type\": \"object\", \"properties\": {\"next\": {\"anyOf\": [{\"$ref\": \"#/properties/a\"}, {\"type\": \"null\"}]}}}}}}}]" });
     defer gpa.free(tree);
     try std.testing.expectEqual(@as(?[]const u8, null), try check(gpa, .{ .kind = .calls, .text = tree }, &diag));
+}
+
+test "names only `required` lists are declared once each, and no more than 255 in all" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diag = .{};
+    for ([_]usize{ 254, 255, 40_000 }) |n| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, "{\"type\": \"object\", \"properties\": {\"p0\": {}}, \"required\": [\"p0\"");
+        for (0..n) |i| try text.print(a, ", \"p{d}\", \"p{d}\"", .{ i + 1, i + 1 });
+        try text.appendSlice(a, "]}");
+        try std.testing.expectEqual(n == 254, (try check(a, .{ .kind = .json_schema, .text = text.items }, &diag)) == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "255") != null);
 }
 
 test "a small schema cannot compile to gigabytes" {
