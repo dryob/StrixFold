@@ -33,8 +33,20 @@ pub fn append(a: Allocator, path: []const u8, body: Value) void {
     if (body.strField("priority")) |p| if (std.mem.eql(u8, p, "background")) return;
     const line = json.stringify(a, redact(a, body) catch return, .{}) catch return;
     const pathz = a.dupeSentinel(u8, path, 0) catch return;
-    const fd = std.posix.openatZ(std.posix.AT.FDCWD, pathz, .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true }, 0o644) catch return;
+    const fd = std.posix.openatZ(std.posix.AT.FDCWD, pathz, .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true }, 0o600) catch return;
     defer _ = std.posix.system.close(fd);
     const framed = std.mem.concat(a, u8, &.{ line, "\n" }) catch return;
     _ = std.posix.system.write(fd, framed.ptr, framed.len);
+}
+
+test "a new request log is its owner's alone: it holds whole prompts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/requests.jsonl", .{tmp.sub_path});
+    append(a, path, .{ .string = "hi" });
+    const st = try tmp.dir.statFile(std.testing.io, "requests.jsonl", .{});
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode())) & 0o777);
 }
