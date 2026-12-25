@@ -125,6 +125,7 @@ const Compiler = struct {
     diag: *Diag,
     depth: u32 = 0,
     dfa_states: usize = 0,
+    work: usize = regex.max_work,
     mode_visits: u32 = 0,
     mode_depth: u32 = 0,
 
@@ -148,7 +149,14 @@ const Compiler = struct {
     fn put(c: *Compiler, b: *trie.Builder, bytes: []const u8, v: i32) Error!void {
         if (c.flat.nodes.items.len + b.kids.items.len + bytes.len > max_trie_nodes)
             return c.fail("the names and values of this schema or these tools are too large to compile together", .{});
+        try c.spend(bytes.len);
         try b.add(c.a, bytes, v);
+    }
+
+    /// Counts `n` steps against the work all of a request's schemas and patterns share.
+    fn spend(c: *Compiler, n: usize) Error!void {
+        if (n > c.work) return c.fail("this schema or these tools take too much work to compile", .{});
+        c.work -= n;
     }
 
     fn builtins(c: *Compiler) Error!void {
@@ -303,7 +311,7 @@ const Compiler = struct {
 
     /// A regex's DFA, while the program's DFAs together stay within max_dfa_states.
     fn dfaOf(c: *Compiler, src: []const u8, mode: regex.Mode) Error!regex.Dfa {
-        const d = try regex.compile(c.a, src, mode, c.diag);
+        const d = try regex.compileWithin(c.a, src, mode, c.diag, &c.work);
         c.dfa_states += d.accept.len;
         if (c.dfa_states > max_dfa_states) return c.fail("the patterns together are too complex (over {d} DFA states)", .{max_dfa_states});
         return d;

@@ -43,6 +43,9 @@ pub const Mode = enum { full, search };
 const max_nfa = 40_000;
 const max_dfa = 4096;
 const max_count = 1000;
+const max_source = 1 << 18;
+/// Automaton states and edges one request's patterns may read while they compile: a state count alone does not bound it.
+pub const max_work = 1 << 28;
 /// Groups inside groups, and repeats stacked on one atom: the parser and the NFA builder recurse on both.
 const max_groups = 200;
 const max_stacked = 16;
@@ -497,6 +500,16 @@ const Nfa = struct {
 
 /// `src` compiled for `mode` into `a` (the caller's arena: nothing is freed on its own).
 pub fn compile(a: Allocator, src: []const u8, mode: Mode, diag: *Diag) Error!Dfa {
+    var work: usize = max_work;
+    return compileWithin(a, src, mode, diag, &work);
+}
+
+/// `compile` with at most `work` left to spend, which it lowers.
+pub fn compileWithin(a: Allocator, src: []const u8, mode: Mode, diag: *Diag, work: *usize) Error!Dfa {
+    if (src.len > max_source) {
+        diag.set("regex is too long (over {d} bytes)", .{max_source});
+        return error.Unsupported;
+    }
     var body = src;
     var anchored_start = mode == .full;
     var anchored_end = mode == .full;
@@ -523,10 +536,19 @@ pub fn compile(a: Allocator, src: []const u8, mode: Mode, diag: *Diag) Error!Dfa
     if (!anchored_end) ast = try p.node(.{ .cat = try a.dupe(*const Ast, &.{ ast, anything }) });
 
     var n: Nfa = .{ .a = a, .diag = diag };
-    return determinize(a, &n, try n.build(ast), diag);
+    return determinize(a, &n, try n.build(ast), diag, work);
 }
 
-fn determinize(a: Allocator, n: *const Nfa, frag: Nfa.Frag, diag: *Diag) Error!Dfa {
+fn spend(work: *usize, n: usize, diag: *Diag) Error!void {
+    if (n > work.*) {
+        work.* = 0;
+        diag.set("regex takes too much work to compile", .{});
+        return error.Unsupported;
+    }
+    work.* -= n;
+}
+
+fn determinize(a: Allocator, n: *const Nfa, frag: Nfa.Frag, diag: *Diag, work: *usize) Error!Dfa {
     // byte classes: bytes no edge tells apart share a class
     var cut: [257]bool = @splat(false);
     cut[0] = true;
@@ -560,12 +582,18 @@ fn determinize(a: Allocator, n: *const Nfa, frag: Nfa.Frag, diag: *Diag) Error!D
         for (0..ncls) |c| {
             moved.clearRetainingCapacity();
             const b = reps[c];
-            for (sets.items[at]) |s| for (n.edges.items[s].items) |e| if (e.lo <= b and b <= e.hi) try moved.append(a, e.to);
+            var read = sets.items[at].len;
+            for (sets.items[at]) |s| {
+                read += n.edges.items[s].items.len;
+                for (n.edges.items[s].items) |e| if (e.lo <= b and b <= e.hi) try moved.append(a, e.to);
+            }
+            try spend(work, read, diag);
             if (moved.items.len == 0) {
                 try next.append(a, dead);
                 continue;
             }
             try n.closure(a, moved.items, &scratch, seen);
+            try spend(work, 8 * scratch.items.len, diag); // reached, sorted and hashed
             const id = try intern(a, &sets, &index, &accept, scratch.items, frag.end);
             if (sets.items.len > max_dfa) {
                 diag.set("regex is too complex (over {d} DFA states)", .{max_dfa});
@@ -575,18 +603,7 @@ fn determinize(a: Allocator, n: *const Nfa, frag: Nfa.Frag, diag: *Diag) Error!D
         }
     }
     // keep only states that still reach a match
-    const count = sets.items.len;
-    const live = try a.alloc(bool, count);
-    for (live, accept.items) |*l, acc| l.* = acc;
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (0..count) |s| if (!live[s]) for (next.items[s * ncls ..][0..ncls]) |t| if (t != dead and live[t]) {
-            live[s] = true;
-            changed = true;
-            break;
-        };
-    }
+    const live = try liveStates(a, next.items, accept.items, ncls);
     if (!live[0]) {
         diag.set("regex matches nothing", .{});
         return error.Unsupported;
@@ -595,6 +612,30 @@ fn determinize(a: Allocator, n: *const Nfa, frag: Nfa.Frag, diag: *Diag) Error!D
         t.* = dead;
     };
     return .{ .classes = classes, .ncls = ncls, .next = next.items, .accept = accept.items, .start = 0 };
+}
+
+/// Which states reach an accepting one: a walk back over the transitions, each read once.
+fn liveStates(a: Allocator, next: []const u32, accept: []const bool, ncls: usize) Error![]bool {
+    const first = try a.alloc(u32, accept.len + 1); // state t's callers at from[first[t]..first[t + 1]]
+    @memset(first, 0);
+    for (next) |t| if (t != dead) {
+        first[t + 1] += 1;
+    };
+    for (1..first.len) |i| first[i] += first[i - 1];
+    const from = try a.alloc(u32, first[accept.len]);
+    const fill = try a.dupe(u32, first[0..accept.len]);
+    for (next, 0..) |t, i| if (t != dead) {
+        from[fill[t]] = @intCast(i / ncls);
+        fill[t] += 1;
+    };
+    const live = try a.dupe(bool, accept);
+    var todo: std.ArrayList(u32) = .empty;
+    for (accept, 0..) |acc, s| if (acc) try todo.append(a, @intCast(s));
+    while (todo.pop()) |t| for (from[first[t]..first[t + 1]]) |s| if (!live[s]) {
+        live[s] = true;
+        try todo.append(a, s);
+    };
+    return live;
 }
 
 fn intern(a: Allocator, sets: *std.ArrayList([]const u32), index: *std.StringHashMapUnmanaged(u32), accept: *std.ArrayList(bool), set: []const u32, final: u32) Error!u32 {
@@ -682,13 +723,31 @@ test "deep groups and stacked repeats are refused before they can exhaust the st
     const right: [max_groups]u8 = @splat(')');
     const deep = try std.mem.concat(a, u8, &.{ &left, "a", &right });
     try std.testing.expect(matches(&try compile(a, deep, .full, &diag), "a"));
-    const open = try a.alloc(u8, 1 << 20);
+    const open = try a.alloc(u8, 1 << 17);
     @memset(open, '(');
     try std.testing.expectError(error.Unsupported, compile(a, open, .full, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.text(), "groups") != null);
     const once: [9000][3]u8 = @splat("{1}".*);
     try std.testing.expectError(error.Unsupported, compile(a, try std.mem.concat(a, u8, &.{ "a", std.mem.sliceAsBytes(&once) }), .full, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.text(), "repeats") != null);
+}
+
+test "the work of a compile is bounded, not only its states" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diag = .{};
+    var src: std.ArrayList(u8) = .empty;
+    try src.append(a, '(');
+    for ('a'..'z' + 1) |c| try src.appendSlice(a, &.{ @intCast(c), '?' });
+    try src.appendSlice(a, "){150}");
+    var work: usize = 1 << 22; // (all of max_work is seconds in a debug build)
+    try std.testing.expectError(error.Unsupported, compileWithin(a, src.items, .full, &diag, &work));
+    try std.testing.expect(work == 0 and std.mem.indexOf(u8, diag.text(), "too much work") != null);
+    // long but plain patterns stay far inside it, and one budget serves several
+    work = max_work;
+    for ([_][]const u8{ "[a-z]{1000}", "[a-z]{0,1000}", "(foo|bar|baz){1,200}", "[A-Za-z0-9+/]{4,800}={0,2}" }) |plain| _ = try compileWithin(a, plain, .full, &diag, &work);
+    try std.testing.expect(work > max_work / 10 * 9);
 }
 
 test "outside the subset is refused with a message" {
