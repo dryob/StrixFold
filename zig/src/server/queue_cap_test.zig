@@ -418,11 +418,23 @@ const Client = struct {
     srv: *server.Server,
     timeouts: @FieldType(Conn, "timeouts") = .{ .idle_ms = 5000, .read_ms = 5000, .write_ms = 5000 },
     thread: std.Thread = undefined,
-    code: u32 = 0,
 
     fn start(c: *Client, head: []const u8) !void {
         if (std.c.write(c.fd, head.ptr, head.len) != head.len) return error.Closed;
         c.thread = try std.Thread.spawn(.{}, serve, .{c});
+    }
+
+    /// The status of a whole request whose body may be longer than a socket pair holds: it is read as it is written.
+    fn send(srv: *server.Server, a: std.mem.Allocator, path: []const u8, body: []const u8) !u16 {
+        var c = try open(srv);
+        try c.start(try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nContent-Length: {d}\r\n\r\n", .{ path, body.len }));
+        var sent: usize = 0;
+        while (sent < body.len) {
+            const n = std.c.write(c.fd, body[sent..].ptr, body.len - sent);
+            if (n <= 0) break;
+            sent += @intCast(n);
+        }
+        return c.end();
     }
 
     fn open(srv: *server.Server) !Client {
@@ -432,6 +444,7 @@ const Client = struct {
     }
 
     fn serve(c: *Client) void {
+        defer _ = std.c.shutdown(c.far, std.posix.SHUT.WR);
         var conn = Conn.init(std.testing.allocator, c.far, "test") catch return;
         defer conn.deinit();
         conn.timeouts = c.timeouts;
@@ -441,17 +454,24 @@ const Client = struct {
         conn.arena = &arena;
         if ((conn.readRequest(arena.allocator(), false) catch return) != .ready) return;
         routes.dispatch(c.srv, &conn, arena.allocator());
-        _ = std.c.shutdown(c.far, std.posix.SHUT.WR);
     }
 
-    /// The reply's status, once the thread has ended.
+    /// The reply's status. The whole reply is read before the join: macOS holds 8 KB of it, and the thread waits to write.
     fn end(c: *Client) !u16 {
-        c.thread.join();
         defer _ = std.c.close(c.fd);
         defer _ = std.c.close(c.far);
-        var tmp: [64]u8 = undefined;
-        const n = std.posix.read(c.fd, &tmp) catch 0;
-        return std.fmt.parseInt(u16, code(tmp[0..n]), 10) catch 0;
+        defer c.thread.join();
+        var first: [16]u8 = undefined;
+        var have: usize = 0;
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            const n = std.posix.read(c.fd, &tmp) catch 0;
+            if (n == 0) break;
+            const keep = @min(n, first.len - have);
+            @memcpy(first[have..][0..keep], tmp[0..keep]);
+            have += keep;
+        }
+        return std.fmt.parseInt(u16, code(first[0..have]), 10) catch 0;
     }
 };
 
@@ -539,9 +559,8 @@ test "a parsed body counts against its queue's byte cap, on the routes beside th
         defer other.leave();
         const paths: []const []const u8 = if (g == &f.srv.aside) &.{ "/tokenize", "/v1/messages/count_tokens", "/v1/decisions" } else &.{ "/v1/completions", "/v1/messages", "/v1/responses" };
         for (paths) |path| {
-            try std.testing.expectEqualStrings("429", code(try post(a, f.srv, path, many, false)));
-            const small = code(try post(a, f.srv, path, "{\"prompt\": \"hi\"}", false));
-            try std.testing.expect(!std.mem.eql(u8, small, "429"));
+            try std.testing.expectEqual(@as(u16, 429), try Client.send(f.srv, a, path, many));
+            try std.testing.expect(try Client.send(f.srv, a, path, "{\"prompt\": \"hi\"}") != 429);
         }
         try std.testing.expectEqual(@as(u32, 1), g.count.load(.acquire));
         try std.testing.expectEqual(@as(u64, 0), g.bytes.load(.acquire));
