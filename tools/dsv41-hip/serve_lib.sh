@@ -21,7 +21,7 @@ serve_load() {
   PROMPT_DISK_GIB=${PROMPT_DISK_GIB:-0}
   [ -n "${PROMPT_DISK_DIR:-}" ] && eval "PROMPT_DISK_DIR=\"$PROMPT_DISK_DIR\""
   # the image settings serve.conf describes and TEST_FAULT (TF_DS_TEST_FAULT, recovery tests); empty when not set
-  VISION_DIR=${VISION_DIR:-} VISION_BIAS_SHA256=${VISION_BIAS_SHA256:-} TEST_FAULT=${TEST_FAULT:-} MAX_IMAGES=${MAX_IMAGES:-}
+  VISION_DIR=${VISION_DIR:-} VISION_BIAS_SHA256=${VISION_BIAS_SHA256:-} VISION_SUMS_SHA256=${VISION_SUMS_SHA256:-} TEST_FAULT=${TEST_FAULT:-} MAX_IMAGES=${MAX_IMAGES:-}
   [ -z "$MAX_IMAGES" ] || [[ $MAX_IMAGES =~ ^[1-9][0-9]*$ ]] || die "MAX_IMAGES must be an image count from 1 (empty: the server's 32), not $MAX_IMAGES"
   MAX_IMAGE_TOKENS=${MAX_IMAGE_TOKENS:-}
   [ -z "$MAX_IMAGE_TOKENS" ] ||
@@ -141,7 +141,10 @@ serve_check() {
     if [ "$RANK" = 0 ]; then
       [ -n "$VISION_DIR" ] && [ -f "$VISION_DIR/SHA256SUMS" ] || die "rank 0: MODALITIES=text_image needs VISION_DIR, the tower's sidecar with its SHA256SUMS (tools/dsv41-zig/kit/make_vision_sidecar.py); now '$VISION_DIR'"
       (cd "$VISION_DIR" && sha256sum --quiet -c SHA256SUMS) >&2 || die "rank 0: the vision sidecar $VISION_DIR does not match its SHA256SUMS"
+      sum=$(sha256sum "$VISION_DIR/SHA256SUMS" | cut -d' ' -f1)
+      [ "$sum" = "$VISION_SUMS_SHA256" ] || die "rank 0: $VISION_DIR/SHA256SUMS is $sum, the config pins VISION_SUMS_SHA256='$VISION_SUMS_SHA256'"
     fi
+    [[ $VISION_SUMS_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "rank $RANK: MODALITIES=text_image needs VISION_SUMS_SHA256 (the sha256 of the tower sidecar's SHA256SUMS)"
   fi
   if [ -n "$EDIT" ]; then
     [ -f "$EDIT" ] || die "rank $RANK: missing the edit $EDIT (tools/dsv41-hip/make_edit.py)"
@@ -304,6 +307,8 @@ serve_env() {
   [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && [ -n "$MAX_IMAGE_TOKENS" ] && SERVE_ENV+=(TF_DS_IMAGE_TOKENS="$MAX_IMAGE_TOKENS")
   [ -n "$TEST_FAULT" ] && SERVE_ENV+=(TF_DS_TEST_FAULT="$TEST_FAULT")
   [ -n "$EDIT" ] && SERVE_ENV+=(TF_DS_EDIT="$EDIT")
+  # the vision files in the plan text (both ranks, so their sf-disk namespaces move together): bias and tower sidecar
+  [ "$MODALITIES" = text_image ] && SERVE_ENV+=(TF_DS_VISION_ID="${VISION_BIAS_SHA256:0:16}-${VISION_SUMS_SHA256:0:16}")
   # the launch's identity in the peers' handshake (U46): the deployed commit, the bundle's and serve.conf's hashes
   local commit
   commit=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"])' "$DEPLOY_DIR/DEPLOY.json")
