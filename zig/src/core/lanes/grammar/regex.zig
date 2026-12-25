@@ -46,6 +46,9 @@ const max_count = 1000;
 const max_source = 1 << 18;
 /// Automaton states and edges one request's patterns may read while they compile: a state count does not bound that.
 pub const max_work = 1 << 28;
+/// Steps of that budget a state and an edge of the NFA count for: about the bytes they take.
+const state_work = 128;
+const edge_work = 32;
 /// Groups inside groups, and repeats stacked on one atom: the parser and the NFA builder recurse on both.
 const max_groups = 200;
 const max_stacked = 16;
@@ -354,6 +357,7 @@ const Nfa = struct {
     eps: std.ArrayList(std.ArrayList(u32)) = .empty,
     edges: std.ArrayList(std.ArrayList(Range)) = .empty,
     diag: *Diag,
+    work: *usize,
 
     const Frag = struct { start: u32, end: u32 };
 
@@ -362,16 +366,19 @@ const Nfa = struct {
             n.diag.set("regex is too large (over {d} automaton states)", .{max_nfa});
             return error.Unsupported;
         }
+        try spend(n.work, state_work, n.diag); // built, whether or not a text can reach it
         try n.eps.append(n.a, .empty);
         try n.edges.append(n.a, .empty);
         return @intCast(n.eps.items.len - 1);
     }
 
     fn link(n: *Nfa, from: u32, to: u32) Error!void {
+        try spend(n.work, edge_work, n.diag);
         try n.eps.items[from].append(n.a, to);
     }
 
     fn edge(n: *Nfa, from: u32, lo: u8, hi: u8, to: u32) Error!void {
+        try spend(n.work, edge_work, n.diag);
         try n.edges.items[from].append(n.a, .{ .lo = lo, .hi = hi, .to = to });
     }
 
@@ -498,18 +505,21 @@ const Nfa = struct {
     }
 };
 
-/// `src` compiled for `mode` into `a` (the caller's arena: nothing is freed on its own).
+/// `src` compiled for `mode` into `a` (the caller's arena).
 pub fn compile(a: Allocator, src: []const u8, mode: Mode, diag: *Diag) Error!Dfa {
     var work: usize = max_work;
-    return compileWithin(a, src, mode, diag, &work);
+    return compileWithin(a, a, src, mode, diag, &work);
 }
 
-/// `compile` with at most `work` left to spend, which it lowers.
-pub fn compileWithin(a: Allocator, src: []const u8, mode: Mode, diag: *Diag, work: *usize) Error!Dfa {
+/// `compile` with at most `work` left to spend, which it lowers; its scratch comes from `backing` and goes back there.
+pub fn compileWithin(keep: Allocator, backing: Allocator, src: []const u8, mode: Mode, diag: *Diag, work: *usize) Error!Dfa {
     if (src.len > max_source) {
         diag.set("regex is too long (over {d} bytes)", .{max_source});
         return error.Unsupported;
     }
+    var scratch: std.heap.ArenaAllocator = .init(backing);
+    defer scratch.deinit();
+    const a = scratch.allocator();
     var body = src;
     var anchored_start = mode == .full;
     var anchored_end = mode == .full;
@@ -535,8 +545,11 @@ pub fn compileWithin(a: Allocator, src: []const u8, mode: Mode, diag: *Diag, wor
     if (!anchored_start) ast = try p.node(.{ .cat = try a.dupe(*const Ast, &.{ anything, ast }) });
     if (!anchored_end) ast = try p.node(.{ .cat = try a.dupe(*const Ast, &.{ ast, anything }) });
 
-    var n: Nfa = .{ .a = a, .diag = diag };
-    return determinize(a, &n, try n.build(ast), diag, work);
+    var n: Nfa = .{ .a = a, .diag = diag, .work = work };
+    var d = try determinize(a, &n, try n.build(ast), diag, work);
+    d.next = try keep.dupe(u32, d.next);
+    d.accept = try keep.dupe(bool, d.accept);
+    return d;
 }
 
 fn spend(work: *usize, n: usize, diag: *Diag) Error!void {
@@ -742,11 +755,11 @@ test "the work of a compile is bounded, not only its states" {
     for ('a'..'z' + 1) |c| try src.appendSlice(a, &.{ @intCast(c), '?' });
     try src.appendSlice(a, "){150}");
     var work: usize = 1 << 22; // (all of max_work is seconds in a debug build)
-    try std.testing.expectError(error.Unsupported, compileWithin(a, src.items, .full, &diag, &work));
+    try std.testing.expectError(error.Unsupported, compileWithin(a, a, src.items, .full, &diag, &work));
     try std.testing.expect(work == 0 and std.mem.indexOf(u8, diag.text(), "too much work") != null);
     // long but plain patterns stay far inside it, and one budget serves several
     work = max_work;
-    for ([_][]const u8{ "[a-z]{1000}", "[a-z]{0,1000}", "(foo|bar|baz){1,200}", "[A-Za-z0-9+/]{4,800}={0,2}" }) |plain| _ = try compileWithin(a, plain, .full, &diag, &work);
+    for ([_][]const u8{ "[a-z]{1000}", "[a-z]{0,1000}", "(foo|bar|baz){1,200}", "[A-Za-z0-9+/]{4,800}={0,2}" }) |plain| _ = try compileWithin(a, a, plain, .full, &diag, &work);
     try std.testing.expect(work > max_work / 10 * 9);
 }
 

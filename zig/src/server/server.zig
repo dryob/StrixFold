@@ -286,7 +286,7 @@ pub const Server = struct {
     /// A structure the engine's grammar compiler refuses, refused here before any header with the compiler's words.
     fn supported(cx: *Cx, s: api.Structure, field: []const u8) errors.Refused!void {
         var diag: api.grammar.Diag = .{};
-        if (try api.grammar.check(cx.a, s, &diag)) |why| return cx.fail(.request, "{s}: {s}", .{ field, why });
+        if (try api.grammar.check(std.heap.page_allocator, s, &diag)) |why| return cx.fail(.request, "{s}: {s}", .{ field, why });
     }
 
     const Form = struct { opener: []const u8, lead: ?[]const u8, tail: ?[]const u8 };

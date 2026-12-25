@@ -13,6 +13,7 @@
 const std = @import("std");
 const trie = @import("trie.zig");
 const regex = @import("regex.zig");
+const Bounded = @import("bounded.zig").Bounded;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 
@@ -90,6 +91,7 @@ pub const null_value: NodeId = 6;
 pub const raw_value: NodeId = 7;
 
 pub const Program = struct {
+    held: Bounded, // under the arena: what the program keeps
     arena: std.heap.ArenaAllocator,
     nodes: []const Node,
     unions: []const Union,
@@ -97,7 +99,13 @@ pub const Program = struct {
     dfas: []const regex.Dfa,
     root: NodeId,
 
+    fn freeTries(p: *Program) void {
+        p.held.allocator().free(p.tries.nodes);
+        p.held.allocator().free(p.tries.edges);
+    }
+
     pub fn deinit(p: *Program) void {
+        p.freeTries();
         var arena = p.arena;
         arena.deinit();
     }
@@ -109,12 +117,19 @@ pub const param_close = "</" ++ dsml ++ " parameter>";
 /// What one request's schemas and patterns may compile to together (n optional properties hold n tries of names).
 const max_trie_nodes = 1 << 21;
 const max_dfa_states = 1 << 17;
+/// What one compile may hold: the program it leaves, and its scratch, freed as it returns.
+pub const max_program = 64 << 20;
+pub const max_scratch = 96 << 20;
 /// Schemas `modes` may visit for one parameter, and how deep: it follows $ref, which may lead back to itself.
 const max_mode_visits = 4096;
 const max_mode_depth = 64;
+/// Steps of the work budget a node, or a visit to a schema, counts for: about the bytes it takes.
+const node_work = 256;
 
 const Compiler = struct {
-    a: Allocator,
+    a: Allocator, // scratch, freed when the compile ends
+    keep: Allocator, // the program's own
+    scratch: *Bounded,
     nodes: std.ArrayList(Node) = .empty,
     unions: std.ArrayList(Union) = .empty,
     flat: trie.Flat = .{},
@@ -133,23 +148,53 @@ const Compiler = struct {
         return error.Unsupported;
     }
 
+    /// Adds `n`, its lists copied into the program.
     fn add(c: *Compiler, n: Node) Error!NodeId {
-        try c.nodes.append(c.a, n);
+        try c.spend(node_work);
+        var own = n;
+        switch (own) {
+            .object => |*o| {
+                o.props = try c.keep.dupe(NodeId, o.props);
+                o.keys = try c.keep.dupe(u32, o.keys);
+                o.closable = try c.keep.dupe(bool, o.closable);
+            },
+            .array => |*x| x.prefix = try c.keep.dupe(NodeId, x.prefix),
+            .calls => |*x| x.params = try c.keep.dupe(NodeId, x.params),
+            .params => |*x| {
+                x.keys = try c.keep.dupe(u32, x.keys);
+                x.flags = try c.keep.dupe(u32, x.flags);
+                x.values = try c.keep.dupe(NodeId, x.values);
+                x.raw_enums = try c.keep.dupe(u32, x.raw_enums);
+            },
+            .any, .string, .number, .lits, .one_of, .regex, .raw, .pending => {},
+        }
+        try c.nodes.append(c.a, own);
         return @intCast(c.nodes.items.len - 1);
     }
 
     fn lits(c: *Compiler, items: []const []const u8) Error!u32 {
-        var b = try trie.Builder.init(c.a);
-        for (items, 0..) |it, i| try c.put(&b, it, @intCast(i));
-        return b.finish(c.a, &c.flat);
+        var tmp = c.scratchArena();
+        defer tmp.deinit();
+        var b = try trie.Builder.init(tmp.allocator());
+        for (items, 0..) |it, i| try c.put(tmp.allocator(), &b, it, @intCast(i));
+        return c.finish(&b);
+    }
+
+    /// For one trie's builder: a schema may hold hundreds, and only the flat form of each is kept.
+    fn scratchArena(c: *Compiler) std.heap.ArenaAllocator {
+        return .init(c.scratch.allocator());
+    }
+
+    fn finish(c: *Compiler, b: *trie.Builder) Error!u32 {
+        return b.finish(c.scratch.allocator(), &c.flat);
     }
 
     /// `bytes` ending in `v` into `b`, while the program's tries stay within max_trie_nodes.
-    fn put(c: *Compiler, b: *trie.Builder, bytes: []const u8, v: i32) Error!void {
+    fn put(c: *Compiler, a: Allocator, b: *trie.Builder, bytes: []const u8, v: i32) Error!void {
         if (c.flat.nodes.items.len + b.kids.items.len + bytes.len > max_trie_nodes)
             return c.fail("the names and values of this schema or these tools are too large to compile together", .{});
         try c.spend(bytes.len);
-        try b.add(c.a, bytes, v);
+        try b.add(a, bytes, v);
     }
 
     /// Counts `n` steps against the work all of a request's schemas and patterns share.
@@ -181,6 +226,7 @@ const Compiler = struct {
         c.depth += 1;
         defer c.depth -= 1;
         if (c.depth > 64) return c.fail("the JSON schema nests deeper than 64", .{});
+        try c.spend(node_work);
         switch (v) {
             .bool => |b| return if (b) any_value else c.fail("a false schema admits no value", .{}),
             .object => {},
@@ -310,7 +356,7 @@ const Compiler = struct {
 
     /// A regex's DFA, while the program's DFAs together stay within max_dfa_states.
     fn dfaOf(c: *Compiler, src: []const u8, mode: regex.Mode) Error!regex.Dfa {
-        const d = try regex.compileWithin(c.a, src, mode, c.diag, &c.work);
+        const d = try regex.compileWithin(c.keep, c.scratch.allocator(), src, mode, c.diag, &c.work);
         c.dfa_states += d.accept.len;
         if (c.dfa_states > max_dfa_states) return c.fail("the patterns together are too complex (over {d} DFA states)", .{max_dfa_states});
         return d;
@@ -425,6 +471,8 @@ const Compiler = struct {
         const n = names.items.len;
         const keys = try c.a.alloc(u32, n + 1);
         const closable = try c.a.alloc(bool, n + 1);
+        const literals = try c.a.alloc([]const u8, n);
+        for (literals, names.items) |*l, name| l.* = try c.json(.{ .string = name });
         for (0..n + 1) |pos| {
             closable[pos] = for (required.items[pos..]) |r| {
                 if (r) break false;
@@ -433,12 +481,14 @@ const Compiler = struct {
                 keys[pos] = trie.none;
                 continue;
             }
-            var b = try trie.Builder.init(c.a);
+            var tmp = c.scratchArena();
+            defer tmp.deinit();
+            var b = try trie.Builder.init(tmp.allocator());
             for (pos..n) |i| {
-                try c.put(&b, try c.json(.{ .string = names.items[i] }), @intCast(i));
+                try c.put(tmp.allocator(), &b, literals[i], @intCast(i));
                 if (required.items[i]) break;
             }
-            keys[pos] = try b.finish(c.a, &c.flat);
+            keys[pos] = try c.finish(&b);
         }
         return c.add(.{ .object = .{ .props = values.items, .keys = keys, .closable = closable, .extra = null, .min = min, .max = max } });
     }
@@ -446,7 +496,7 @@ const Compiler = struct {
     fn unionOf(c: *Compiler, alts: []const NodeId) Error!NodeId {
         for (alts) |x| if (x == any_value) return any_value;
         if (alts.len == 1) return alts[0];
-        try c.unions.append(c.a, .{ .alts = try c.a.dupe(NodeId, alts) });
+        try c.unions.append(c.a, .{ .alts = try c.keep.dupe(NodeId, alts) });
         return c.add(.{ .one_of = @intCast(c.unions.items.len - 1) });
     }
 
@@ -465,6 +515,12 @@ const Compiler = struct {
             at = switch (at) {
                 .object => |o| o.get(part) orelse return c.fail("$ref '{s}' names nothing in the schema", .{path}),
                 .array => |arr| blk: {
+                    // digits without a leading zero (RFC 6901): one place has one name
+                    const plain = part.len == 1 or (part.len > 1 and part[0] != '0');
+                    const digits = plain and for (part) |b| {
+                        if (!std.ascii.isDigit(b)) break false;
+                    } else true;
+                    if (!digits) return c.fail("$ref '{s}' names nothing in the schema", .{path});
                     const i = std.fmt.parseInt(usize, part, 10) catch return c.fail("$ref '{s}' names nothing in the schema", .{path});
                     if (i >= arr.items.len) return c.fail("$ref '{s}' names nothing in the schema", .{path});
                     break :blk arr.items[i];
@@ -558,11 +614,11 @@ const Compiler = struct {
         var head = try trie.Builder.init(c.a);
         var next = try trie.Builder.init(c.a);
         for (names.items, 0..) |n, i| {
-            try c.put(&head, try std.mem.concat(c.a, u8, &.{ open, invoke, n, "\">\n" }), @intCast(i));
-            if (parallel) try c.put(&next, try std.mem.concat(c.a, u8, &.{ "\n", invoke, n, "\">\n" }), @intCast(i));
+            try c.put(c.a, &head, try std.mem.concat(c.a, u8, &.{ open, invoke, n, "\">\n" }), @intCast(i));
+            if (parallel) try c.put(c.a, &next, try std.mem.concat(c.a, u8, &.{ "\n", invoke, n, "\">\n" }), @intCast(i));
         }
         try next.add(c.a, "\n</" ++ dsml ++ " calls>", end_mark);
-        return c.add(.{ .calls = .{ .head = try head.finish(c.a, &c.flat), .next = try next.finish(c.a, &c.flat), .params = params.items } });
+        return c.add(.{ .calls = .{ .head = try c.finish(&head), .next = try c.finish(&next), .params = params.items } });
     }
 
     /// How a parameter's value is written: string="true" (raw text), string="false" (JSON), or either.
@@ -631,11 +687,11 @@ const Compiler = struct {
             var later = try trie.Builder.init(c.a);
             try later.add(c.a, "\n" ++ p_open, free_mark);
             try later.add(c.a, end, end_mark);
-            const keys = try c.a.dupe(u32, &.{ try first.finish(c.a, &c.flat), try later.finish(c.a, &c.flat) });
+            const keys = try c.a.dupe(u32, &.{ try c.finish(&first), try c.finish(&later) });
             var tail = try trie.Builder.init(c.a);
             try tail.add(c.a, " string=\"true\">", 0);
             try tail.add(c.a, " string=\"false\">", 1);
-            return c.add(.{ .params = .{ .keys = keys, .flags = &.{}, .values = &.{}, .raw_enums = &.{}, .close = close, .free = true, .free_tail = try tail.finish(c.a, &c.flat) } });
+            return c.add(.{ .params = .{ .keys = keys, .flags = &.{}, .values = &.{}, .raw_enums = &.{}, .close = close, .free = true, .free_tail = try c.finish(&tail) } });
         }
         const po = props.?.object;
         const n = po.count();
@@ -655,28 +711,32 @@ const Compiler = struct {
             if (m.raw or m.raw_enum != null) try fb.add(c.a, "true\">", 0);
             if (m.json) try fb.add(c.a, "false\">", 1);
             if (fb.count == 0) try fb.add(c.a, "false\">", 1);
-            flags[i] = try fb.finish(c.a, &c.flat);
+            flags[i] = try c.finish(&fb);
             values[i] = if (m.json or fb.count == 0) try c.schema(v) else any_value;
             raw_enums[i] = trie.none;
             if (m.raw_enum) |items| {
-                var eb = try trie.Builder.init(c.a);
-                for (items) |it| try c.put(&eb, try std.mem.concat(c.a, u8, &.{ it.string, param_close }), 0);
-                raw_enums[i] = try eb.finish(c.a, &c.flat);
+                var tmp = c.scratchArena();
+                defer tmp.deinit();
+                var eb = try trie.Builder.init(tmp.allocator());
+                for (items) |it| try c.put(tmp.allocator(), &eb, try std.mem.concat(tmp.allocator(), u8, &.{ it.string, param_close }), 0);
+                raw_enums[i] = try c.finish(&eb);
             }
         }
         const keys = try c.a.alloc(u32, n + 1);
         for (0..n + 1) |pos| {
-            var b = try trie.Builder.init(c.a);
+            var tmp = c.scratchArena();
+            defer tmp.deinit();
+            var b = try trie.Builder.init(tmp.allocator());
             const lead: []const u8 = if (pos == 0) "" else "\n";
             for (pos..n) |i| {
-                try c.put(&b, try std.mem.concat(c.a, u8, &.{ lead, p_open, po.keys()[i], p_mid }), @intCast(i));
+                try c.put(tmp.allocator(), &b, try std.mem.concat(tmp.allocator(), u8, &.{ lead, p_open, po.keys()[i], p_mid }), @intCast(i));
                 if (required[i]) break;
             }
             const can_end = for (required[pos..]) |r| {
                 if (r) break false;
             } else true;
-            if (can_end) try b.add(c.a, end, end_mark);
-            keys[pos] = try b.finish(c.a, &c.flat);
+            if (can_end) try b.add(tmp.allocator(), end, end_mark);
+            keys[pos] = try c.finish(&b);
         }
         return c.add(.{ .params = .{ .keys = keys, .flags = flags, .values = values, .raw_enums = raw_enums, .close = close } });
     }
@@ -684,11 +744,32 @@ const Compiler = struct {
 
 /// The program for `s`, or error.Unsupported with `diag` saying why (a malformed or unsupported request).
 pub fn compile(gpa: Allocator, s: Structure, diag: *Diag) Error!*Program {
+    return compileWith(gpa, gpa, s, diag);
+}
+
+/// ``compile`` for a program in `gpa` that may be an arena: the scratch comes from `backing`, which takes it back.
+pub fn compileWith(gpa: Allocator, backing: Allocator, s: Structure, diag: *Diag) Error!*Program {
     const p = try gpa.create(Program);
     errdefer gpa.destroy(p);
-    p.arena = .init(gpa);
+    p.held = .{ .child = gpa, .max = max_program };
+    p.tries = .{};
+    p.arena = .init(p.held.allocator());
     errdefer p.arena.deinit();
-    var c: Compiler = .{ .a = p.arena.allocator(), .diag = diag };
+    var bound: Bounded = .{ .child = backing, .max = max_scratch };
+    var scratch: std.heap.ArenaAllocator = .init(bound.allocator());
+    defer scratch.deinit();
+    errdefer p.freeTries();
+    var c: Compiler = .{ .a = scratch.allocator(), .keep = p.arena.allocator(), .scratch = &bound, .diag = diag };
+    defer c.flat.nodes.deinit(bound.allocator());
+    defer c.flat.edges.deinit(bound.allocator());
+    compileInto(p, &c, s) catch |e| {
+        if (e == error.OutOfMemory and (bound.hit or p.held.hit)) return c.fail("the names, values and patterns are too large to compile together", .{});
+        return e;
+    };
+    return p;
+}
+
+fn compileInto(p: *Program, c: *Compiler, s: Structure) Error!void {
     try c.builtins();
     var root: NodeId = undefined;
     switch (s.kind) {
@@ -729,12 +810,12 @@ pub fn compile(gpa: Allocator, s: Structure, diag: *Diag) Error!*Program {
     }
     try c.tables();
     for (c.nodes.items) |n| if (n == .pending) return c.fail("a $ref cycle never reaches a value", .{});
-    p.nodes = c.nodes.items;
-    p.unions = c.unions.items;
-    p.tries = c.flat.tries();
-    p.dfas = c.dfas.items;
+    p.nodes = try c.keep.dupe(Node, c.nodes.items);
+    p.unions = try c.keep.dupe(Union, c.unions.items);
+    p.tries.nodes = try p.held.allocator().dupe(trie.Node, c.flat.nodes.items); // outside the arena, which grows by half
+    p.tries.edges = try p.held.allocator().dupe(trie.Edge, c.flat.edges.items);
+    p.dfas = try c.keep.dupe(regex.Dfa, c.dfas.items);
     p.root = root;
-    return p;
 }
 
 /// Why `s` cannot be served (a message in `diag`), or null when it compiles.

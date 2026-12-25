@@ -3,6 +3,7 @@
 //! their schema (or read as a DSML calls block).
 const std = @import("std");
 const program = @import("program.zig");
+const Bounded = @import("bounded.zig").Bounded;
 const machine = @import("machine.zig");
 const vocab_mod = @import("vocab.zig");
 const constraint = @import("constraint.zig");
@@ -378,4 +379,63 @@ test "thinking first: free until the after token; drafts outside the grammar are
     // the committed reply moves the grammar on; reset reads only the new tokens
     c.reset(&.{ 'h', 'm', after, '{' });
     try std.testing.expect(c.allows('}') and !c.allows('{'));
+}
+
+/// `n` copies of `item` between `head` and `tail`, a comma after each but the last; {d} in it is the copy's number.
+fn listed(a: std.mem.Allocator, head: []const u8, comptime item: []const u8, n: usize, tail: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, head);
+    for (0..n) |i| {
+        if (i > 0) try out.append(a, ',');
+        const at = comptime std.mem.indexOf(u8, item, "{d}");
+        if (at) |x| try out.print(a, "{s}{d}{s}", .{ item[0..x], i, item[x + 3 ..] }) else try out.appendSlice(a, item);
+    }
+    try out.appendSlice(a, tail);
+    return out.items;
+}
+
+test "whatever is asked, a compile holds bounded memory and gives its scratch back" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k60: [60]u8 = @splat('k');
+    const k480: [480]u8 = @splat('k');
+    const unread = "{\"pattern\": \"^(a|[^\\\\w\\\\W]([a-z]{1000}){12})$\"}";
+    const strings = try listed(a, "[", "{\"minLength\": 1}", 5000, "]");
+    const Case = struct { kind: @FieldType(Structure, "kind") = .json_schema, text: []const u8, ok: ?bool = null };
+    const cases = [_]Case{
+        .{ .text = person, .ok = true },
+        .{ .kind = .calls, .text = weather_tools, .ok = true },
+        .{ .text = try listed(a, "{\"properties\": {", "\"{d}" ++ k60 ++ "\": {}", 255, "}}"), .ok = true },
+        .{ .text = try listed(a, "{\"properties\": {", "\"{d}" ++ k480 ++ "\": {}", 255, "}}"), .ok = false },
+        .{ .text = try listed(a, "{\"enum\": [", "\"value {d}\"", 20_000, "]}"), .ok = true },
+        .{ .text = try listed(a, "{\"enum\": [", "\"{d}" ++ k60 ++ "\"", 60_000, "]}"), .ok = false },
+        .{ .text = try listed(a, "{\"prefixItems\": [", unread, 60, "]}") },
+        .{ .text = try listed(a, "{\"prefixItems\": [", "{\"pattern\": \"^[a-z]{900}x{d}$\"}", 100, "]}") },
+        .{ .text = try listed(a, try std.mem.concat(a, u8, &.{ "{\"$defs\": {\"a\": {\"prefixItems\": ", strings, "}}, \"prefixItems\": [" }), "{\"$ref\": \"#/$defs/a\"}", 2000, "]}"), .ok = true },
+        .{ .text = try std.mem.concat(a, u8, &.{ "{\"$defs\": {\"l\": [{\"prefixItems\": ", strings, "}]}, \"$ref\": \"#/$defs/l/0\"}" }), .ok = true },
+        .{ .text = try std.mem.concat(a, u8, &.{ "{\"$defs\": {\"l\": [{\"prefixItems\": ", strings, "}]}, \"$ref\": \"#/$defs/l/00\"}" }), .ok = false },
+        .{ .text = try listed(a, "{\"properties\": {", "\"p{d}\": {\"properties\": {\"a" ++ k60 ++ "\": {}, \"b\": {\"type\": [\"string\", \"null\"]}}}", 250, "}}"), .ok = true },
+        .{ .kind = .choice, .text = try listed(a, "[", "\"choice {d}\"", 30_000, "]") },
+        .{ .kind = .regex, .text = "(a?){1000}(b?){1000}(c?){1000}(d?){1000}(e?){1000}" },
+    };
+    for (cases, 0..) |k, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var keep: Bounded = .{ .child = gpa, .max = 1 << 40 };
+        var scratch: Bounded = .{ .child = gpa, .max = 1 << 40 };
+        var diag: program.Diag = .{};
+        const p: ?*program.Program = program.compileWith(keep.allocator(), scratch.allocator(), .{ .kind = k.kind, .text = k.text }, &diag) catch |e| blk: {
+            try std.testing.expectEqual(error.Unsupported, e);
+            try std.testing.expect(diag.len > 0);
+            break :blk null;
+        };
+        if (k.ok) |ok| try std.testing.expectEqual(ok, p != null);
+        try std.testing.expect(scratch.most <= program.max_scratch and scratch.held == 0);
+        try std.testing.expect(keep.most <= program.max_program + @sizeOf(program.Program));
+        if (p) |x| {
+            x.deinit();
+            keep.allocator().destroy(x);
+        }
+        try std.testing.expectEqual(@as(usize, 0), keep.held);
+    }
 }
