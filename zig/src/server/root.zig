@@ -56,4 +56,5 @@ test {
     _ = @import("scratch_render_test.zig");
     _ = @import("queue_cap.zig");
     _ = @import("queue_cap_test.zig");
+    _ = @import("browser.zig");
 }

@@ -396,6 +396,7 @@ pub fn reason(code: u16) []const u8 {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         414 => "URI Too Long",
         429 => "Too Many Requests",

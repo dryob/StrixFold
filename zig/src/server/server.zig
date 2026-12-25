@@ -21,6 +21,7 @@ const messages_mod = @import("messages.zig");
 const log = @import("log.zig");
 const queue_cap = @import("queue_cap.zig");
 const image_memo = @import("image_memo.zig");
+const browser = @import("browser.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
@@ -96,6 +97,8 @@ pub const Server = struct {
     open_connections: std.atomic.Value(u32) = .init(0),
     connections_mutex: std.Io.Mutex = .init,
     connections: std.DoublyLinkedList = .{},
+    /// The port it listens on, for browser.zig.
+    port: u16 = 0,
     /// The idle keepalive on the engine's queue, armed by --keep-warm; null when off or not Metal.
     keepalive: ?*api.keepalive.Keepalive = null,
     preparing: std.atomic.Value(i64) = .init(0),
@@ -315,6 +318,7 @@ pub const Server = struct {
 
     /// Accepts connections until ``stop`` is set, each on its own thread.
     pub fn serve(srv: *Server, listener: listener_mod.Listener, stop: *const std.atomic.Value(bool)) void {
+        srv.port = listener.port();
         while (listener.accept(stop)) |c| {
             // Count ownership before spawn so even a worker that has not started keeps the server alive.
             _ = srv.open_connections.fetchAdd(1, .acq_rel);
@@ -380,6 +384,11 @@ pub const Server = struct {
             }
             if (stop.load(.acquire)) break;
             if (!srv.authenticate(&conn, a)) break;
+            if (browser.refusal(&conn, srv.port)) |why| {
+                conn.close = true; // its body is not read
+                conn.sendJson(403, std.fmt.allocPrint(a, "{{\"error\": {{\"message\": \"{s}\", \"type\": \"invalid_request_error\"}}}}", .{why}) catch break);
+                break;
+            }
             if (conn.header("Expect")) |expect| if (std.ascii.eqlIgnoreCase(expect, "100-continue") and std.mem.order(u8, conn.version, "HTTP/1.1") != .lt) conn.sendContinue();
             srv.dispatch(&conn, a);
             if (conn.close or conn.broken) break;
