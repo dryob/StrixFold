@@ -403,6 +403,16 @@ class Doctor:
         b = self.vars.get("TP_STRIPE", "10.40.1.1")
         return {x.rsplit(".", 1)[0] + ".": x for x in (a, b) if re.fullmatch(r"\d+(\.\d+){3}", x)}
 
+    def cables(self):
+        """The cables on which another computer is seen, network or not: {"0-2": "2 lanes at 10 Gb/s"}. The number before the dash is the
+        USB4 controller's. (maxhopid: only a computer has it, a dock or a drive doesn't.)"""
+        seen = {}
+        for f in self.b.glob("/sys/bus/thunderbolt/devices/*/maxhopid"):
+            d = os.path.dirname(f)
+            speed, lanes = (re.match(r"\d+", self.b.read(f"{d}/{x}") or "") for x in ("rx_speed", "rx_lanes"))
+            seen[os.path.basename(d)] = f"{lanes[0]} lane{'' if lanes[0] == '1' else 's'} at {speed[0]} Gb/s" if speed and lanes else ""
+        return seen
+
     def link(self):
         rc, out = self.b.run(["ip", "-j", "-4", "addr", "show"])
         try:
@@ -421,9 +431,21 @@ class Doctor:
         if addr is None:
             return self.say("The link", "note", "Cables", "could not be looked at: no working `ip`", "Install iproute2.")
         cards = [os.path.basename(p) for p in self.b.glob("/sys/class/net/thunderbolt*")]
+        seen = self.cables()
         if len(cards) < len(nets) and not all(here.values()):
-            self.say("The link", "todo", "Cables", f"{len(cards)} of {len(nets)} USB4 links seen", "Join the boxes' USB4 ports with two cables, both boxes on; sudo modprobe thunderbolt_net on both if "
-                     "it isn't loaded. Not every port links to another computer: try another pair of ports.", guide)
+            mute = len(seen) - len(cards)
+            if mute > 0:  # the cable and the ports are fine: never "try other ports" first
+                fix = "The ports and the cable work, only the network on it is missing. " + (
+                    "Load its driver on both boxes (sudo modprobe thunderbolt_net). If it is loaded: unplug both ends of each cable" if not cards else "Unplug both ends of that cable") + (
+                    ", wait ten seconds, and plug them back in.")
+                if cards and len(seen) > 1 and len({x.split("-")[0] for x in seen}) == 1:
+                    fix += (" Both cables are on one USB4 controller here: on a pair of MS-S1 MAX, most starts then brought up only one. If it comes back, "
+                            "move one cable to a port of another controller (on that box: one at the front, one at the back).")
+            else:
+                fix = ("Join the boxes' USB4 ports with two cables, both boxes on; sudo modprobe thunderbolt_net on both if it isn't loaded. Not every port links to another computer: try another "
+                       "pair of ports.")
+            self.say("The link", "todo", "Cables", f"{len(cards)} of {len(nets)} USB4 links seen" + (f"; {mute} more cable{'s' if mute > 1 else ''} with a computer on it, but no network" if mute > 0 else ""),
+                     fix, guide)
             if not cards:
                 return
         bare = [n for n in cards if n not in {x[0] for x in here.values() if x}]
@@ -438,7 +460,10 @@ class Doctor:
                 self.say("The link", "wait", n, f"{a}, but the cable has no link yet", "Set up the link on the other box (it must be on). If it is set up there: both ends of the cable, or another pair of ports.", guide)
                 continue
             mtu = (self.b.read(f"/sys/class/net/{n}/mtu") or "").strip()
-            self.say("The link", "ok" if mtu == "1500" else "note", n, f"up, {a}" + ("" if mtu == "1500" else f", MTU {mtu}"),
+            m = re.search(r"/(\d+-[0-9a-f]+)\.\d+$", self.b.real(f"/sys/class/net/{n}/device"))  # its cable
+            speed = seen.get(m[1] if m else None)
+            usual = " (Gen 2, as many pairs run; Gen 3 alone moves no more data)" if speed == "2 lanes at 10 Gb/s" else ""
+            self.say("The link", "ok" if mtu == "1500" else "note", n, f"up, {a}" + (f", {speed}{usual}" if speed else "") + ("" if mtu == "1500" else f", MTU {mtu}"),
                      "" if mtu == "1500" else "Ours is 1500 on both boxes: larger ones lost packets.", "" if mtu == "1500" else "docs/TUNING.md")
         got = {}
         for net, x in here.items():

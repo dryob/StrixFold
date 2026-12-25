@@ -68,6 +68,7 @@ class Fake:
         self.sizes, self.built = {**CHECKPOINT, **SHARDS, **{f: 106 * G for f in CACHES}}, 1700000100
         for k in (0, 1):
             self.files.update({f"/sys/class/net/thunderbolt{k}": "", f"/sys/class/net/thunderbolt{k}/operstate": "up\n", f"/sys/class/net/thunderbolt{k}/mtu": "1500\n"})
+            self.files.update({f"/sys/bus/thunderbolt/devices/{k}-2/{x}": v for x, v in (("maxhopid", "0xf\n"), ("rx_speed", "20.0 Gb/s\n"), ("rx_lanes", "2\n"))})
         self.addr = {"thunderbolt0": f"10.40.0.{n}", "thunderbolt1": f"10.40.1.{n}"}
         self.alive, self.ssh_ok, self.ssh_host = {f"10.40.0.{peer}", f"10.40.1.{peer}"}, True, "10.40.0.1"
         self.have, self.member, self.space, self.sb, self.kern = {"render", "video"}, {"render", "video"}, 900 * G, b"\6\0\0\0\1", doctor.KERNEL
@@ -80,7 +81,9 @@ class Fake:
     def sha256(self, p): return SHA if p in self.files else None
     def size(self, p): return self.sizes.get(p, 1) if p in self.files or p in {**CHECKPOINT, **SHARDS} and p in self.sizes else None
     def inode(self, p): return 999 + 1 if p == doctor.LOCK else None
-    def real(self, p): return self.zig
+    def real(self, p):
+        k = p[len("/sys/class/net/thunderbolt")] if p.startswith("/sys/class/net/thunderbolt") else None
+        return f"/sys/devices/pci0000:00/0000:00:08.3/0000:c5:00.{k}/domain{k}/{k}-0/{k}-2/{k}-2.0" if k else self.zig
     def mtime(self, p): return self.built if p in self.files else None
     def free(self, p): return self.space
     def usable(self, p): return self.kfd
@@ -475,6 +478,37 @@ class Wrong(unittest.TestCase):
         b = self.with_(lambda b: setattr(b, "ssh_host", "node0"))
         self.assertIn("add the Host node0 entry", look(b)[1]["SSH to node0"]["fix"])
         self.assertFalse([a for a in b.ran if a[0] == "ssh" and a[-1] == "true"])  # a node0 that isn't the other box is never asked
+
+    def test_the_speed_of_a_link_is_said_and_never_a_fault(self):
+        X = "/sys/bus/thunderbolt/devices"
+        self.one("thunderbolt0", "ok", "2 lanes at 20 Gb/s", lambda b: None)
+        slow = self.with_(lambda b: b.files.update({f"{X}/{k}-2/rx_speed": "10.0 Gb/s\n" for k in (0, 1)}))  # a healthy M5, EVO-X2 or F9A
+        d, r = look(slow)
+        self.assertIn("2 lanes at 10 Gb/s (Gen 2, as many pairs run", r["thunderbolt1"]["detail"])
+        self.assertEqual((r["thunderbolt1"]["status"], d.next()), ("ok", None))
+        self.one("thunderbolt1", "ok", "1 lane at 10 Gb/s", lambda b: b.files.update({f"{X}/1-2/rx_speed": "10.0 Gb/s\n", f"{X}/1-2/rx_lanes": "1\n"}))
+        for change in (lambda b: b.files.pop(f"{X}/0-2/rx_speed"), lambda b: b.files.update({f"{X}/0-2/rx_lanes": "?"}), lambda b: b.files.pop(f"{X}/0-2/maxhopid")):
+            self.assertEqual(look(self.with_(change))[1]["thunderbolt0"]["detail"], "up, 10.40.0.2")  # can't be read: not said
+
+    def test_a_cable_with_a_computer_on_it_but_no_network(self):
+        X = "/sys/bus/thunderbolt/devices"
+        def off(b, *cards):
+            for p in [p for p in b.files if any(p.startswith(f"/sys/class/net/thunderbolt{k}") for k in cards)]:
+                del b.files[p]
+            for k in cards:
+                b.addr.pop(f"thunderbolt{k}")
+        _, r = self.one("Cables", "todo", "modprobe thunderbolt_net", lambda b: off(b, 0, 1))  # Void: the driver isn't loaded by itself
+        self.assertIn("2 more cables with a computer on it", r["Cables"]["detail"])
+        self.assertNotIn("another pair of ports", r["Cables"]["fix"])
+        _, r = self.one("Cables", "todo", "wait ten seconds", lambda b: off(b, 1))
+        self.assertNotIn("one USB4 controller", r["Cables"]["fix"])  # two controllers, as on an M5
+        def same(b):
+            off(b, 1)
+            for x in ("maxhopid", "rx_speed", "rx_lanes"):
+                b.files[f"{X}/0-1/{x}"] = b.files.pop(f"{X}/1-2/{x}")
+        self.one("Cables", "todo", "one USB4 controller", same)
+        dock = self.with_(lambda b: (off(b, 1), [b.files.pop(f"{X}/1-2/{x}") for x in ("maxhopid", "rx_lanes")], b.files.update({f"{X}/1-2/authorized": "1\n"})))
+        self.assertIn("another pair of ports", look(dock)[1]["Cables"]["fix"])  # a dock or a drive is no computer
 
     def test_tools(self):
         fresh = lambda b: b.files.pop(f"{DEP}/DEPLOY.json")  # noqa: E731
