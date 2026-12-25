@@ -81,8 +81,7 @@ const Gated = enum {
 /// The longest body a refused request has read and dropped before its 429.
 const drain_max = 1 << 20;
 
-/// A route that reads a body, behind its queue cap: 429 at the head when full, else the body is read, and only then does
-/// the request take a place, which it holds to the end of its reply: a slow or stalled upload holds none.
+/// A route behind its queue cap: 429 at the head when full, else its body is read, then it takes a place to its end.
 fn gated(srv: *Server, conn: *Conn, a: Allocator, which: Gated) void {
     var ticket: queue_cap.Ticket = undefined;
     const gate = switch (which) {

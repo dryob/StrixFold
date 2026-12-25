@@ -44,7 +44,7 @@ const max_nfa = 40_000;
 const max_dfa = 4096;
 const max_count = 1000;
 const max_source = 1 << 18;
-/// Automaton states and edges one request's patterns may read while they compile: a state count alone does not bound it.
+/// Automaton states and edges one request's patterns may read while they compile: a state count does not bound that.
 pub const max_work = 1 << 28;
 /// Groups inside groups, and repeats stacked on one atom: the parser and the NFA builder recurse on both.
 const max_groups = 200;

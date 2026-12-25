@@ -3,7 +3,6 @@
 //! DeepSeek reference's load_image), in a long-lived `python3 -I` child with the lane's pixel limit, one image at a
 //! time. The pixels are Pillow's own, so they are the lane's when the runtime's Pillow is the lane's (the served
 //! image's 12.3.0). `python3 -I` ignores PYTHONPATH, so a Pillow the box lacks comes by TF_PIL_PATH, first on sys.path.
-//! EPS is left out: Pillow hands it to Ghostscript, which would run a client's PostScript.
 //! Without python3 and Pillow the child is absent and such images are refused as Pillow refuses unidentified data.
 const std = @import("std");
 const picture = @import("picture.zig");
@@ -19,6 +18,7 @@ pub const script =
     \\from PIL import Image
     \\warnings.simplefilter("ignore")
     \\Image.MAX_IMAGE_PIXELS = 67108864
+    \\# no EPS: Pillow hands it to Ghostscript, which would run a client's PostScript
     \\Image.preinit()
     \\Image.init()
     \\if "EPS" in Image.ID:

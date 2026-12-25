@@ -113,8 +113,7 @@ pub fn request(c: *const Conn, code: u16) void {
     line("{s} \"{s}\" {d} -{s}", .{ c.peer, printable(&buf, c.requestline), code, keySuffix(c) });
 }
 
-/// ``text`` with its control characters as ``\x1b`` (what Python's http.server logs too), so a client cannot drive the
-/// terminal that shows the log; text without any is returned as it is, longer than ``buf`` with some is cut.
+/// ``text`` with its control characters as ``\x1b``, cut to ``buf``: a client must not drive the log's terminal.
 pub fn printable(buf: []u8, text: []const u8) []const u8 {
     const plain = for (text, 0..) |b, i| {
         if (control(text, i, b)) break false;

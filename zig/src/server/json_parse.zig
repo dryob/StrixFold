@@ -10,8 +10,7 @@ pub const Result = union(enum) {
 };
 
 const max_depth = 900; // nesting past this answers as Python's RecursionError does
-/// Values one document may hold. The longest prompt of token ids fits with room; without a limit a 32 MiB body of tiny
-/// values parses to 2 GB.
+/// Values one document may hold: a prompt of a million token ids fits, a 32 MiB body of tiny values (2 GB) does not.
 const max_values = 3 << 19;
 
 const Failure = error{ Syntax, OutOfMemory };

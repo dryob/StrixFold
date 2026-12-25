@@ -106,7 +106,7 @@ pub const Server = struct {
     queue: queue_cap.Gate = .{},
     /// The bodies being read, before their requests take a place in a queue.
     uploads: http_conn.Uploads = .{},
-    /// The routes that answer without the engine's lanes (tokenize, count_tokens, decisions): their bodies are held too.
+    /// The routes that answer without the engine's lanes: tokenize, count_tokens, decisions.
     aside: queue_cap.Gate = .{ .limits = .{ .waiting = 64 } },
     /// Config.image_memo > 0 and an encoder that prepares from source (Vision.source_prepare); null: the payload path.
     memo: ?*image_memo.Memo = null,
@@ -283,8 +283,7 @@ pub const Server = struct {
         }
     }
 
-    /// A structure the engine's grammar compiler refuses (a schema keyword it cannot enforce, a bad regex), refused
-    /// here before any header with the compiler's words.
+    /// A structure the engine's grammar compiler refuses, refused here before any header with the compiler's words.
     fn supported(cx: *Cx, s: api.Structure, field: []const u8) errors.Refused!void {
         var diag: api.grammar.Diag = .{};
         if (try api.grammar.check(cx.a, s, &diag)) |why| return cx.fail(.request, "{s}: {s}", .{ field, why });

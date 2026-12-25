@@ -15,7 +15,7 @@ pub const Timeouts = struct {
     idle_ms: i32 = 900_000, // a kept-alive connection waiting for its next request
     read_ms: i32 = 120_000, // a request whose next bytes stop arriving
     write_ms: i32 = 300_000, // a client that stops reading
-    /// A whole body: this long, and as long again as what has come takes at the rate (0.26 Mbit/s: 32 MiB in 17 minutes).
+    /// A whole body: this long, and as long again as what has come takes at the rate (32 MiB: 17 minutes).
     body_ms: i64 = 120_000,
     body_rate: u32 = 32 << 10, // bytes a second
 };

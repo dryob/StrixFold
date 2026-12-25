@@ -106,8 +106,7 @@ pub const Program = struct {
 const dsml = "\u{ff5c}DSML\u{ff5c}";
 pub const param_close = "</" ++ dsml ++ " parameter>";
 
-/// What one request's grammar may compile to, all its schemas and patterns together: a small schema can otherwise ask
-/// for gigabytes (an object of n optional properties holds n tries, one for each property already behind).
+/// What one request's schemas and patterns may compile to together (n optional properties hold n tries of names).
 const max_trie_nodes = 1 << 21;
 const max_dfa_states = 1 << 17;
 /// Schemas `modes` may visit for one parameter, and how deep: it follows $ref, which may lead back to itself.
