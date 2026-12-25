@@ -106,13 +106,13 @@ pub const Conn = struct {
         }
     }
 
-    /// ``rfile.read(n)``: ``n`` bytes, fewer only at EOF.
-    pub fn readExact(c: *Conn, a: Allocator, list: *std.ArrayList(u8), n: usize) (IoError || Allocator.Error)!usize {
+    /// ``rfile.read(n)``: ``n`` bytes, fewer only at EOF; without a ``list`` they are dropped as they come.
+    pub fn readExact(c: *Conn, a: Allocator, list: ?*std.ArrayList(u8), n: usize) (IoError || Allocator.Error)!usize {
         var want = n;
         while (want > 0) {
             if (c.start == c.end and try c.fill(c.timeouts.read_ms) == 0) break;
             const take = @min(want, c.end - c.start);
-            try list.appendSlice(a, c.buf[c.start .. c.start + take]);
+            if (list) |l| try l.appendSlice(a, c.buf[c.start .. c.start + take]);
             c.start += take;
             want -= take;
         }

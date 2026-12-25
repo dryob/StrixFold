@@ -33,6 +33,19 @@ fn strip(s: []const u8) []const u8 {
 
 /// Reads one body without consuming the next request on the connection.
 pub fn read(c: *Conn, a: Allocator, max: usize) Allocator.Error!Body {
+    var body: std.ArrayList(u8) = .empty;
+    return switch (try readInto(c, a, max, &body)) {
+        .ok => .{ .ok = body.items },
+        .refused => |message| .{ .refused = message },
+    };
+}
+
+/// Reads one body as ``read`` does and keeps none of it.
+pub fn discard(c: *Conn, a: Allocator, max: usize) Allocator.Error!void {
+    _ = try readInto(c, a, max, null);
+}
+
+fn readInto(c: *Conn, a: Allocator, max: usize, body: ?*std.ArrayList(u8)) Allocator.Error!Body {
     const too_big = try std.fmt.allocPrint(a, "request body exceeds the {d} MiB limit", .{max / (1024 * 1024)});
     var transfers = false;
     var lengths = false;
@@ -54,7 +67,7 @@ pub fn read(c: *Conn, a: Allocator, max: usize) Allocator.Error!Body {
         }
         if (!chunked or codings != 1 or !std.mem.eql(u8, c.version, "HTTP/1.1"))
             return refuse(c, "unsupported request Transfer-Encoding; expected chunked over HTTP/1.1");
-        return chunks(c, a, max, too_big);
+        return chunks(c, a, max, too_big, body);
     }
     if (!lengths) return .{ .ok = "" };
     var size: ?u64 = null;
@@ -71,12 +84,12 @@ pub fn read(c: *Conn, a: Allocator, max: usize) Allocator.Error!Body {
         }
     }
     if (size.? > max) return refuse(c, too_big);
-    var body: std.ArrayList(u8) = .empty;
-    if ((c.readExact(a, &body, size.?) catch |e| switch (e) {
+    if (body) |b| try b.ensureTotalCapacityPrecise(a, size.?); // one block: growing would leave the smaller ones in the arena
+    if ((c.readExact(a, body, size.?) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => 0,
     }) != size.?) return refuse(c, "incomplete request body");
-    return .{ .ok = body.items };
+    return .{ .ok = "" };
 }
 
 fn metaLine(c: *Conn, a: Allocator) Allocator.Error!?[]const u8 {
@@ -88,8 +101,8 @@ fn metaLine(c: *Conn, a: Allocator) Allocator.Error!?[]const u8 {
     return data[0 .. data.len - 2];
 }
 
-fn chunks(c: *Conn, a: Allocator, max: usize, too_big: []const u8) Allocator.Error!Body {
-    var body: std.ArrayList(u8) = .empty;
+fn chunks(c: *Conn, a: Allocator, max: usize, too_big: []const u8, body: ?*std.ArrayList(u8)) Allocator.Error!Body {
+    var total: u64 = 0;
     var extensions: usize = 0;
     while (true) {
         const head = try metaLine(c, a) orelse return refuse(c, "invalid or oversized chunked request framing");
@@ -100,17 +113,18 @@ fn chunks(c: *Conn, a: Allocator, max: usize, too_big: []const u8) Allocator.Err
         if (semi) |i| extensions += head.len - i - 1;
         if (extensions > metadata_limit) return refuse(c, "chunk extensions exceed the request framing limit");
         const size = std.fmt.parseInt(u64, size_text, 16) catch std.math.maxInt(u64);
-        if (size > max or body.items.len + size > max) return refuse(c, too_big);
+        if (size > max or total + size > max) return refuse(c, too_big);
+        total += size;
         if (size == 0) {
             var trailers: usize = 0;
             while (true) {
                 const trailer = try metaLine(c, a) orelse return refuse(c, "invalid or oversized chunked request framing");
-                if (trailer.len == 0) return .{ .ok = body.items };
+                if (trailer.len == 0) return .{ .ok = "" };
                 trailers += trailer.len + 2;
                 if (trailers > metadata_limit or !trailerName(trailer)) return refuse(c, "invalid or oversized request trailers");
             }
         }
-        const got = c.readExact(a, &body, size) catch |e| switch (e) {
+        const got = c.readExact(a, body, size) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => 0,
         };
@@ -146,4 +160,44 @@ pub fn readJson(conn: *Conn, cx: *errors.Cx) errors.Refused!json.Value {
         .ok => |v| v,
         .err => |message| cx.other(message),
     };
+}
+
+test "a discarded body is read whole and none of it kept, fixed or chunked" {
+    const Send = struct {
+        fn all(fd: std.posix.fd_t, parts: []const []const u8) void {
+            for (parts) |part| {
+                var sent: usize = 0;
+                while (sent < part.len) {
+                    const n = std.c.write(fd, part[sent..].ptr, part.len - sent);
+                    if (n <= 0) return;
+                    sent += @intCast(n);
+                }
+            }
+        }
+    };
+    const body = try std.testing.allocator.alloc(u8, 4 << 20);
+    defer std.testing.allocator.free(body);
+    @memset(body, 'x');
+    for ([_][]const []const u8{
+        &.{ "POST /nope HTTP/1.1\r\nContent-Length: 4194304\r\n\r\n", body, "GET /next HTTP/1.1\r\n\r\n" },
+        &.{ "POST /nope HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n400000\r\n", body, "\r\n0\r\n\r\nGET /next HTTP/1.1\r\n\r\n" },
+    }) |parts| {
+        var pair: [2]std.c.fd_t = undefined;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
+        defer _ = std.c.close(pair[1]);
+        const sender = try std.Thread.spawn(.{}, Send.all, .{ pair[0], parts });
+        defer _ = std.c.close(pair[0]);
+        defer sender.join();
+        var conn = try Conn.init(std.testing.allocator, pair[1], "test");
+        defer conn.deinit();
+        const room = try std.testing.allocator.alloc(u8, 64 << 10); // far less than the body
+        defer std.testing.allocator.free(room);
+        var fba: std.heap.FixedBufferAllocator = .init(room);
+        const a = fba.allocator();
+        try std.testing.expectEqual(.ready, try conn.readRequest(a, false));
+        try discard(&conn, a, limit);
+        try std.testing.expect(!conn.close);
+        try std.testing.expectEqual(.ready, try conn.readRequest(a, false));
+        try std.testing.expectEqualStrings("/next", conn.path);
+    }
 }

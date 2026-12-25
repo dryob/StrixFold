@@ -49,7 +49,7 @@ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
 
 /// A refused route's body is read and dropped, so it cannot reach the next request on this connection.
 fn discardBody(conn: *Conn, a: Allocator) void {
-    _ = http_body.read(conn, a, http_body.limit) catch {};
+    http_body.discard(conn, a, http_body.limit) catch {};
 }
 
 fn post(srv: *Server, conn: *Conn, a: Allocator) void {
