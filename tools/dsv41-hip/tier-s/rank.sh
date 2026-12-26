@@ -26,15 +26,23 @@ if [ -e "$here/head-argmax" ]; then
   HEAD_ARGMAX=$(head -n 1 "$here/head-argmax")
   serve_head_argmax_check
 fi
-serve_env
-serve_cmd
+# Check inputs from the rank's working directory before serve_env can create the disk cache.
+cd "$here"
+BIN=$here/bin
 extra=(TF_DS_PROMPT_DISK_DIR="$pd")
+case $MODE in
+  r9|newkit|twice|twice2)
+    KIT=$here/kit/gfx1151/dsv41
+    # serve_env sets this on rank 0. Rank 1 also gets --hip-kit from serve_cmd.
+    [ "$RANK" = 0 ] || extra+=(TENSORFOLD_HIP_KERNELS="$KIT");;
+esac
+serve_cmd
+serve_check "${SERVE_CMD[0]}"
+serve_env
 # R9_PROBE=1 (a measurement, both ranks alike): while $here/skip exists a decode round leaves the shared expert out
 # (round.zig skipMode), so the replies are not the model's. Off unless asked: a file must not change a serving pair.
 [ "${R9_PROBE:-0}" = 1 ] && extra+=(TF_DS_R9700_PROBE="$here/skip")
 [ "$MODE" = fuse ] && extra+=(TF_DS_SHARED_FUSE=1)
-# the probe build's own kit (r9700.hip's kernels), both ranks alike: the handshake compares its manifest
-kit=$here/kit/gfx1151/dsv41
 if [ "$MODE" = r9 ]; then
   extra+=(TF_DS_R9700=shared TF_DS_R9700_SLAB=/dev/shm/tf-r9700-slab-w61 TF_DS_R9700_DEADLINE_US="${R9_DEADLINE_US:-300}")
 fi
@@ -42,25 +50,15 @@ fi
 [ "$MODE" = twice ] && extra+=(TF_DS_ROUND_TWICE=1)
 # twice2: every round runs once with every shared expert left out (results dropped), then again as it should
 [ "$MODE" = twice2 ] && extra+=(TF_DS_ROUND_TWICE=2)
-if [ "$MODE" = r9 ] || [ "$MODE" = newkit ] || [ "$MODE" = twice ] || [ "$MODE" = twice2 ]; then
-  extra+=(TENSORFOLD_HIP_KERNELS="$kit")
-  for ((i=0;i<${#SERVE_CMD[@]}-1;i++)); do
-    if [[ ${SERVE_CMD[i]} == --hip-kit ]]; then SERVE_CMD[i+1]=$kit; fi
-  done
-fi
 if [ "$RANK" = 0 ]; then
-  SERVE_CMD[0]=$here/bin/tensorfold-native
   for ((i=0;i<${#SERVE_CMD[@]}-1;i++)); do
     # (R9_PROD=1: the production host and port stay, the pair serves the real callers: the soak)
     if [[ -z ${R9_PROD:-} && ${SERVE_CMD[i]} == --host ]]; then SERVE_CMD[i+1]=127.0.0.1; fi
     if [[ -z ${R9_PROD:-} && ${SERVE_CMD[i]} == --port ]]; then SERVE_CMD[i+1]=18870; fi
   done
   extra+=(ROCR_VISIBLE_DEVICES=0)
-else
-  SERVE_CMD[0]=$here/bin/tf-dsv41-lanes
 fi
 mkdir -p "$pd"; rm -f "$here/skip" "$here/skip.t" "$here/skip.e"
-cd "$here"
 ulimit -c 0
 [ -n "${R9_SLAB:-}" ] && extra+=(TF_DS_R9700_SLAB="$R9_SLAB")
 # the safety branch's settings, when the caller passes them (rank 0)
