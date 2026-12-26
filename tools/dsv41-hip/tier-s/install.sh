@@ -103,6 +103,7 @@ E
   local rank0_env=(
     -e TF_DS_R9700_ROWS -e TF_DS_R9700_REARM_S -e TF_DS_R9700_REARM_MAX
     -e TF_DS_R9700_STALE_MS -e TF_DS_R9700_GRACE_S -e TF_DS_R9700_GRACE_US -e TF_DS_R9700_WARMUP_US
+    -e TENSORFOLD_SHUTDOWN_GRACE_S
   )
   cat > "$U"/tier-s-rank0.service <<E
 [Unit]

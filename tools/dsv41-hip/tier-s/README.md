@@ -134,6 +134,22 @@ the engine disables helpers unless `TF_DS_OU_ACCEL=1` allows them for edited req
 
 The unit's environment may also set `TF_DS_R9700_ROWS`, `_REARM_S`, `_REARM_MAX`, `_STALE_MS`, `_GRACE_S`, `_GRACE_US` and `_WARMUP_US` for rank 0; `rank.sh` passes the ones that are set (builds without a setting ignore it).
 
+### Rank 0 shutdown grace
+
+Rank 0 shares one deadline across request drain and engine close after SIGTERM or SIGINT. The default is
+5 seconds. `TENSORFOLD_SHUTDOWN_GRACE_S` accepts whole seconds from 1 to 35 without leading zeros.
+Unset or empty leaves the variable out of the binary's environment. Rank 1 and the helper do not use it.
+
+- **Standard launcher.** Set `TENSORFOLD_SHUTDOWN_GRACE_S=15` in the rank 0 launch environment for both
+  `serve-rank0.sh check` and `start`. Keep it strictly below `STOP_TIMEOUT_S`. For `first_light.sh`, put the
+  assignment in the identical serve config on both hosts. The SSH command does not forward the caller's environment.
+- **Tier S.** Make sure the deployed `serve_lib.sh` is updated and render and stage the updated unit as in setup.
+  Add `TENSORFOLD_SHUTDOWN_GRACE_S=15` to the optional `/etc/tier-s/rank0.env`. Podman imports it by name
+  at service start. The Podman stop limit stays at 40 seconds and the unit's `TimeoutStopSec` stays at 70.
+
+Apply the change at the next planned pair restart. To roll back, remove just that assignment or unset the
+variable and restart the pair in a maintenance window. Editing `rank0.env` alone needs no unit regeneration.
+
 ### Optional co-tenancy (rank 0 only)
 
 `TF_DS_R9700_REARM_WINDOW_S=3600` applies `TF_DS_R9700_REARM_MAX` (default 20) to successful re-arms in the preceding hour. Each credit returns separately at expiry. An unset or zero window retains the lifetime policy. `_REARM_MAX=0` or `_REARM_S=0` still disables re-arming. Readiness refusals and voluntary yields spend nothing. A full window defers recovery until the oldest success expires and a verify boundary finds the helper ready. Existing cooldown, fast drafter eligibility and slab ownership checks still apply.

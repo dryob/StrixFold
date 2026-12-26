@@ -131,10 +131,11 @@ check 'failed stop refuses rotation and keeps the degraded latch' \
   "4:mapped slab:$saved_latch:stop-pair" "$rc:$(cat "$T/shm/slab"):$([ ! -f "$T/run/degraded" ] || cat "$T/run/degraded"):$(tail -1 "$T/lifecycle")"
 
 # Render only. The service account has no group named after it.
-mkdir -p "$T/units" "$T/bin" "$HOME/tfp/deploy/current/tools/dsv41-hip"
-sed '/^\[\[ \$EUID == 0 \]\]/d' "$src/install.sh" > "$T/install.sh"
+mkdir -p "$T/units" "$T/bin"
+sed -e '/^\[\[ \$EUID == 0 \]\]/d' -e 's|power=/etc/tier-s/power|power=$T/etc/power|' \
+  "$src/install.sh" > "$T/install.sh"
 export TIER_S_DIR=$HOME/alternate
-allowed=(TF_DS_R9700_{ROWS,REARM_S,REARM_MAX,STALE_MS,GRACE_S,GRACE_US,WARMUP_US})
+allowed=(TF_DS_R9700_{ROWS,REARM_S,REARM_MAX,STALE_MS,GRACE_S,GRACE_US,WARMUP_US} TENSORFOLD_SHUTDOWN_GRACE_S)
 unset "${allowed[@]}"
 export TF_DS_R9700_UNDOCUMENTED=unexpected SESSION_TOKEN=synthetic
 TIER_S_WEIGHTS_DIR=$T/weights TIER_S_IMAGE=test-image TIER_S_RANK0_MOUNTS= TIER_S_L2=1 \
@@ -144,41 +145,61 @@ check 'helper and rank 0 use the service account primary group' $'User=operator\
   "$(sed -n '/^\(User\|Group\)=/p' "$T/units/tier-s-helper.service" "$unit")"
 check 'rank 0 has an optional unit environment file' 'EnvironmentFile=-/etc/tier-s/rank0.env' \
   "$(sed -n '/^EnvironmentFile=/p' "$unit")"
+check 'helper and follower do not import the server grace' '' \
+  "$(grep -h TENSORFOLD_SHUTDOWN_GRACE_S "$T/units/tier-s-helper.service" "$T/units/50-tier-s.conf" || true)"
 
-# Run the real rank wrapper with a fake lock, affinity and engine.
-cat > "$HOME/tfp/deploy/current/tools/dsv41-hip/serve_lib.sh" <<'EOF'
-serve_load() { ENGINE_CPUS=0; }
-serve_env() { SERVE_ENV=(PATH=/usr/bin:/bin); }
-serve_cmd() { SERVE_CMD=("$BIN/tensorfold-native" --hip-kit "$KIT"); }
-serve_check() { :; }
+# Use the deployed serve_lib.sh and a tiny bundle. Only the lock, affinity and engines are fake.
+deploy=$HOME/tfp/deploy/current
+mkdir -p "$deploy/tools" "$deploy/ds-kit" "$HOME/tfp/run/conf" "$HOME/cache"
+ln -s "$src/.." "$deploy/tools/dsv41-hip"
+echo '{"commit":"fixture"}' > "$deploy/DEPLOY.json"
+for table in plain-cos plain-sin compressed-cos compressed-sin; do
+  truncate -s $((16384 * 128)) "$deploy/ds-kit/rope-$table.f32"
+done
+touch "$deploy/ds-kit/engram.json" "$HOME/"{config.json,tokenizer.json,chat_template.jinja,dsv41_token_map.json} \
+  "$HOME/cache/"rank{0,1}of2-test.bin
+cat > "$HOME/inputs_manifest.json" <<'EOF'
+{"rank_caches":[{"rank":0,"build":{"report":{"file":"rank0of2-test.bin"}}},
+                {"rank":1,"build":{"report":{"file":"rank1of2-test.bin"}}}]}
+EOF
+cat "$src/../serve.conf" - > "$HOME/tfp/run/conf/my.conf" <<EOF
+BUNDLE=\$HOME MODEL_DIR=\$HOME ENGRAM_DIR=\$HOME RANK_CACHE=\$HOME/cache VERIFY_REPORT=0
+BUNDLE_SHA256=$(sha256sum "$HOME/inputs_manifest.json" | cut -d' ' -f1)
+STOP_TIMEOUT_S=2
 EOF
 cat > "$T/bin/flock" <<'EOF'
 #!/bin/bash
-[[ $4 == taskset && $7 == env ]] || exit 2
+[[ $1 == -n && $2 == -F && $4 == taskset && $7 == env && $8 == -i ]] || exit 2
 shift 6
 exec "$@"
 EOF
 chmod +x "$T/bin/flock"
 for dir in "$HOME/tier-s" "$TIER_S_DIR"; do
-  mkdir -p "$dir/bin"
+  mkdir -p "$dir/bin" "$dir/kit/gfx1151/dsv41"
+  touch "$dir/kit/gfx1151/dsv41/manifest.json"
   cat > "$dir/bin/tensorfold-native" <<'EOF'
 #!/bin/bash
-printf '%s\n' "$PWD" "$0" "$2" "$TF_DS_PROMPT_DISK_DIR" "${TF_DS_R9700_ROWS:-unset}"
+printf '%s\n' "$PWD" "$0" "$TENSORFOLD_HIP_KERNELS" "$TF_DS_PROMPT_DISK_DIR" "${TF_DS_R9700_ROWS:-unset}" \
+  "${TENSORFOLD_SHUTDOWN_GRACE_S-unset}"
 EOF
   chmod +x "$dir/bin/tensorfold-native"
+  ln -s tensorfold-native "$dir/bin/tf-dsv41-lanes"
 done
 cp "$src/rank.sh" "$TIER_S_DIR/rank.sh"
 echo "$T/cache" > "$TIER_S_DIR/prefix-root"
 rank_path=$T/bin:/usr/bin:/bin
-check 'rank defaults to the home tier-s directory without an override' \
-  "$(printf '%s\n' "$HOME/tier-s" "$HOME/tier-s/bin/tensorfold-native" "$HOME/tier-s/kit/gfx1151/dsv41" "$HOME/tier-s/prefix-r9" unset)" \
+check 'rank defaults to the home tier-s directory and leaves shutdown grace unset' \
+  "$(printf '%s\n' "$HOME/tier-s" "$HOME/tier-s/bin/tensorfold-native" "$HOME/tier-s/kit/gfx1151/dsv41" "$HOME/tier-s/prefix-r9" unset unset)" \
   "$(env -i PATH="$rank_path" HOME="$HOME" bash "$src/rank.sh" 0 r9)"
+check 'rank 1 ignores even an invalid inherited server grace' \
+  "$(printf '%s\n' "$HOME/tier-s" "$HOME/tier-s/bin/tf-dsv41-lanes" "$HOME/tier-s/kit/gfx1151/dsv41" "$HOME/tier-s/prefix-r9" unset unset)" \
+  "$(env -i PATH="$rank_path" HOME="$HOME" TENSORFOLD_SHUTDOWN_GRACE_S=05 bash "$src/rank.sh" 1 r9)"
 
 # Simulate Podman's -e NAME imports from the unit, with no inherited host environment.
 read -r -a argv <<< "$(sed -n 's/^ExecStart=//p' "$unit")"
 imports=()
 container_env=()
-export TF_DS_R9700_ROWS=32  # set at service start, after rendering
+export TF_DS_R9700_ROWS=32 TENSORFOLD_SHUTDOWN_GRACE_S=35  # set at service start, after rendering
 for ((i=1; i<${#argv[@]}; i++)); do
   case ${argv[i]} in
     -e)
@@ -194,12 +215,17 @@ for ((i=1; i<${#argv[@]}; i++)); do
     test-image) break;;
   esac
 done
-check 'rank 0 imports only the documented R9700 settings by name' \
+check 'rank 0 imports only the documented R9700 settings and server grace by name' \
   "$(printf '%s\n' "${allowed[@]}" | sort)" "$(printf '%s\n' "${imports[@]}" | sort)"
 check 'unrelated and unset variables stay out of the rank container' 'TF_DS_R9700_ROWS=32' \
   "$(printf '%s\n' "${container_env[@]}" | grep -E '^(TF_DS_R9700_|SESSION_TOKEN=)')"
-check 'rendered rank uses the override for its binary, kit and cache settings and receives ROWS' \
-  "$(printf '%s\n' "$TIER_S_DIR" "$TIER_S_DIR/bin/tensorfold-native" "$TIER_S_DIR/kit/gfx1151/dsv41" "$T/cache/prefix-r9-l21" 32)" \
+check 'rendered rank uses the override for its binary, kit and cache and receives ROWS and server grace' \
+  "$(printf '%s\n' "$TIER_S_DIR" "$TIER_S_DIR/bin/tensorfold-native" "$TIER_S_DIR/kit/gfx1151/dsv41" "$T/cache/prefix-r9-l21" 32 35)" \
   "$(env -i PATH="$rank_path" "${container_env[@]}" "${argv[@]:i+1}")"
+if out=$(env -i PATH="$rank_path" "${container_env[@]}" TENSORFOLD_SHUTDOWN_GRACE_S=36 "${argv[@]:i+1}" 2>&1); then
+  echo 'FAIL rank 0 accepted invalid shutdown grace' >&2
+  exit 1
+fi
+[[ $out == *TENSORFOLD_SHUTDOWN_GRACE_S* ]]
 
 exit "$failed"

@@ -122,6 +122,49 @@ class LockWatchTest(unittest.TestCase):
         self.assertEqual(result.read_text().strip(), "0")
         return wrapper
 
+    def test_shutdown_grace_validation(self):
+        self.launcher(0)
+        key = "TENSORFOLD_SHUTDOWN_GRACE_S"
+
+        def check(rank, value):
+            env = self.env if value is None else {**self.env, key: value}
+            return subprocess.run([TOOLS / f"serve-rank{rank}.sh", "check"], env=env,
+                                  text=True, capture_output=True, timeout=5)
+
+        # This fixture's normal stop escalates after two seconds. The default stays implicit.
+        for value in (None, ""):
+            self.assertNotIn(key, json.loads(check(0, value).stdout)["env"])
+        for value in ("2", "3"):
+            result = check(0, value)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("STOP_TIMEOUT_S", result.stderr)
+        with Path(self.env["TF_SERVE_CONF"]).open("a") as conf:
+            conf.write("STOP_TIMEOUT_S=120\n")
+        self.assertEqual(json.loads(check(0, "35").stdout)["env"][key], "35")
+        for value in ("0", "36", "-1", "+5", "05", " 5", "5 ", "1.5", "1_0", "9" * 30):
+            with self.subTest(value=value):
+                result = check(0, value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(key, result.stderr)
+        for value in ("1", "bad"):
+            self.assertNotIn(key, json.loads(check(1, value).stdout)["env"])
+
+    def test_shutdown_grace_reaches_rank_and_cannot_block_cleanup(self):
+        launcher = self.launcher(0)
+        run = self.run_dir / "host0/run"
+        exe = self.run_dir / "native-hip/bin/tensorfold-native"
+        exe.write_text('#!/bin/sh\necho "${TENSORFOLD_SHUTDOWN_GRACE_S-unset} ${UNRELATED-unset}"\nexec /bin/sleep 60\n')
+        self.env.update(TENSORFOLD_SHUTDOWN_GRACE_S="1", UNRELATED="discard")
+        wrapper = self.background(launcher, "start")
+        self.assertEqual((run / "rank0.log").read_text().strip(), "1 unset")
+        self.assertFalse(self.available())
+        self.env["TENSORFOLD_SHUTDOWN_GRACE_S"] = "invalid"
+        (self.run_dir / "curl").symlink_to("/bin/false")
+        for action in ("status", "stop", "unlock"):
+            subprocess.run([launcher, action], env=self.env, check=True, timeout=5)
+        wrapper.wait(timeout=5)
+        self.assertTrue(self.available())
+
     def test_missing_pidfile_expires_and_late_start_is_refused(self):
         launcher = self.launcher(0)
         run = self.run_dir / "host0/run"
