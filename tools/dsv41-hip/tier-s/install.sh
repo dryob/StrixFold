@@ -5,7 +5,7 @@
 #   enable      mode on, units enabled; the old user units in TIER_S_OLD_USER_UNITS disabled; the units in TIER_S_BLOCK_UNITS (anything
 #               that can start a GPU process, e.g. a fail-over service) get a drop-in that keeps them from starting while the card is
 #               attached. Does not start rank 0: that is the caller's step (a restart of the host, or `systemctl start tier-s-boot tier-s-rank0`).
-#   disable     back to the old units (the restart of the host is the caller's step)
+#   disable     restore the old units only on a clean no-card boot (see README.md)
 set -eu
 # Local settings (untracked, root-owned): /etc/tier-s/tier-s.env, see tier-s.env.example. TIER_S_ENV overrides the path.
 ENVF=${TIER_S_ENV:-/etc/tier-s/tier-s.env}
@@ -121,9 +121,19 @@ enable)
   systemctl enable tier-s-boot.service tier-s-rank0.service tier-s-guard.service
   echo "enabled; old user units now: $(for o in $OLDUNITS; do echo -n "$o=$(asuser systemctl --user is-enabled $o 2>&1) "; done); blocked while attached: $(for b in $BLOCKUNITS; do test -e "$h/.config/systemd/user/$b.d/90-tier-s.conf" && echo -n "$b "; done)";;
 disable)
-  systemctl disable --now tier-s-guard.service tier-s-rank0.service tier-s-boot.service 2>/dev/null || true
-  systemctl stop tier-s-helper.service 2>/dev/null || true
-  $D/tier-s.sh off || true
+  "$D/tier-s.sh" check-no-card
+  # Quiesce the attach paths first. A failed stop must not disable any interlock.
+  for unit in tier-s-guard.service tier-s-boot.service tier-s-rank0.service tier-s-helper.service; do
+    if ! systemctl stop "$unit" || ! state=$(systemctl show -p ActiveState --value "$unit") || [ "$state" != inactive ]; then
+      echo "disable: could not confirm $unit stopped, keeping GPU interlocks" >&2
+      : >> /run/tier-s/attached
+      exit 1
+    fi
+  done
+  # An attach may have begun during the stops. Never clear its latch here.
+  "$D/tier-s.sh" check-no-card
+  "$D/tier-s.sh" off
+  systemctl disable tier-s-guard.service tier-s-rank0.service tier-s-boot.service
   for b in $BLOCKUNITS; do rm -f "$h/.config/systemd/user/$b.d/90-tier-s.conf"; rmdir "$h/.config/systemd/user/$b.d" 2>/dev/null || true; done
   asuser systemctl --user daemon-reload
   [ -z "$OLDUNITS" ] || asuser systemctl --user enable $OLDUNITS
