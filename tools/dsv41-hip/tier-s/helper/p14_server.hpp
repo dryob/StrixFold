@@ -26,6 +26,14 @@ namespace p14 {
 // Wire layout shared with zig/src/families/dsv41/tail_ipc.zig.
 inline constexpr uint64_t half_rows = 2048, batch_rows = 2 * half_rows;
 inline constexpr size_t half_input_bytes = 88'408'064, output_bytes = 2'048'000;
+inline constexpr uint64_t legacy_first = 18;
+// A backend that runs another first layer (15..17) says so; the reply grows by one window ring per layer.
+template<class B> size_t reply_bytes(const B& b) {
+    if constexpr (requires { b.output_bytes(); }) return b.output_bytes(); else return output_bytes;
+}
+template<class B> uint64_t first_layer(const B& b) {
+    if constexpr (requires { b.first_layer(); }) return uint64_t(b.first_layer()); else return legacy_first;
+}
 
 namespace detail {
 class Fd {
@@ -197,7 +205,7 @@ class Server {
             // Echo every identity byte unchanged and publish nothing before both halves complete.
             std::memcpy(header.data(), "TFP14OK2", 8);
             if (!transfer<true>(fd, header.data(), header.size()) ||
-                !transfer<true>(fd, output, output_bytes))
+                !transfer<true>(fd, output, reply_bytes(backend_)))
                 return;
             first = false;
             start += batch_rows;
@@ -218,11 +226,20 @@ class Server {
             ::shutdown(listener_.fd(), SHUT_RDWR);
             try {
                 // The v2 pack greeting adds an edit identity; the request/reply ABI is unchanged.
-                std::array<uint8_t,16> hello{};
-                std::memcpy(hello.data(), edit_id_ ? "TFP14UP3" : "TFP14UP2", 8);
-                if (edit_id_)
-                    for (unsigned i=0; i<8; ++i) hello[8+i]=uint8_t(*edit_id_ >> (8*i));
-                if (transfer<true>(peer.get(), hello.data(), edit_id_ ? hello.size() : 8)) serve(peer.get());
+                // A pack from another first layer greets TFP14UP4: first layer, bound flag, edit identity
+                // (u64 each); its replies carry one window ring per helper layer.
+                std::array<uint8_t,32> hello{};
+                size_t size = 8;
+                const uint64_t first = first_layer(backend_);
+                auto put = [&](uint64_t v) { for (unsigned i=0; i<8; ++i) hello[size+i]=uint8_t(v >> (8*i)); size += 8; };
+                if (first != legacy_first) {
+                    std::memcpy(hello.data(), "TFP14UP4", 8);
+                    put(first); put(edit_id_ ? 1 : 0); put(edit_id_.value_or(0));
+                } else {
+                    std::memcpy(hello.data(), edit_id_ ? "TFP14UP3" : "TFP14UP2", 8);
+                    if (edit_id_) put(*edit_id_);
+                }
+                if (transfer<true>(peer.get(), hello.data(), size)) serve(peer.get());
             } catch (...) {
                 failed_.store(true);
                 std::fputs("P14: backend failed; closing connection\n", stderr);
