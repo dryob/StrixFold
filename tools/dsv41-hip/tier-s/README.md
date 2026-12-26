@@ -34,6 +34,30 @@ Measured on two Strix Halo nodes (gfx1151) with the card on rank 0's host, `L2_P
 
 The scripts contain no host name, address, path or service name: everything comes from the env file, and the names of further units or containers that may hold a GPU process beside the attached card come from `/etc/tier-s/gpu-allow` (local to the machine, optional, one name a line, `#` comments; without it `tier-s.sh rank0-pre` accepts only the helper's and rank 0's units). `install.sh render /tmp/units` shows the exact units without touching the system.
 
+## Offline rank phase analysis
+
+Use two archived rank logs from one isolated request. The `dsv41_rank_phase_v1` records carry a connection ID
+and wire steps, but no request ID. From this directory, for a run labelled `fixture`, use
+
+```sh
+python3 rank_phase_join.py --run fixture rank0.log rank1.log > paired.json
+```
+
+The joiner expects layer 20 and six rows. It pairs the original verify step, actual step and attempt within one
+invocation. Duplicate, unavailable, unmatched or inconsistent records fail the entire report. Each group separates
+verify from redo, eager execution from capture and replay, and Tier S on from off. The medians describe paired
+rank 1 minus rank 0 durations in nanoseconds. The gather measures time on the local GPU stream and can include
+waiting for the other rank. Host timestamps never enter the differences.
+
+Optional `--igpu0 BDF JSONL` and `--igpu1 BDF JSONL` arguments attach archived `dsv41_igpu_v1` samples to the
+corresponding host's monotonic timeline. Use the PCI address recorded on that host. `igpu_phase_sample.py`
+reads one synthetic `--sysfs-root` tree for fixture tests. Its timestamps describe the fixture read.
+
+The engine diagnostic is off by default. `TF_DS_RANK_PHASE=20:6:64` means layer 20, six rows, at most 64 matching
+attempts (maximum 256, including retries). The ranks compare the setting and `TF_DS_RANK_PHASE_RUN` (1–32 letters,
+digits, underscores or hyphens) during the HIP TP2 handshake. The production `rank.sh` environment omits both
+variables. The offline tests run with `python3 -m unittest discover -s . -p 'test_*phase*.py' -v`.
+
 ## Setup (once)
 
 1. Build the engine (`tools/dsv41-hip/zig_build.sh native-hip …`) for **both** ranks and put the result in `$TIER_S_DIR/bin` (`tf-dsv41-lanes`, `tensorfold-native`) and `$TIER_S_DIR/kit` (the kernel kit), on both hosts. Both ranks must carry the same build: the handshake compares the kit manifest.

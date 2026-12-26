@@ -10,6 +10,7 @@
 //! The map: pipeline/EXL3-EXPERTS-LAUNCHES.md.
 const std = @import("std");
 const gpu = @import("gpu");
+const rank_phase = @import("rank_phase.zig");
 const elf = @import("elf.zig");
 const weights = @import("weights.zig");
 const sweep_mod = @import("decode_sweep.zig");
@@ -511,12 +512,18 @@ pub fn decodeWithSweep(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc
 
 /// With store_y=false, dropped picks (< 0) do not contribute stale scratch outputs.
 pub fn decodeWithSweepOpt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, plugin: ?*sweep_mod.Plugin, store_y: bool) !void {
+    return decodeMarked(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit, plugin, store_y, null);
+}
+
+/// Both the sweep and stock gate/up use the same stream boundaries. Prep falls outside the interval.
+pub fn decodeMarked(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, plugin: ?*sweep_mod.Plugin, store_y: bool, marks: ?rank_phase.Markers) !void {
     var ls = try decodeLaunchesOpt(ex, sc, x, x_stride, pick, wts, out, r, limit, store_y);
     const gu = k.cp[ls[1].range][0] orelse return error.MissingKernel;
     const down = k.cp[ls[2].range][1] orelse return error.MissingKernel;
     // The optional sweep kernel is only audited for the stock (all slots routed) path.
     const selected = if (store_y and plugin != null) plugin.?.select(s, ls[1].cfg, ex.k2_gu, ex.dims, ex.width, ex.count, r, sc.slots) else null;
     try gpu.launch.launch(k.decode_prep, ls[0].cfg, s, &ls[0].args);
+    try rank_phase.Markers.mark(marks, s, .gate_up_begin);
     if (selected) |f| {
         try plugin.?.submit(f, s, ls[1].cfg, .{
             .xg = sc.xg,
@@ -542,7 +549,9 @@ pub fn decodeWithSweepOpt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts,
             .limit = limit,
         });
     } else try gpu.launch.launch(gu, ls[1].cfg, s, &ls[1].args);
+    try rank_phase.Markers.mark(marks, s, .gate_up_end);
     try gpu.launch.launch(down, ls[2].cfg, s, &ls[2].args);
+    try rank_phase.Markers.mark(marks, s, .down_end);
 }
 
 /// decode's three launches in order: experts.py _routed_fused, experts.cu exl3x_decode_prep_cuda and

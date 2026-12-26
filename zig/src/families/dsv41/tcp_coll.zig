@@ -537,7 +537,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: ?*
     if (!std.mem.eql(u8, kind, "host")) return error.BadSetting;
     const se = try handshake(fan, id, "kind=host");
     const t = try openHost(gpa, ctx.d, id.rank, se, 0);
-    return t.coll_();
+    var result = t.coll_();
+    result.session_epoch = se.epoch;
+    return result;
 }
 
 test "the handshake text names every differing setting" {

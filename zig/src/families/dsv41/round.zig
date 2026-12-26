@@ -29,6 +29,7 @@ const exl3_experts2d = @import("exl3_experts2d.zig");
 const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
+const rank_phase = @import("rank_phase.zig");
 const loop_mod = @import("loop.zig");
 const coll = @import("coll.zig");
 const index_rows = @import("prefill_index_rows.zig");
@@ -293,6 +294,9 @@ pub const Round = struct {
     pf_join: ?gpu.Event = null,
     pf_out: bool = false,
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
+    rank_phase_buf: u64,
+    rank_phase_layer: ?usize,
+    rank_phase_path: rank_phase.Sample.Path,
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
     launches: [32]u64 = @splat(0),
@@ -346,6 +350,9 @@ pub const Round = struct {
         var rd: Round = undefined;
         rd.loop_on = false;
         rd.r = 0;
+        rd.rank_phase_buf = 0;
+        rd.rank_phase_layer = null;
+        rd.rank_phase_path = .eager;
         // the profile's clocks off until Model.useClock (rd starts undefined: a field default does not apply)
         rd.launches = @splat(0);
         rd.launch_mark = 0;
@@ -1001,7 +1008,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
 
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
 /// (rowmm_gate), the routing with the shared expert in every row's last slot, the routed experts' decode path.
-fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize, captured: bool, lora: ?*const loop_mod.State) !void {
+fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize, captured: bool, lora: ?*const loop_mod.State, marks: ?rank_phase.Markers) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const R = rd.r;
@@ -1020,7 +1027,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize
         // Applies in both layouts: when shared is in the table, don't execute it; when it is already separate,
         // mark the out-of-table slot absent so the decode epilogue won't read its old y. Add the adapted expert once.
         try e.ops.dropSlot(e.s, rd.pick, rd.mw, R, sl, c.top_k);
-        try exl3_experts.decodeWithSweepOpt(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep, false);
+        try exl3_experts.decodeMarked(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep, false, marks);
         try lp.applySharedExpert(e, ch, lay, li, rd.x, rd.moeOut(e), R, true);
     } else if (in_table and skip) {
         // the shared expert is the table's last entry: the routed slots alone through the table (its slot dropped)
@@ -1028,7 +1035,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
-        try exl3_experts.decodeWithSweep(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep);
+        try exl3_experts.decodeMarked(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep, true, marks);
     } else if (lay.shared_fused) {
         // an edited block's shared expert in the table: every slot through it, the shared slot's weight 0 (the routed
         // slots' sum, the same fma chain), then its output rows (the scratch's y, the last slot of each row) edited
@@ -1036,7 +1043,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize
         if (two2d(e) != null or rd.mw_z == 0) return error.NotPortedYet;
         const ed = lay.shared.?.edit orelse return error.SharedDownNotEdited;
         try e.ops.copyRows(e.s, rd.mw, sl * 4, rd.mw_z, sl * 4, (sl - 1) * 4, R);
-        try exl3_experts.decodeWithSweep(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw_z, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep);
+        try exl3_experts.decodeMarked(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw_z, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep, true, marks);
         try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.xsd.y + (sl - 1) * c.hidden * 4, sl * c.hidden, rd.moeOut(e), c.hidden, c.hidden, R, true);
     } else if (lay.shared) |sh| {
         // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
@@ -1063,7 +1070,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
-        try exl3_experts.decodeWithSweep(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep);
+        try exl3_experts.decodeMarked(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep, true, marks);
         if (side) |s| {
             try s.joinMain(e.s);
             forked = false;
@@ -1077,7 +1084,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize
         try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
-    } else try exl3_experts.decodeWithSweep(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep);
+    } else try exl3_experts.decodeMarked(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, e.decode_sweep, true, marks);
     if (r9) |r| try r.awaitAdd(e.s, rd.moeOut(e), R);
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
@@ -1208,6 +1215,7 @@ pub const Graphs = struct {
         offload: bool = false,
         loops: bool = false,
         base_view: bool = false,
+        rank_phase: bool = false, // a marked capture must never replay after the trace budget runs out
     };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry, used: u64 = 0 };
 
@@ -1231,6 +1239,7 @@ pub const Graphs = struct {
         if (g.map.getPtr(key)) |en| {
             if (!std.meta.eql(en.start, cy.*)) return error.GraphStateMismatch;
             try en.exec.launchOn(e.s);
+            if (key.rank_phase) rd.rank_phase_path = .replay;
             g.replayed += 1;
             g.tick += 1;
             en.used = g.tick;
@@ -1253,6 +1262,7 @@ pub const Graphs = struct {
         var graph = try gpu.graph.endCapture(e.s);
         defer graph.deinit();
         try g.launchNew(key, e.s, try graph.instantiate(), start, cy.*);
+        if (key.rank_phase) rd.rank_phase_path = .capture;
     }
 
     fn launchNew(g: *Graphs, key: Key, s: gpu.Stream, fresh: gpu.graph.Exec, start: Carry, end: Carry) !void {
@@ -1424,6 +1434,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
                 .offload = offload,
                 .loops = stretchLoop(e, rd, li, end) != null,
                 .base_view = e.base_view,
+                .rank_phase = if (rd.rank_phase_layer) |layer| li <= layer and layer < end else false,
             }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe, false);
@@ -1490,13 +1501,16 @@ fn runLayer(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, r
     cy.h = try mix(e, rd, cy.h, &cy.spare, pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, cy.pre_f, R);
     try rd.mark(e, .mix_ffn);
     try Probe.check(probe, .moe_in, l, rd.x);
-    try moe(e, rd, ch, l, next_li, captured, lora);
+    const marks: ?rank_phase.Markers = if (rd.rank_phase_layer == l) .{ .ops = e.ops, .buf = rd.rank_phase_buf } else null;
+    try moe(e, rd, ch, l, next_li, captured, lora, marks);
     try rd.mark(e, .moe);
     try Probe.check(probe, .moe_out, l, rd.moeOut(e));
     try Probe.check(probe, .route_in, l, rd.gl);
     try Probe.check(probe, .route_pick, l, rd.pick);
     try Probe.check(probe, .route_wts, l, rd.mw);
+    try rank_phase.Markers.mark(marks, e.s, .gather_begin);
     if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try e.gatherF32(rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+    try rank_phase.Markers.mark(marks, e.s, .gather_end);
     try rd.mark(e, .gather_m);
     if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
     try Probe.check(probe, .moe_gather, l, rd.gm);
@@ -1934,6 +1948,35 @@ test "round graph cache owns the exec only after a successful first launch" {
     try t.expectEqual(1, oom.releases);
     try t.expectEqual(1, failed.releases);
     try t.expectEqual(1, good.releases);
+}
+
+test "rank phase graph replay selects the marked stretch only while tracing" {
+    var g = Graphs.init(std.testing.allocator);
+    defer g.deinit();
+    const plain: Graphs.Key = .{ .rows = 6, .bucket = 1024, .stretch = 1 };
+    var marked = plain;
+    marked.rank_phase = true;
+    const start: Carry = .{ .h = 1, .spare = 2, .pre = 3, .pre_f = 4 };
+    var d: gpu.Driver = undefined;
+    var e: Engine = undefined;
+    e.s = .{ .d = &d, .handle = null };
+    var timed: FakeGraphExec = .{};
+    var stock: FakeGraphExec = .{};
+    try g.launchNew(marked, e.s, timed.exec(&d), start, start);
+    try std.testing.expect(!g.map.contains(plain));
+    try g.launchNew(plain, e.s, stock.exec(&d), start, start);
+
+    var cy = start;
+    var rd: Round = undefined;
+    rd.rank_phase_path = .eager;
+    try g.run(marked, &e, &rd, undefined, undefined, &.{}, &cy, 20, 21);
+    try std.testing.expectEqual(rank_phase.Sample.Path.replay, rd.rank_phase_path);
+    try std.testing.expectEqual(2, timed.launches);
+    rd.rank_phase_path = .eager;
+    try g.run(plain, &e, &rd, undefined, undefined, &.{}, &cy, 20, 21);
+    try std.testing.expectEqual(rank_phase.Sample.Path.eager, rd.rank_phase_path);
+    try std.testing.expectEqual(2, stock.launches);
+    try std.testing.expectEqual(2, timed.launches);
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
