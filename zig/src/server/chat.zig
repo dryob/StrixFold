@@ -224,6 +224,14 @@ test "thinking leaves the answer reserve of max_tokens" {
     try std.testing.expectEqual(@as(u32, 0), answerReserveBudget(1, 0, 4096));
 }
 
+/// Once the marker activates the grammar, even the usual blank line must come from a constrained draw.
+fn thinkClose(close: []const u32, structure: ?api.Structure) []const u32 {
+    const spec = structure orelse return close;
+    const after = spec.after orelse return close;
+    const end = std.mem.indexOfScalar(u32, close, after) orelse return close;
+    return close[0 .. end + 1];
+}
+
 /// A request rendered and checked but not submitted; it holds the preparing count until generate or release.
 pub const Prepared = struct {
     input: Input,
@@ -321,7 +329,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         const capped = answerReserveBudget(request.max_tokens, budget, answerReserveFromEnv());
         if ((capped > 0 or request.loop_guard or request.loop_policy == .think_only) and srv.think_close.len > 0) {
             if (capped > 0) request.think_budget = capped;
-            request.think_close = srv.think_close;
+            request.think_close = thinkClose(srv.think_close, request.structure);
             request.think_end = srv.think_close_end;
         }
     }
