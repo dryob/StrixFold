@@ -18,4 +18,5 @@ test {
     refAll(engram);
     refAll(engram_io);
     refAll(engram_aio);
+    refAll(@import("sampled_head.zig"));
 }
