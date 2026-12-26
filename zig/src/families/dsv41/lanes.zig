@@ -994,7 +994,8 @@ fn testPlainPreparation(fail_wire: bool) !void {
     m.r9 = @as(r9700.R9700, undefined);
     m.r9.?.map = &slab;
     m.r9.?.stale_ns = std.time.ns_per_s * 60;
-    m.r9.?.grace = .{ .normal = 1 };
+    m.r9.?.grace = .{ .normal = 1, .long = 10, .span_ns = 120 * std.time.ns_per_s };
+    try std.testing.expect(m.r9.?.grace.begin(r9700.monoNow()));
 
     // Build frames and count flushes, with no actual links to write to.
     m.world = 1;
@@ -1015,6 +1016,7 @@ fn testPlainPreparation(fail_wire: bool) !void {
     ln.gpa = a;
     const retry = try ln.startVerify(&wins, .full, 0);
     try std.testing.expect(r9700.plain_round and !r9700.tripped and r9700.trips == trips);
+    try std.testing.expect(m.r9.?.grace.waiting);
     try std.testing.expectEqual(@as(u64, 8), retry.step);
     try std.testing.expectEqual(@as(u64, 9), ln.step);
     var r: Reader = .{ .b = ln.wire.buf.items };
@@ -1027,6 +1029,7 @@ fn testPlainPreparation(fail_wire: bool) !void {
     wins[0].ids = &.{44};
     const next = try ln.startVerify(&wins, .full, 0);
     try std.testing.expect(r9700.active() and r9700.trips == trips);
+    try std.testing.expect(m.r9.?.grace.running());
     try std.testing.expectEqual(@as(u64, 9), next.step);
     try std.testing.expectEqual(@as(u64, 10), ln.step);
     try std.testing.expectEqualSlices(i32, &.{ 42, 44 }, ln.seqs[0].items);
@@ -1038,6 +1041,51 @@ test "plain round waits for verify wire allocation" {
 
 test "plain round waits for verify sequence allocation" {
     try testPlainPreparation(false);
+}
+
+test "the first re-armed verify starts grace even when drafting is disabled and the rank then idles" {
+    const saved = .{ cotenant.directory, r9700.shared, r9700.tripped, r9700.tripped_at, r9700.rearm_ns, r9700.plain_round };
+    defer {
+        cotenant.directory, r9700.shared, r9700.tripped, r9700.tripped_at, r9700.rearm_ns, r9700.plain_round = saved;
+    }
+    cotenant.directory = null;
+    r9700.shared = true;
+    r9700.tripped = true;
+    r9700.tripped_at = 0;
+    r9700.rearm_ns = 1;
+    r9700.plain_round = false;
+
+    // A ready helper with no outstanding request. Stop at verify preparation, before any device work.
+    var slab: [std.heap.page_size_min]u8 align(std.heap.page_size_min) = @splat(0);
+    std.mem.writeInt(u64, slab[0..8], r9700.magic, .little);
+    std.mem.writeInt(u32, slab[64..68], r9700.abi, .little);
+    std.mem.writeInt(u32, slab[128..132], 1, .little);
+    std.mem.writeInt(u64, slab[512..520], r9700.monoNow(), .little);
+    var state = std.mem.zeroes(r9700.State);
+    state.failed = 1;
+    var m: Model = undefined;
+    m.io = std.testing.io;
+    m.base_model = null;
+    m.dr = null;
+    m.r9 = @as(r9700.R9700, undefined);
+    const r = &m.r9.?;
+    r.map = &slab;
+    r.state = &state;
+    r.edit = .{};
+    r.stale_ns = 60 * std.time.ns_per_s;
+    r.grace = .{ .normal = 1, .long = 10, .span_ns = 120 * std.time.ns_per_s };
+    var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
+    defer ln.seqs[0].deinit(ln.gpa);
+    const wins = [_]Win{.{ .slot = 0, .base = 0, .end = 2048, .start = 0, .absorb = false, .ids = &.{42} }};
+    _ = try ln.startVerify(&wins, .full, 0);
+    try std.testing.expect(r9700.active() and state.failed == 0);
+    try std.testing.expectEqual(r.grace.long, r.grace.ticks());
+    try std.testing.expect(!r.grace.waiting);
+
+    // No drafter pass calls use() before the next verify, well past the span.
+    const after_idle = r9700.monoNow() + 3600 * std.time.ns_per_s;
+    try std.testing.expect(r.grace.tick(after_idle));
+    try std.testing.expectEqual(r.grace.normal, r.grace.ticks());
 }
 
 test "tail live cold pass stays on card across one-batch slices, never admits a cache resume" {
@@ -1873,10 +1921,9 @@ pub const Lanes = struct {
 
     fn prepareOffload(self: *Lanes, wins: []const Win) !void {
         const m = self.m;
-        // Tier S after a trip: once the cooldown is over the helper is asked again; if it answers, both ranks go back
-        // to the offload from this round on (rank 1 hears it before the round's frame)
-        // (first the grace deadline's end, if it is over: the graphs captured under it go before this round's)
-        if (r9700.shared) _ = try m.r9GraceTick();
+        // Retire expired graph captures before a re-arm can replace the running grace period.
+        if (r9700.shared and m.r9 != null and m.r9.?.grace.running()) _ = try m.r9GraceTick();
+        // After the cooldown, ask the helper again. On success, tell rank 1 before this round's frame.
         if (r9700.rearmDue(m.now())) |rearm| {
             if (m.r9RearmWhy(rearm)) |why| {
                 // not ready: asked again a second later. (Before, a whole cooldown later and without a line: a helper
@@ -1905,6 +1952,9 @@ pub const Lanes = struct {
             } else if (!r9700.fits(total)) {
                 r9700.plain_round = true;
                 try self.send(.plain);
+            } else if (m.r9.?.grace.waiting) {
+                // This verify will use the helper, possibly for the first time since the re-arm above.
+                _ = try m.r9GraceTick();
             }
         }
     }
