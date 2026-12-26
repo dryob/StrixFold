@@ -194,9 +194,14 @@ pub const Grace = struct {
         g.until = now_ns +| g.span_ns;
     }
 
+    /// Only a span that has seen its first request can expire.
+    pub fn running(g: Grace) bool {
+        return g.on and !g.waiting;
+    }
+
     /// True once, when the running grace period is over at `now_ns`: the deadline is the normal one from here.
     pub fn tick(g: *Grace, now_ns: u64) bool {
-        if (!g.on or g.waiting or now_ns < g.until) return false;
+        if (!g.running() or now_ns < g.until) return false;
         g.on = false;
         return true;
     }
@@ -762,11 +767,14 @@ test "the grace deadline: the long one from a begin, its span from the first req
     try std.testing.expect(!g.tick(3731 * sec));
     g.use(3732 * sec); // (no grace running: nothing)
     try std.testing.expect(!g.on);
-    // a re-arm begins another one; its round follows at once
+    // A re-arm resets grace. Only the first offloaded verify or pass starts the clock.
     try std.testing.expect(g.begin(5000 * sec));
-    g.use(5000 * sec);
-    try std.testing.expect(!g.tick(5119 * sec));
-    try std.testing.expect(g.tick(5120 * sec));
+    try std.testing.expect(!g.running());
+    g.use(5001 * sec);
+    try std.testing.expect(g.running());
+    try std.testing.expect(!g.tick(5121 * sec - 1));
+    try std.testing.expect(g.tick(5121 * sec));
+    try std.testing.expect(!g.running());
     // off: no span, or a grace deadline no longer than the normal one
     var none: Grace = .{ .normal = 500_000, .long = 5_000_000, .span_ns = 0 };
     try std.testing.expect(!none.begin(5));
