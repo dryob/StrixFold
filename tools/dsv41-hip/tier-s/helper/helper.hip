@@ -1052,12 +1052,14 @@ int main(int argc,char** argv){try {
     const char* arch=arch_env&&*arch_env?arch_env:(serve?"gfx1201":"gfx1151");
     const bool prefill=serve && getenv("TF_P5_PREFILL_PACK") && *getenv("TF_P5_PREFILL_PACK");
     if(prefill){
-        // The host pins the device and all bridges. Do not load a P14 pack
-        // on a boot where the actual amdgpu level could not be confirmed.
-        std::string level;
+        // The production container bind-mounts the host policy read-only.
+        // Without that opt-in (manual P14 windows), still require peak.
+        std::string policy, level;
+        std::ifstream("/etc/tier-s/power") >> policy;
         std::ifstream("/sys/bus/pci/devices/0000:05:00.0/power_dpm_force_performance_level") >> level;
         fprintf(stderr,"P14 boot pid=%d level=%s mono_ns=%llu\n",getpid(),level.empty()?"unavailable":level.c_str(),(unsigned long long)ns());
-        require(level=="profile_peak","P14 needs host R9700 profile_peak");
+        if(policy=="auto") require(level=="auto","P14 needs host R9700 auto");
+        else require(level=="profile_peak","P14 needs host R9700 profile_peak");
     }
     int num=0,rate=0;hipDeviceProp_t prop{};
     HIP(hipGetDeviceCount(&num));require(num==1,"expected one isolated HIP device");
