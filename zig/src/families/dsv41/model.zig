@@ -177,10 +177,11 @@ pub fn interiorCuts(start: usize, end: usize, replay: usize) [2]usize {
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
 pub const frame_protocol = 7;
 
-/// Negotiated before verify: OFF keeps the legacy frame; enabled modes add a mode byte, and check needs an ACK.
 const sampled_head = @import("sampled_head.zig");
 const index_rows = @import("prefill_index_rows.zig");
 
+/// The ranks negotiate argmax and sampled heads independently. With both off, verify keeps its legacy frame.
+/// Enabling either adds a mode byte. Only `.candidates` adds a width byte and only `.check` requires a follower ACK.
 pub const HeadArgmax = enum { off, on, check };
 
 pub fn headArgmaxFrom(v: ?[]const u8) error{BadSetting}!HeadArgmax {
@@ -3230,7 +3231,7 @@ test "TF_DS_ROUND_ENGRAM_ROWS: off keeps the stock plan; 1 and check come after 
     try std.testing.expect(std.mem.endsWith(u8, with_loop, " round_engram_rows=check" ++ " loop=2:effort_think:3e19999a:0101010101010101010101010101010101010101010101010101010101010101"));
     // every optional setting at its longest still fits Model.open's buffer
     const id16 = "0123456789abcdef";
-    const longest = try Model.planText(&buf, .{ .loop_key = p.loop_key, .drafts = false, .engram = false, .graphs = false, .pool = 16777216, .context = 10485760, .streams = max_streams, .round_rows = 48, .replay_floor = false, .aux = "index,hc,gate,idxw,rope", .gather = try Model.gatherOrder(&gb, chunk_rows, false, false), .engram_rows = false, .deploy = id16, .bundle = id16, .conf = id16, .strict = false, .disk = true, .edit = "dual3-" ++ id16, .hc_inline = true, .image_rows = image_rows_max, .shared_fuse = true, .r9700 = true, .embed_link = true, .draft_experts = true, .keep_grain = 16, .head_argmax = .check, .round_engram = .check });
+    const longest = try Model.planText(&buf, .{ .loop_key = p.loop_key, .drafts = false, .engram = false, .graphs = false, .pool = 16777216, .context = 10485760, .streams = max_streams, .round_rows = 48, .replay_floor = false, .aux = "index,hc,gate,idxw,rope", .gather = try Model.gatherOrder(&gb, chunk_rows, false, false), .engram_rows = false, .deploy = id16, .bundle = id16, .conf = id16, .strict = false, .disk = true, .edit = "dual3-" ++ id16, .hc_inline = true, .image_rows = image_rows_max, .shared_fuse = true, .r9700 = true, .embed_link = true, .draft_experts = true, .keep_grain = 16, .vision = id16 ++ "-" ++ id16, .head_argmax = .check, .round_engram = .check });
     try std.testing.expect(std.mem.indexOf(u8, longest, " head_ack=1 round_engram_rows=check loop=2:") != null);
 }
 
