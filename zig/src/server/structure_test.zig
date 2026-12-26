@@ -5,13 +5,15 @@ const std = @import("std");
 const api = @import("engine_api");
 const server = @import("root.zig");
 const json = server.json;
+const chat = @import("chat.zig");
 const model_text = @import("model_text.zig");
 const openai = @import("openai.zig");
 const errors = @import("errors.zig");
 const Conn = @import("http_conn.zig").Conn;
 
-/// Bytes as tokens; every prompt renders as "prompt". `dsml`: a template the DeepSeek-V4.1 dialect reads.
+/// Bytes as tokens plus </think>; every prompt renders as "prompt". `dsml`: a template the DeepSeek-V4.1 dialect reads.
 const TestText = struct {
+    const think_end = 256;
     dsml: bool = false,
 
     fn text(t: *@This()) model_text.Text {
@@ -30,8 +32,8 @@ const TestText = struct {
         return decoded;
     }
 
-    fn tokenId(_: *anyopaque, _: []const u8) ?u32 {
-        return null;
+    fn tokenId(_: *anyopaque, piece: []const u8) ?u32 {
+        return if (std.mem.eql(u8, piece, "</think>")) think_end else null;
     }
 
     fn tokenString(_: *anyopaque, a: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
@@ -39,7 +41,7 @@ const TestText = struct {
     }
 
     fn vocabSize(_: *anyopaque) u32 {
-        return 256;
+        return think_end + 1;
     }
 
     fn eosIds(_: *anyopaque) []const u32 {
@@ -142,6 +144,64 @@ fn send(e: *Engine, dsml: bool, body: []const u8) !Seen {
 }
 
 const user = "\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":8";
+
+fn checkForcedClose(fields: []const u8, loop_guard: bool, first: ?u32) !void {
+    const gpa = std.testing.allocator;
+    var e: Engine = .{};
+    var text: TestText = .{};
+    var srv = try server.Server.init(gpa, std.testing.io, e.engine(), text.text(), .{
+        .served_name = "test-model",
+        .model_ids = &.{"test-model"},
+        .loop_guard = loop_guard,
+        // Use the default answer reserve unless overridden, then request the same budget explicitly.
+        .thinking_budget = if (!loop_guard and std.c.getenv("TF_THINK_ANSWER_RESERVE") != null) 4 else 0,
+    }, null);
+    defer srv.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var cx: errors.Cx = .{ .a = arena.allocator() };
+    var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = cx.a };
+    const prepared = try chat.prepare(srv, &cx, .{
+        .messages = (try json.parse(cx.a, "[{\"role\":\"user\",\"content\":\"x\"}]")).ok,
+        .fields = (try json.parse(cx.a, fields)).ok,
+        // A one-token limit leaves no reserve, so only the loop guard requests a close.
+        .max_tokens = if (loop_guard) 1 else 8,
+    }, openai.Gone{ .conn = &conn });
+    defer chat.release(srv, prepared.preparing);
+    const r = prepared.request;
+    try std.testing.expectEqual(loop_guard, r.loop_guard);
+    try std.testing.expectEqual(@as(u32, if (loop_guard) 0 else 4), r.think_budget);
+    try std.testing.expectEqual(TestText.think_end, r.think_end);
+    const valid = first orelse {
+        try std.testing.expect(r.structure == null);
+        return std.testing.expectEqualSlices(u32, &.{ '\n', TestText.think_end, '\n', '\n' }, r.think_close);
+    };
+
+    const spec = r.structure.?;
+    try std.testing.expectEqual(r.think_end, spec.after);
+    const vocab = try api.grammar.vocab.forTest(gpa, &.{}, 1);
+    defer vocab.deinit(gpa);
+    var diag: api.grammar.Diag = .{};
+    const c = try api.grammar.Constraint.init(gpa, vocab, spec, r.eos, &diag);
+    defer c.deinit();
+    try std.testing.expectEqual(.waiting, c.cur_phase);
+    c.reset(r.think_close);
+    try std.testing.expectEqual(.active, c.cur_phase);
+    try std.testing.expect(c.allows(valid) and !c.allows('?') and !c.allows('\n'));
+    try std.testing.expectEqualSlices(u32, &.{ '\n', TestText.think_end }, r.think_close);
+}
+
+test "the answer reserve's forced close leaves the JSON grammar active" {
+    try checkForcedClose("{\"response_format\":{\"type\":\"json_object\"}}", false, '{');
+}
+
+test "the loop guard's forced close leaves guided_choice active" {
+    try checkForcedClose("{\"guided_choice\":[\"yes\",\"no\"]}", true, 'y');
+}
+
+test "an unstructured forced close keeps the blank line after thinking" {
+    try checkForcedClose("{}", false, null);
+}
 
 test "a schema reaches the engine that enforces it" {
     var e: Engine = .{};
