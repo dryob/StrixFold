@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run rank.sh on fake homes with real serve_lib and env -i; no engine or GPU lock."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,24 @@ class RankScratchTest(unittest.TestCase):
                 mock.write_text("#!/bin/bash\n" + body)
                 mock.chmod(0o700)
 
+            bundle = root / "bundle"
+            (bundle / "model").mkdir(parents=True)
+            for leaf in ("config.json", "tokenizer.json", "chat_template.jinja"):
+                (bundle / "model" / leaf).touch()
+            (bundle / "dsv41_token_map.json").touch()
+            caches = []
+            for rank in (0, 1):
+                name = f"rank{rank}of2-test.bin"
+                cache = bundle / f"rank{rank}" / "rank-cache"
+                cache.mkdir(parents=True)
+                (cache / name).touch()
+                caches.append({"rank": rank, "build": {"report": {"file": name}}})
+            manifest = json.dumps({"rank_caches": caches}).encode()
+            (bundle / "inputs_manifest.json").write_bytes(manifest)
+            config = (HERE.parent / "serve.conf").read_text() + (
+                f"\nENGINE_CPUS=0\nBUNDLE='{bundle}'\nBUNDLE_SHA256={hashlib.sha256(manifest).hexdigest()}\n"
+                "ENGRAM_DIR='$BUNDLE/model'\nKIT_SUBDIR=ds-kit\nVERIFY_REPORT=0\n"
+            )
             homes = {}
             for rank, binary in [(0, "tensorfold-native"), (1, "tf-dsv41-lanes")]:
                 home = root / f"rank {rank}"
@@ -46,10 +65,12 @@ class RankScratchTest(unittest.TestCase):
                 shutil.copyfile(HERE.parent / "serve_lib.sh", tools / "serve_lib.sh")
                 conf = home / "tfp/run/conf/my.conf"
                 conf.parent.mkdir(parents=True)
-                conf.write_text((HERE.parent / "serve.conf").read_text() + "\nENGINE_CPUS=0\n")
+                conf.write_text(config)
                 (deploy / "DEPLOY.json").write_text('{"commit":"test"}')
                 kit = deploy / "ds-kit"
                 kit.mkdir()
+                (kit / "manifest.json").touch()
+                (kit / "engram.json").touch()
                 for rope in ("plain-cos", "plain-sin", "compressed-cos", "compressed-sin"):
                     with (kit / f"rope-{rope}.f32").open("wb") as table:
                         table.truncate(16384 * 128)

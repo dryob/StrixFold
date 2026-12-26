@@ -244,10 +244,10 @@ pub const Round = struct {
     gl: u64, // fp32 [R, D / 256, experts]: the gate's chunk sums
     pick: u64, // int32 [R, slots]
     mw: u64, // fp32 [R, slots]
-    // a block whose shared expert runs alone (weights.Layer.shared; zero when none does): the routed slots' picks and
-    // weights [R, slots - 1], its gate / up (fp32 [R, I]) and their activation (bf16 [R, I])
+    // Routed picks and weights [R, slots - 1] when the shared expert runs separately or its table slot is skipped.
     pick_r: u64 = 0,
     mw_r: u64 = 0,
+    // A separate shared expert's gate / up (fp32 [R, I]) and their activation (bf16 [R, I]).
     sh_g: u64 = 0,
     sh_u: u64 = 0,
     sh_h: u64 = 0,
@@ -310,6 +310,26 @@ pub const Round = struct {
     }
     fn moeOut(rd: *const Round, e: *const Engine) u64 {
         return e.sendOf(rd.pm, rd.gm, rd.r * e.c.hidden * 4);
+    }
+
+    fn allocSharedScratch(rd: *Round, e: *const Engine, a: *prompt.Arena, skip_table: bool) !void {
+        const R = e.round_rows;
+        rd.pick_r = 0;
+        rd.mw_r = 0;
+        rd.sh_g = 0;
+        rd.sh_u = 0;
+        rd.sh_h = 0;
+        const shared = for (e.w.layers) |lay| {
+            if (lay.shared) |sh| break sh;
+        } else null;
+        if (shared == null and !skip_table) return;
+        const bytes = R * (e.slots() - 1) * 4;
+        rd.pick_r = try a.take(bytes);
+        rd.mw_r = try a.take(bytes);
+        const sh = shared orelse return;
+        rd.sh_g = try a.take(R * sh.w1.n * 4);
+        rd.sh_u = try a.take(R * sh.w3.n * 4);
+        rd.sh_h = try a.take(R * sh.w1.n * 2);
     }
 
     pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, context_cap: usize) !Round {
@@ -404,23 +424,10 @@ pub const Round = struct {
         rd.mw = try a.take(R * e.slots() * 4);
         rd.pm = try a.take(R * d * 4);
         rd.gm = try a.take(e.world * R * d * 4);
-        rd.pick_r = 0;
-        rd.mw_r = 0;
-        rd.sh_g = 0;
-        rd.sh_u = 0;
-        rd.sh_h = 0;
+        try rd.allocSharedScratch(e, a, canSkipTable(e, std.c.getenv("TF_DS_ROUND_TWICE")));
         rd.sh_y = 0;
         rd.shared_overlap = false;
         rd.shared_side = null;
-        for (w.layers) |lay| {
-            const sh = lay.shared orelse continue;
-            rd.pick_r = try a.take(R * (e.slots() - 1) * 4);
-            rd.mw_r = try a.take(R * (e.slots() - 1) * 4);
-            rd.sh_g = try a.take(R * sh.w1.n * 4);
-            rd.sh_u = try a.take(R * sh.w3.n * 4);
-            rd.sh_h = try a.take(R * sh.w1.n * 2);
-            break;
-        }
         rd.mw_z = 0;
         for (w.layers) |lay| if (lay.shared_fused) {
             rd.mw_z = try a.take(R * e.slots() * 4);
@@ -1245,13 +1252,18 @@ pub const Graphs = struct {
         };
         var graph = try gpu.graph.endCapture(e.s);
         defer graph.deinit();
-        var exec = try graph.instantiate();
+        try g.launchNew(key, e.s, try graph.instantiate(), start, cy.*);
+    }
+
+    fn launchNew(g: *Graphs, key: Key, s: gpu.Stream, fresh: gpu.graph.Exec, start: Carry, end: Carry) !void {
+        var exec = fresh;
         errdefer exec.deinit();
+        try g.map.ensureUnusedCapacity(g.gpa, 1);
+        try exec.launchOn(s);
         g.tick += 1;
-        try g.map.put(g.gpa, key, .{ .exec = exec, .start = start, .end = cy.*, .used = g.tick });
+        g.map.putAssumeCapacityNoClobber(key, .{ .exec = exec, .start = start, .end = end, .used = g.tick });
         g.captured += 1;
         if (g.captured % 32 == 0) std.log.info("dsv41: graphs: {d} captured, {d} kept, {d} dropped (TF_DS_GRAPHS_MAX {d})", .{ g.captured, g.map.count(), g.dropped, g.cap });
-        try exec.launchOn(e.s);
     }
 
     /// The offload's grace period ended: the stretches captured under it go (their awaits hold the grace deadline; the
@@ -1303,6 +1315,15 @@ pub var skip_file: ?[*:0]const u8 = null;
 
 /// A test's switch (model.zig TF_DS_ROUND_TWICE=2): this round leaves every shared expert out, whatever the mode.
 pub var force_skip: bool = false;
+
+// Size for any round on either rank. The helper can re-arm, the probe file can appear, and
+// Model.verify sets force_skip for TF_DS_ROUND_TWICE=2 only after Round.init.
+fn canSkipTable(e: *const Engine, twice: ?[*:0]const u8) bool {
+    if (two2d(e) != null) return false;
+    if (force_skip or (!e.base_view and (r9700.shared or skip_file != null))) return true;
+    const v = twice orelse return false;
+    return (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 0) == 2;
+}
 
 /// The round's skip bits from skip_file: FILE itself: both; FILE.t: the table blocks; FILE.e: the blocks apart.
 fn skipMode() u8 {
@@ -1750,12 +1771,169 @@ fn stamp(eh: *const prompt.EngramHost) u64 {
     return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
 }
 
+fn checkSharedScratch(e: *const Engine, twice: ?[*:0]const u8, expected: [3]u64, separate: bool) !void {
+    // Reserved block metadata exercises Arena.take without a driver.
+    var a: prompt.Arena = .{ .d = undefined, .n = 1, .cur = 0 };
+    a.blocks[0] = .{ .d = undefined, .ptr = 0x1000, .len = 1 << 20 };
+    var rd: Round = undefined;
+    try rd.allocSharedScratch(e, &a, canSkipTable(e, twice));
+    try std.testing.expectEqualSlices(u64, &expected, &.{ rd.pick_r, rd.mw_r, a.used });
+    if (separate) {
+        try std.testing.expect(rd.sh_g > rd.mw_r and rd.sh_u > rd.sh_g and rd.sh_h > rd.sh_u);
+    } else try std.testing.expect(rd.sh_g == 0 and rd.sh_u == 0 and rd.sh_h == 0);
+}
+
+test "round shared scratch: TP2 table-only offload needs just the routed picks and weights" {
+    const saved = .{ r9700.shared, r9700.tripped, r9700.plain_round, force_skip, skip_file };
+    defer {
+        r9700.shared, r9700.tripped, r9700.plain_round, force_skip, skip_file = saved;
+    }
+    r9700.shared = true;
+    r9700.tripped = false;
+    r9700.plain_round = false;
+    force_skip = false;
+    skip_file = null;
+    var c: @import("config.zig").Config = undefined;
+    c.top_k = 6;
+    const linear: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 1152, .k2 = 0 };
+    const sh: weights.SharedFfn = .{ .w1 = linear, .w3 = linear, .w2 = undefined };
+    var layers = [_]weights.Layer{ .{ .idx = 0, .ratio = 0 }, .{ .idx = 1, .ratio = 0 } };
+    var w: weights.Weights = undefined;
+    w.layers = &layers;
+    var e: Engine = undefined;
+    e.c = &c;
+    e.w = &w;
+    e.world = 2;
+    e.two = null;
+    e.round_rows = default_rows;
+    e.base_view = false;
+    e.r9 = null; // rank 1 also drops the shared slot
+    try std.testing.expect(e.sharedOffload());
+
+    // pick_r, mw_r (256-byte aligned), requested bytes. Loop-only strips leave unadapted passes in the table.
+    const compact = [3]u64{ 0x1000, 0x1200, 768 };
+    const none = [3]u64{ 0, 0, 0 };
+    try checkSharedScratch(&e, null, compact, false);
+    layers[1].loop_shared = sh;
+    e.round_rows = max_rows;
+    try checkSharedScratch(&e, null, .{ 0x1000, 0x1500, 2304 }, false);
+    e.round_rows = default_rows;
+    r9700.tripped = true;
+    try std.testing.expect(!e.sharedOffload());
+    try checkSharedScratch(&e, null, compact, false); // re-arm can enable offload later
+    r9700.tripped = false;
+    e.base_view = true;
+    try checkSharedScratch(&e, null, none, false);
+    e.base_view = false;
+    r9700.shared = false;
+    try checkSharedScratch(&e, null, none, false);
+    try checkSharedScratch(&e, "1", none, false);
+    try checkSharedScratch(&e, "2", compact, false);
+    force_skip = true;
+    try checkSharedScratch(&e, null, compact, false);
+    force_skip = false;
+    skip_file = "probe";
+    try checkSharedScratch(&e, null, compact, false);
+    skip_file = null;
+
+    // Mixed and separate layouts still share one compact pair and one gate / up / activation set.
+    const separate = [3]u64{ 0x1000, 0x1200, 768 + 16 * 1152 * (4 + 4 + 2) };
+    layers[1].loop_shared = null;
+    layers[1].shared = sh;
+    try checkSharedScratch(&e, null, separate, true);
+    r9700.shared = true;
+    try checkSharedScratch(&e, null, separate, true);
+    layers[0].shared = sh;
+    try checkSharedScratch(&e, null, separate, true);
+}
+
 test "context buckets as graph.py makes them" {
     try std.testing.expectEqual(@as(usize, 1024), bucketFor(1, 1 << 20));
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(2230, 1 << 20));
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(4096, 1 << 20));
     try std.testing.expectEqual(@as(usize, 8192), bucketFor(4097, 1 << 20));
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(5000, 4096));
+}
+
+/// A graph handle backed by host counters for the round and draft cache tests.
+pub const FakeGraphExec = struct {
+    fail: bool = false,
+    launches: usize = 0,
+    releases: usize = 0,
+
+    pub fn exec(f: *FakeGraphExec, d: *gpu.Driver) gpu.graph.Exec {
+        if (gpu.backend == .hip) {
+            d.api.hipGraphLaunch = launch;
+            d.api.hipGraphExecDestroy = destroy;
+        } else {
+            d.api.cuGraphLaunch = launch;
+            d.api.cuGraphExecDestroy = destroy;
+        }
+        return .{ .d = d, .handle = @ptrCast(f) };
+    }
+
+    fn launch(handle: gpu.abi.GraphExec, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+        const f: *FakeGraphExec = @ptrCast(@alignCast(handle.?));
+        f.launches += 1;
+        return if (f.fail) gpu.abi.error_not_ready else gpu.abi.success;
+    }
+
+    fn destroy(handle: gpu.abi.GraphExec) callconv(.c) gpu.abi.Result {
+        const f: *FakeGraphExec = @ptrCast(@alignCast(handle.?));
+        f.releases += 1;
+        return gpu.abi.success;
+    }
+};
+
+test "round graph cache owns the exec only after a successful first launch" {
+    const t = std.testing;
+    const key: Graphs.Key = .{ .rows = 1, .bucket = 1024, .stretch = 0 };
+    const start: Carry = .{ .h = 1, .spare = 2, .pre = 3, .pre_f = 4 };
+    var end = start;
+    end.kk = 7;
+    end.has_cand = true;
+    var d: gpu.Driver = undefined;
+    var e: Engine = undefined;
+    e.s = .{ .d = &d, .handle = null };
+    var oom: FakeGraphExec = .{};
+    var failed: FakeGraphExec = .{ .fail = true };
+    var good: FakeGraphExec = .{};
+    {
+        var g = Graphs.init(t.failing_allocator);
+        defer g.deinit();
+        try t.expectError(error.OutOfMemory, g.launchNew(key, e.s, oom.exec(&d), start, end));
+        try t.expectEqual(0, g.count());
+        try t.expectEqual(0, oom.launches);
+        try t.expectEqual(1, oom.releases);
+        g.gpa = t.allocator;
+        try t.expectError(error.NotReady, g.launchNew(key, e.s, failed.exec(&d), start, end));
+        try t.expectEqual(0, g.count());
+        try t.expectEqual(1, failed.launches);
+        try t.expectEqual(1, failed.releases);
+        try t.expectEqual(0, g.tick);
+        try t.expectEqual(0, g.captured);
+        try t.expectEqual(0, g.replayed);
+        try t.expectEqual(0, g.dropped);
+
+        try g.launchNew(key, e.s, good.exec(&d), start, end);
+        try t.expectEqual(1, g.map.get(key).?.used);
+        var cy = start;
+        var rd: Round = undefined;
+        try g.run(key, &e, &rd, undefined, undefined, &.{}, &cy, 0, 1);
+        try t.expectEqualDeep(end, cy);
+        try t.expectEqual(end.kk, rd.kk);
+        try t.expect(rd.has_cand);
+        try t.expectEqual(1, g.count());
+        try t.expectEqual(1, g.captured);
+        try t.expectEqual(1, g.replayed);
+        try t.expectEqual(2, g.tick);
+        try t.expectEqual(g.tick, g.map.get(key).?.used);
+        try t.expectEqual(2, good.launches);
+        try t.expectEqual(0, good.releases);
+    }
+    try t.expectEqual(1, oom.releases);
+    try t.expectEqual(1, failed.releases);
+    try t.expectEqual(1, good.releases);
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

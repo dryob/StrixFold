@@ -25,11 +25,11 @@ Measured on two Strix Halo nodes (gfx1151) with the card on rank 0's host, `L2_P
 |---|---|---|
 | `tier-s.env.example` | — | the local settings (copy to `/etc/tier-s/tier-s.env`; **never commit it**) |
 | `install.sh` | root, rank 0 host | `render DIR` (write the units into DIR), `stage` (copy scripts, write the units), `enable`, `disable` |
-| `tier-s.sh` | root, rank 0 host | `boot`, `guard`, `recycle`, `status`, `on`, `off` (and the unit helpers `helper-pre`, `rank0-pre`, `rank0-stop`) |
+| `tier-s.sh` | root, rank 0 host | `boot`, `guard`, `recycle`, `status`, `on`, `off`, installer check `check-no-card` and unit helpers `helper-pre`, `rank0-pre`, `rank0-stop` |
 | `r9-pin.sh` | root | pins the card at `profile_peak` and keeps its PCIe path out of runtime PM |
 | `ups.py` | root | read-only NUT query (optional) |
 | `rank.sh` | the ranks' containers | launches one rank with the safety build, mode `r9` |
-| `rank1-drop-in.conf`, `rank1-stop.sh` | rank 1 host (user unit) | makes the unit that starts rank 1 run `rank.sh 1 r9` |
+| `50-tier-s.conf` (rendered), `rank1-stop.sh` | rank 1 host (user unit) | makes the unit that starts rank 1 run `rank.sh 1 r9` |
 | `helper/` | build once | `helper.hip`, `slab.h`, `build.sh` (builds the helper and its `.hsaco` kernels from this repo's kernel sources) |
 
 The scripts contain no host name, address, path or service name: everything comes from the env file, and the names of further units or containers that may hold a GPU process beside the attached card come from `/etc/tier-s/gpu-allow` (local to the machine, optional, one name a line, `#` comments; without it `tier-s.sh rank0-pre` accepts only the helper's and rank 0's units). `install.sh render /tmp/units` shows the exact units without touching the system.
@@ -47,15 +47,19 @@ The scripts contain no host name, address, path or service name: everything come
    Run the command from `tools/dsv41-hip/tier-s`. Omit `--edit` for a plain pack. The helper's shared kernels
    require K2 8 or 10. Existing `TFP5WG01` packs still load; rank-k edits use `TFP5WG02` and a rebuilt helper kit.
    The rank compares the helper's pack edit ID before using it.
-3. Rank 0 host, as root: copy `tier-s.env.example` to `/etc/tier-s/tier-s.env`, fill it in; copy `rank.sh`, `install.sh`, `tier-s.sh`, `r9-pin.sh`, `ups.py` to `$TIER_S_DIR/ops/` (`rank.sh` also to `$TIER_S_DIR/`); `install.sh stage`; `install.sh enable`; reboot (or `systemctl start tier-s-boot tier-s-rank0`).
-4. Rank 1 host: copy `rank.sh`, `rank1-stop.sh` to `$TIER_S_DIR/`; install `rank1-drop-in.conf` as `~/.config/systemd/user/<rank1 unit>.service.d/50-tier-s.conf`; `systemctl --user daemon-reload`; restart the unit.
+3. On rank 0 as root, copy `tier-s.env.example` to `/etc/tier-s/tier-s.env` and fill it in. Copy `rank.sh`, `install.sh`, `tier-s.sh`, `r9-pin.sh`, `ups.py` to `$TIER_S_DIR/ops/` (`rank.sh` also to `$TIER_S_DIR/`). Run `install.sh render DIR` into an existing directory, then `install.sh stage` with the same settings.
+4. On rank 1, copy `rank.sh` and `rank1-stop.sh` to `~/tier-s/`. Install **only the rendered** `DIR/50-tier-s.conf` from rank 0 as `~/.config/systemd/user/<rank1 unit>.service.d/50-tier-s.conf`. Run `systemctl --user daemon-reload` and restart the unit. On rank 0 run `install.sh enable` and reboot (or `systemctl start tier-s-boot tier-s-rank0`).
 5. `tier-s.sh status` on the rank 0 host.
+
+`TIER_S_L2` sets `R9_L2` on both ranks. The default `1` keeps `prefix-r9-l21` and the original config hash. Setting `0` selects `prefix-r9-l20`. Before changing it, stop the pair and check both cache directories (rule 6 below). Update `rank.sh` on both hosts, render and stage again, and replace the follower drop-in before restarting the pair.
+
+With sf-disk enabled, the `r9` launchers distinguish `0`, `1` and a missing override (`prefix-r9`) in the handshake's `conf=` field. A stale choice fails before the ranks reconcile. This check leaves the disk keys unchanged and cannot detect a wrong or empty local `prefix-root`.
 
 You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9700-attach.sh`): a fail-closed script that authorizes the dock, resizes BAR0 to 32 GiB and probes amdgpu, refusing while a non-isolated GPU process exists. It is host-specific (dock UUID) and not part of this directory.
 
 ## What it does
 
-- **Boot** (`tier-s-boot`, before rank 0): attach the card, pin `profile_peak` and `power/control=on` on the whole PCIe path, check ASPM is off on the path, the MES firmware is the tested one, no driver alert is in the kernel log, then start the isolated helper unit and wait for `READY`. Any failure: no helper, rank 0 still starts and serves **plain** (the same build with the offload off: production's bytes).
+- **Boot** (`tier-s-boot`, before rank 0) checks `/run/tier-s/attached` and PCI presence even with mode off. An existing latch, a visible card or an inconclusive probe keeps the latch set and leaves the current helper and guard state alone. Otherwise, when enabled, boot sets the latch before authorizing the dock, pins `profile_peak` and `power/control=on` on the PCIe path, checks ASPM, MES firmware and the kernel log, then starts the isolated helper and waits for `READY`. Rank 0 can still start isolated and serve **plain** without a helper.
 - **Settle rule**: a card that Linux used less than `TIER_S_SETTLE` (13 min) ago is not attached at boot: an attach 30 s after a restart left the card without a driver (MES `SET_HW_RSRC` failed), while every attach after 13+ min idle worked. The boot then starts plain; the guard attaches by itself once the card has settled (stops rank 0, attach, helper, starts rank 0: one pair restart), at most twice. A failed attach is not retried in place.
 - **Guard** (`tier-s-guard`, every 20 s): writes `profile_peak` again if it ever changes; on a kernel driver alert, a missing helper or an UPS not on line power (two polls) it **degrades**: the helper is stopped, rank 0 replays the round and serves plain, nothing restarts, the card stays untouched. Telemetry every 60 s.
 - **In the engine** (`TF_DS_R9700_*`): per-round deadline (5 ms) with a replay without the offload, a non-finite reply refuses the round, a sticky breaker that re-arms after `TF_DS_R9700_REARM_S` (30 s, at most 20 times), a helper heartbeat (`TF_DS_R9700_STALE_MS`), rounds above `TF_DS_R9700_ROWS` rows (16) run plain.
@@ -112,4 +116,6 @@ An orphaned slab request (`done_seq != req_seq`) prevents either re-arm. Restart
 
 ## Rollback (no card)
 
-`install.sh disable` on the rank 0 host (turns the units off, re-enables the old user units), remove the rank 1 drop-in, restart the rank 0 host (the card leaves the bus), start the old rank units. The engine and the conf (`serve.conf`) were never changed by this kit.
+1. If the card is attached or `/run/tier-s/attached` exists, run `/usr/local/libexec/tier-s/tier-s.sh off` on rank 0 and check that it succeeds. This changes the next boot only. Have the operator restart that host in a maintenance window to detach the card. Never delete the latch or drop-ins by hand.
+2. On a clean no-card boot, run `install.sh disable` with the matching staged `tier-s.sh`. Its `check-no-card` requires an absent latch and a successful empty PCI probe before and after stopping the Tier S units. Each stop must succeed and report `inactive`. Only then does the installer set mode off, disable the system units, remove the Tier S user-unit interlocks and re-enable the old user units. Repeating `disable` on a clean host is safe.
+3. On any failure, leave the old units off and investigate. A failed probe or unconfirmed stop sets the latch for the rest of the boot. Do not retry a failed GPU stop. After a successful rollback, remove the rank 1 drop-in and start the old rank units. The engine and `serve.conf` are unchanged.

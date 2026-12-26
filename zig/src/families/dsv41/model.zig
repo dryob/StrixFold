@@ -12,6 +12,7 @@ const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
 const loop_mod = @import("loop.zig");
+const loop_kernels = @import("loop_kernels.zig");
 const tri_basic = @import("tri_basic.zig");
 const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
@@ -613,6 +614,12 @@ pub const Model = struct {
         m.tail.enabled = allow_helper and (if (std.c.getenv("TF_DS_TAIL_LIVE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
         if (m.tail.enabled and (gpu.backend != .hip or o.world != 2 or exec_rows != 4096 or keep_grain != 256 or o.open_coll == null or
             std.c.getenv("TF_DS_TAIL_CAPTURE") != null or std.c.getenv("TF_DS_ZIP_TAIL_TRACE") != null)) return error.BadSetting;
+        // TF_DS_TAIL_FROM=F (every rank alike, 15..18): the helper runs F..19; the handshake refuses a mismatch
+        m.tail.from = try @import("tail_state.zig").parseFrom(if (std.c.getenv("TF_DS_TAIL_FROM")) |v| std.mem.span(v) else null);
+        m.tail.client.first = m.tail.from;
+        if (m.tail.enabled and o.rank == 0) m.tail.result_dump = if (std.c.getenv("TF_DS_TAIL_RESULT_DUMP")) |v| std.mem.span(v) else null;
+        if (m.tail.enabled and m.tail.from != @import("tail_state.zig").default_from)
+            std.log.info("dsv41: P14 tail runs layers {d}..19 on the helper (TF_DS_TAIL_FROM)", .{m.tail.from});
         const tail_socket = if (m.tail.enabled and o.rank == 0)
             std.c.getenv("TF_DS_TAIL_SOCKET") orelse return error.BadSetting
         else
@@ -693,6 +700,12 @@ pub const Model = struct {
             std.log.info("dsv41: TF_DS_DRAFT_EXPERTS=r9700: the expert tables of the drafter's {d} blocks ({d} routed experts and the shared one each) are not loaded on this rank ({d:.2} GiB of its rank cache left out); rank 0 sends each block's MoE rows to the R9700 helper, and no drafts are asked while the helper is not usable", .{ ds.blocks.len, c.draft_experts, @as(f64, @floatFromInt(m.w.left_out)) / (1 << 30) });
         }
 
+        // Pin the exact code object through the handshake, even if its path is replaced during startup.
+        var loop_buf: [144]u8 = undefined;
+        const loop_path = if (loop_cfg.enabled()) std.mem.span(std.c.getenv("LOOP_MODULE")) else null;
+        const loop = try loopIdentity(gpa, io, c.layers, loop_cfg, loop_path, &loop_buf);
+        defer if (loop.image) |image| gpa.free(image);
+
         // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
         // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
         // over the links
@@ -702,17 +715,22 @@ pub const Model = struct {
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
             var plan: [768]u8 = undefined;
-            var id = try m.identity(o, loop_cfg, &plan);
+            var id = try m.identity(o, loop.key, &plan);
             // Never seed the ordinary disk namespace with experimental tail state.
-            m.plan_text = if (m.tail.enabled) try std.fmt.allocPrint(a, "{s} r9_tail_v2=1", .{id.plan}) else try a.dupe(u8, id.plan);
+            var from_buf: [24]u8 = undefined;
+            const from_flag = if (m.tail.enabled and m.tail.from != @import("tail_state.zig").default_from)
+                try std.fmt.bufPrint(&from_buf, " r9_tail_from={d}", .{m.tail.from})
+            else
+                "";
+            m.plan_text = if (m.tail.enabled) try std.fmt.allocPrint(a, "{s} r9_tail_v2=1{s}", .{ id.plan, from_flag }) else try a.dupe(u8, id.plan);
             // Refuse mixed binaries at the identity handshake; the startup frame does not change the disk plan.
             const ready_flag = " engram_startup=1";
             const keep_flag = " inline_keep=1"; // snap_save also carries the absolute cut; disk layout unchanged
             const tail_flag = " r9_tail_v2=1";
             const pair_flag = " prompt_batch=1"; // handshake only: no change to the ordinary prompt-cache namespace
             const sampled_flag = sampled_head.planTag(m.sampled_enabled);
-            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len + pair_flag.len + sampled_head.plan_tag.len]u8 = undefined;
-            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "", if (m.prompt_batch) pair_flag else "", sampled_flag });
+            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len + from_buf.len + pair_flag.len + sampled_head.plan_tag.len]u8 = undefined;
+            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "", from_flag, if (m.prompt_batch) pair_flag else "", sampled_flag });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
@@ -810,15 +828,14 @@ pub const Model = struct {
         errdefer m.unloadKernels();
         errdefer if (m.r9) |*x| x.close();
         if (r9700.shared and (gpu.backend != .hip or sp.world != 2)) return error.NotPortedYet;
+        if (gpu.backend == .hip) if (loop.image) |image| {
+            var arch_buf: [256]u8 = undefined;
+            const arch = try ctx.arch(&arch_buf);
+            try m.ops.loadLoop(gpa, d, std.mem.sliceTo(arch, ':'), image);
+        };
+        errdefer if (gpu.backend == .hip) m.ops.unloadLoop();
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
-        if (gpu.backend == .hip and loop_cfg.enabled()) {
-            var arch_buf: [256]u8 = undefined;
-            const path = std.c.getenv("LOOP_MODULE") orelse return error.MissingLoopModule;
-            const arch = try ctx.arch(&arch_buf);
-            try m.ops.loadLoop(gpa, io, d, std.mem.sliceTo(arch, ':'), std.mem.span(path));
-        }
-        errdefer if (gpu.backend == .hip) m.ops.unloadLoop();
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
         // TF_DS_HEAD_ARGMAX needs the kit's glue.argmax_half and glue.head_merge (a kit without them refuses it here)
         if (m.sampled_enabled and m.ops.head_topk == null) return error.NoHeadTopkKernel;
@@ -1196,7 +1213,7 @@ pub const Model = struct {
 
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
-    fn identity(m: *const Model, o: Options, loop_cfg: loop_mod.EnvConfig, buf: []u8) !coll.Identity {
+    fn identity(m: *const Model, o: Options, loop_key: []const u8, buf: []u8) !coll.Identity {
         var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "" };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
@@ -1211,10 +1228,9 @@ pub const Model = struct {
         // rank caches) and serve.conf's hash, each a 16-hex prefix; the KV caches' formats; strict mode
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [128]u8 = undefined;
-        var loop_buf: [144]u8 = undefined;
         var dual_buf: [22]u8 = undefined;
         id.plan = try planText(buf, .{
-            .loop_key = if (gpu.backend == .hip) try loopIdentity(m.gpa, m.io, m.cfg.layers, loop_cfg, &loop_buf) else "",
+            .loop_key = loop_key,
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
             .graphs = o.graphs,
@@ -1252,16 +1268,29 @@ pub const Model = struct {
         return tri_hc.inline_mix;
     }
 
-    // Hash the contents, not the local name: the two ranks can stage the
-    // same export in different paths. OFF never opens an adapter file.
-    fn loopIdentity(a: std.mem.Allocator, io: std.Io, n_layers: usize, cfg: loop_mod.EnvConfig, buf: []u8) ![]const u8 {
-        if (!cfg.enabled()) return "";
+    const LoopIdentity = struct {
+        key: []const u8 = "",
+        image: ?loop_kernels.Image = null,
+    };
+
+    const loop_files = [_][]const u8{ "loop.json", "entry.safetensors", "core/adapter_config.json", "core/adapter.safetensors", "coda/adapter_config.json", "coda/adapter.safetensors" };
+
+    // The ranks can stage the same export and module under different paths. OFF opens neither.
+    fn loopIdentity(a: std.mem.Allocator, io: std.Io, n_layers: usize, cfg: loop_mod.EnvConfig, module_path: ?[]const u8, buf: []u8) !LoopIdentity {
+        if (!cfg.enabled()) return .{};
         const dir = cfg.dir orelse return error.MissingLoopDir;
+        const image = try loop_kernels.readImage(a, io, module_path orelse return error.MissingLoopModule);
+        errdefer a.free(image);
         const mode = @tagName(cfg.mode);
         const Sha = std.crypto.hash.sha2.Sha256;
         var digest = Sha.init(.{});
         try loop_mod.hashAdapterFiles(a, io, dir, n_layers, &digest);
-        return loopKey(buf, mode, cfg.omega, digest.finalResult());
+        // The same loop identity covers both the negotiated plan and sf-disk's namespace.
+        // Use the bytes that will be loaded, not the rank-local module path.
+        var module_hash: [Sha.digest_length]u8 = undefined;
+        Sha.hash(image, &module_hash, .{});
+        digest.update(&module_hash);
+        return .{ .key = try loopKey(buf, mode, cfg.omega, digest.finalResult()), .image = image };
     }
 
     fn loopKey(buf: []u8, mode: []const u8, omega: f32, digest: [32]u8) ![]const u8 {
@@ -1986,7 +2015,7 @@ pub const Model = struct {
             }
         };
         var early_rows: usize = std.math.maxInt(usize); // the Engram layer whose rows the layer before read early
-        const stop: usize = if (m.tail.running) 18 else cut;
+        const stop: usize = if (m.tail.running) m.tail.from else cut;
         for (0..stop) |li| {
             const lay = e.w.layers[li];
             // halves: the next layer's Engram projections and phase-0 gathers ride in this layer, A's after B's attention
@@ -2029,7 +2058,7 @@ pub const Model = struct {
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
                 // At this point the fused L18 mix posted L17 exactly once; pre is
                 // still the FFN carry. The independent replay repeats only the mix.
-                if (capture and li == 18) try m.dumpTail(ch.start, "in", &.{
+                if (capture and li == m.tail.from) try m.dumpTail(ch.start, "in", &.{
                     .{ch.h, ch.n*4*5120*2}, .{ch.pre, ch.n*4*4}, .{ch.cidx, ch.n*512*8},
                     .{m.view.comp_codes[14] + ch.start/2*256, ch.n/2*256},
                     .{m.view.comp_scales[14] + ch.start/2*32, ch.n/2*32},
@@ -2070,9 +2099,9 @@ pub const Model = struct {
             // The helper reconstructs the L18 mix without posting a second time.
             if (n != 4096 or s != 2048 or start + n > replay or sh[0].kv_layer != 14 or sh[1].kv_layer != 14 or
                 sh[0].kk != 512 or sh[1].kk != 512) return error.OutOfStep;
-            try prompt.attnMixes(e, hs[0], 18);
+            try prompt.attnMixes(e, hs[0], m.tail.from);
             if (pend) |q| try e.comm.gatherEnd(q, e.s);
-            try prompt.attnMixes(e, hs[1], 18);
+            try prompt.attnMixes(e, hs[1], m.tail.from);
             try m.tail.stage(m, hs, start);
             return false;
         }
@@ -2088,14 +2117,16 @@ pub const Model = struct {
             for (hs, 0..) |half, i| {
                 const rb = e.ringBytes();
                 const rings = if (i == 0) e.cuts[0].buf else 0;
-                try m.dumpTail(half.start, "out", &.{
+                // the helper's reply layout: the four L20 planes, then one ring per helper layer (from..19)
+                var out: [4 + 20 - @import("tail_state.zig").min_from]TailPlane = undefined;
+                out[0..4].* = .{
                     .{m.view.comp_codes[20]+half.start*256, half.n*256},
                     .{m.view.comp_scales[20]+half.start*32, half.n*32},
                     .{m.view.idx_codes[20]+half.start*64, half.n*64},
                     .{m.view.idx_scales[20]+half.start*4, half.n*4},
-                    .{if (i == 0) rings + 18*rb else m.ring_view[18], rb},
-                    .{if (i == 0) rings + 19*rb else m.ring_view[19], rb},
-                });
+                };
+                for (m.tail.from..20, 4..) |li, j| out[j] = .{ if (i == 0) rings + li*rb else m.ring_view[li], rb };
+                try m.dumpTail(half.start, "out", out[0 .. 4 + 20 - m.tail.from]);
             }
         }
         if (!past) return false;
@@ -2128,7 +2159,8 @@ pub const Model = struct {
 
     // Diagnostic replay only, never for scored runs. Capture one synthetic cold
     // request in a fresh private directory. No file is read by a serving rank.
-    fn dumpTail(m: *Model, start: usize, kind: []const u8, planes: []const struct {u64,usize}) !void {
+    const TailPlane = struct { u64, usize };
+    fn dumpTail(m: *Model, start: usize, kind: []const u8, planes: []const TailPlane) !void {
         var size: usize = 0;
         for (planes) |plane| size += plane[1];
         const bytes = try m.gpa.alloc(u8, size);
@@ -2896,6 +2928,70 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     try std.testing.expect(!@hasField(Options, "disk") or (Options{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = .{ 0, 0, 0, 0 }, .port = 0 }).disk == false);
 }
 
+test "loop plan pins LOOP_MODULE bytes across a path replacement and ignores paths when disabled" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var buf: [3][144]u8 = undefined;
+    for (0..2) |depth| {
+        const off = try Model.loopIdentity(a, io, 40, .{ .depth = depth }, "relative.hsaco", &buf[0]);
+        try std.testing.expectEqualStrings("", off.key);
+        try std.testing.expect(off.image == null);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const cfg: loop_mod.EnvConfig = .{ .depth = 2, .dir = dir };
+    try std.testing.expectError(error.MissingLoopModule, Model.loopIdentity(a, io, 40, cfg, null, &buf[0]));
+    try tmp.dir.createDirPath(io, "core");
+    try tmp.dir.createDirPath(io, "coda");
+    for (Model.loop_files) |leaf| {
+        const bytes = if (std.mem.eql(u8, leaf, "loop.json"))
+            \\{"format":"sushi-dsv41-loop-v1","core":[24,36]}
+        else if (std.mem.endsWith(u8, leaf, ".json")) "{}" else leaf;
+        try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = bytes });
+    }
+
+    // A gfx1151 ELF header without metadata stops at the parser, before any driver call.
+    var elf: [64]u8 = @splat(0);
+    @memcpy(elf[0..6], "\x7fELF\x02\x01");
+    std.mem.writeInt(u16, elf[18..20], gpu.hsaco.em_amdgpu, .little);
+    std.mem.writeInt(u32, elf[48..52], gpu.hsaco.machOf("gfx1151").?, .little);
+    for ([_][]const u8{ "a.hsaco", "b.hsaco" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &elf });
+    const path = try tmp.dir.realPathFileAlloc(io, "a.hsaco", a);
+    defer a.free(path);
+    const other = try tmp.dir.realPathFileAlloc(io, "b.hsaco", a);
+    defer a.free(other);
+    const first = try Model.loopIdentity(a, io, 40, cfg, path, &buf[0]);
+    defer a.free(first.image.?);
+    const same = try Model.loopIdentity(a, io, 40, cfg, other, &buf[1]);
+    defer a.free(same.image.?);
+    try std.testing.expectEqualStrings(first.key, same.key);
+
+    elf[48] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.hsaco", .data = &elf });
+    const changed = try Model.loopIdentity(a, io, 40, cfg, path, &buf[2]);
+    defer a.free(changed.image.?);
+    try std.testing.expect(!std.mem.eql(u8, first.key, changed.key));
+    var d: gpu.Driver = undefined;
+    var ops: ops_mod.Ops = undefined;
+    ops.loop_module = null;
+    try std.testing.expectError(error.NoMetadata, ops.loadLoop(a, &d, "gfx1151", first.image.?));
+    try std.testing.expectError(error.NoKernelImage, ops.loadLoop(a, &d, "gfx1151", changed.image.?));
+}
+
+fn adapterIdentity(a: std.mem.Allocator, io: std.Io, n_layers: usize, cfg: loop_mod.EnvConfig, buf: []u8) ![]const u8 {
+    if (!cfg.enabled()) return "";
+    const dir = cfg.dir orelse return error.MissingLoopDir;
+    const mode = @tagName(cfg.mode);
+    const Sha = std.crypto.hash.sha2.Sha256;
+    var digest = Sha.init(.{});
+    try loop_mod.hashAdapterFiles(a, io, dir, n_layers, &digest);
+    return Model.loopKey(buf, mode, cfg.omega, digest.finalResult());
+}
+
 test "loop identity follows optional configs and the loaded adapter layers" {
     const io = std.testing.io;
     const a = std.testing.allocator;
@@ -2907,8 +3003,8 @@ test "loop identity follows optional configs and the loaded adapter layers" {
     var buf: [144]u8 = undefined;
     var other: [144]u8 = undefined;
 
-    try std.testing.expectEqualStrings("", try Model.loopIdentity(a, .failing, 40, .{ .dir = dir }, &buf));
-    try std.testing.expectError(error.FileNotFound, Model.loopIdentity(a, io, 40, cfg, &buf));
+    try std.testing.expectEqualStrings("", try adapterIdentity(a, .failing, 40, .{ .dir = dir }, &buf));
+    try std.testing.expectError(error.FileNotFound, adapterIdentity(a, io, 40, cfg, &buf));
     try tmp.dir.createDirPath(io, "core");
     try tmp.dir.createDirPath(io, "coda");
     try tmp.dir.writeFile(io, .{ .sub_path = "loop.json", .data =
@@ -2922,7 +3018,7 @@ test "loop identity follows optional configs and the loaded adapter layers" {
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "coda/adapter.safetensors", .data = "coda" });
     // The original six-file digest, independent of the staging directory.
-    const complete = try Model.loopIdentity(a, io, 40, cfg, &buf);
+    const complete = try adapterIdentity(a, io, 40, cfg, &buf);
     try std.testing.expectEqualStrings(" loop=2:think:0:44beb0cba650d1dcd10a2a794a7b7d3fb6e3daa83e072045bdbebdbf0cd70b9b", complete);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter_config.json", .data =
@@ -2930,26 +3026,26 @@ test "loop identity follows optional configs and the loaded adapter layers" {
     });
     try tmp.dir.deleteFile(io, "core/adapter.safetensors");
     try std.testing.expectEqual(@as(u64, 1) << 37, try loop_mod.sharedLayerMask(a, io, 40, cfg));
-    const skipped = try Model.loopIdentity(a, io, 40, cfg, &other);
+    const skipped = try adapterIdentity(a, io, 40, cfg, &other);
     try std.testing.expect(!std.mem.eql(u8, complete, skipped));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter.safetensors", .data = "core" });
     try tmp.dir.deleteFile(io, "core/adapter_config.json");
     try std.testing.expectEqual(@as(u64, 0xfff) << 24 | @as(u64, 1) << 37, try loop_mod.sharedLayerMask(a, io, 40, cfg));
-    const fallback = try Model.loopIdentity(a, io, 40, cfg, &other);
+    const fallback = try adapterIdentity(a, io, 40, cfg, &other);
     try std.testing.expect(!std.mem.eql(u8, complete, fallback));
     try tmp.dir.deleteFile(io, "coda/adapter.safetensors");
-    try std.testing.expectError(error.FileNotFound, Model.loopIdentity(a, io, 40, cfg, &buf));
+    try std.testing.expectError(error.FileNotFound, adapterIdentity(a, io, 40, cfg, &buf));
 
     try tmp.dir.deleteFile(io, "coda/adapter_config.json");
     try std.testing.expectEqual(@as(u64, 0xfff) << 24, try loop_mod.sharedLayerMask(a, io, 40, cfg));
-    const empty = try Model.loopIdentity(a, io, 40, cfg, &buf);
+    const empty = try adapterIdentity(a, io, 40, cfg, &buf);
     try tmp.dir.writeFile(io, .{ .sub_path = "coda/adapter.safetensors", .data = "unused" });
-    try std.testing.expectEqualStrings(empty, try Model.loopIdentity(a, io, 40, cfg, &other));
+    try std.testing.expectEqualStrings(empty, try adapterIdentity(a, io, 40, cfg, &other));
     try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter.safetensors", .data = "changed" });
-    try std.testing.expect(!std.mem.eql(u8, empty, try Model.loopIdentity(a, io, 40, cfg, &other)));
+    try std.testing.expect(!std.mem.eql(u8, empty, try adapterIdentity(a, io, 40, cfg, &other)));
     try tmp.dir.deleteFile(io, "core/adapter.safetensors");
-    try std.testing.expectError(error.FileNotFound, Model.loopIdentity(a, io, 40, cfg, &other));
+    try std.testing.expectError(error.FileNotFound, adapterIdentity(a, io, 40, cfg, &other));
 }
 
 test "loop identity distinguishes missing config slots and propagates input errors" {
@@ -2968,23 +3064,22 @@ test "loop identity distinguishes missing config slots and propagates input erro
     try tmp.dir.writeFile(io, .{ .sub_path = "loop.json", .data =
         \\{"format":"sushi-dsv41-loop-v1","core":[24,40],"adapters":{"core":{"layers":[]}}}
     });
-    try std.testing.expectError(error.FileNotFound, Model.loopIdentity(a, io, 40, cfg, &buf));
+    try std.testing.expectError(error.FileNotFound, adapterIdentity(a, io, 40, cfg, &buf));
     try tmp.dir.writeFile(io, .{ .sub_path = "entry.safetensors", .data = "entry" });
     try tmp.dir.createDirPath(io, "core");
     try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter_config.json", .data = "{}" });
-    const first = try Model.loopIdentity(a, io, 40, cfg, &buf);
+    const first = try adapterIdentity(a, io, 40, cfg, &buf);
     try tmp.dir.rename("core", tmp.dir, "coda", io);
-    try std.testing.expect(!std.mem.eql(u8, first, try Model.loopIdentity(a, io, 40, cfg, &other)));
+    try std.testing.expect(!std.mem.eql(u8, first, try adapterIdentity(a, io, 40, cfg, &other)));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "coda/adapter_config.json", .data = "[]" });
-    try std.testing.expectError(error.BadLoopConfig, Model.loopIdentity(a, io, 40, cfg, &buf));
+    try std.testing.expectError(error.BadLoopConfig, adapterIdentity(a, io, 40, cfg, &buf));
     try tmp.dir.writeFile(io, .{ .sub_path = "coda/adapter_config.json", .data = "!" });
-    try std.testing.expectError(error.SyntaxError, Model.loopIdentity(a, io, 40, cfg, &buf));
+    try std.testing.expectError(error.SyntaxError, adapterIdentity(a, io, 40, cfg, &buf));
     try tmp.dir.deleteFile(io, "coda/adapter_config.json");
     try tmp.dir.writeFile(io, .{ .sub_path = "core", .data = "" });
-    try std.testing.expectError(error.NotDir, Model.loopIdentity(a, io, 40, cfg, &buf));
+    try std.testing.expectError(error.NotDir, adapterIdentity(a, io, 40, cfg, &buf));
 }
-
 test "loop plan separates the sf-disk namespace and chain by actual adapter, omega and mode" {
     const di = @import("disk_identity.zig");
     var host = std.heap.ArenaAllocator.init(std.testing.allocator);

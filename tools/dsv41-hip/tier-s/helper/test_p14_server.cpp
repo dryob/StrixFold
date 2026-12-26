@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -34,7 +35,7 @@ struct SocketPath {
 
 struct Client {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    explicit Client(const std::string& path, bool bound=false) {
+    explicit Client(const std::string& path, bool bound=false, uint64_t first=18) {
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
         check(path.size() < sizeof(address.sun_path), "fixture path length");
@@ -45,6 +46,15 @@ struct Client {
               ::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "connect");
         uint8_t hello[8];
         read(hello, sizeof(hello));
+        if (first != 18) {
+            // TFP14UP4: first layer, bound flag, edit identity (u64 each)
+            check(!std::memcmp(hello, "TFP14UP4", 8), "boot acknowledgement for another first layer");
+            uint8_t fields[24];
+            read(fields, sizeof(fields));
+            auto le = [&](unsigned at) { uint64_t v = 0; for (unsigned i = 0; i < 8; ++i) v |= uint64_t(fields[at + i]) << (8 * i); return v; };
+            check(le(0) == first && le(8) == uint64_t(bound) && le(16) == (bound ? 0x0807060504030201 : 0), "UP4 fields");
+            return;
+        }
         check(!std::memcmp(hello, bound ? "TFP14UP3" : "TFP14UP2", 8), "boot acknowledgement");
         if(bound) {
             read(hello, sizeof(hello));
@@ -124,9 +134,9 @@ void reply_header(const Client& c, Header expected) {
     check(actual == expected, "stale or malformed reply identity");
 }
 
-void reply(const Client& c, const Header& expected, uint8_t batch) {
+void reply(const Client& c, const Header& expected, uint8_t batch, size_t size = output_bytes) {
     reply_header(c, expected);
-    std::vector<uint8_t> body(output_bytes);
+    std::vector<uint8_t> body(size);
     c.read(body.data(), body.size());
     for (size_t i = 0; i < body.size(); ++i)
         check(body[i] == uint8_t(batch + i / 1'024'000 + i % 251), "reply content/order");
@@ -176,6 +186,30 @@ struct Backend {
         }
     }
 };
+
+// A helper running L15..L19 (TF_DS_TAIL_FROM=15) greets TFP14UP4 and replies with five rings per half.
+struct Layered : Backend {
+    static constexpr size_t bytes = 2 * (2048 * 356 + 5 * 144 * 512 * 2);
+    Layered() { result.resize(bytes); }
+    int first_layer() const { return 15; }
+    size_t output_bytes() const { return result.size(); }
+};
+
+void layered_boot() {
+    static_assert(Layered::bytes == 2'932'736);
+    for (bool bound : {false, true}) {
+        SocketPath path;
+        Layered b;
+        std::optional<uint64_t> id;
+        if (bound) id = 0x0807060504030201;
+        p14::Server server(b, path.path.c_str(), 8192, id);
+        Client rank(path.path, bound, 15);
+        const auto h = request(0, 0), next = request(0, 1, 4096);
+        header(rank,h); half(rank,0,UINT32_MAX); half(rank,1,1023); reply(rank,h,0,Layered::bytes);
+        header(rank,next); half(rank,0,2047); half(rank,1,3071); reply(rank,next,1,Layered::bytes);
+        b.await({"reset", "A", "compute0", "B", "compute2048", "0", "A", "compute4096", "B", "compute6144", "4096"});
+    }
+}
 
 void bound_boot() {
     SocketPath path;
@@ -392,13 +426,14 @@ int main() {
     try {
         clean_eof();
         bound_boot();
+        layered_boot();
         boot_restart();
         ordering();
         reject_bad_identities();
         recover_failed_batches();
         shutdown_and_ownership();
         backend_failure();
-        std::puts("P14 AF_UNIX integration tests passed (8 scenarios)");
+        std::puts("P14 AF_UNIX integration tests passed (9 scenarios)");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "P14 test: %s\n", e.what());
         return 1;

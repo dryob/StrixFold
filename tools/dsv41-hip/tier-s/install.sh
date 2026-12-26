@@ -1,11 +1,11 @@
 #!/usr/bin/bash
 # install.sh: root, on the rank 0 host. Installs the permanent Tier S units. Usage: install.sh render DIR | stage | enable | disable
-#   render DIR  writes the four unit files into DIR (nothing is installed: look at what would run)
+#   render DIR  writes the four local units and the follower's 50-tier-s.conf into DIR (nothing is installed)
 #   stage       scripts and unit files only (nothing runs, production untouched)
 #   enable      mode on, units enabled; the old user units in TIER_S_OLD_USER_UNITS disabled; the units in TIER_S_BLOCK_UNITS (anything
 #               that can start a GPU process, e.g. a fail-over service) get a drop-in that keeps them from starting while the card is
 #               attached. Does not start rank 0: that is the caller's step (a restart of the host, or `systemctl start tier-s-boot tier-s-rank0`).
-#   disable     back to the old units (the restart of the host is the caller's step)
+#   disable     restore the old units only on a clean no-card boot (see README.md)
 set -eu
 # Local settings (untracked, root-owned): /etc/tier-s/tier-s.env, see tier-s.env.example. TIER_S_ENV overrides the path.
 ENVF=${TIER_S_ENV:-/etc/tier-s/tier-s.env}
@@ -26,6 +26,38 @@ MOUNTS=${TIER_S_RANK0_MOUNTS:--v $h:$h -v /var/tmp:/var/tmp -v /etc/localtime:/e
 asuser() { runuser -u "$u" -- env HOME="$h" XDG_RUNTIME_DIR=/run/user/$uid "$@"; }
 units() { # DIR: the four unit files
   local U=$1
+  local power=/etc/tier-s/power helper_mounts= helper_env=
+  # Match tier-s.sh power(). Only expose the explicit auto policy, never its parent.
+  if [[ -f $power && ! -L $power && $(<"$power") == auto ]]; then
+    helper_mounts+=" -v $power:/etc/tier-s/power:ro"
+  fi
+
+  # Validate the private P14 inputs before writing any units. The kit stays under /w/p14.
+  local pack=${TIER_S_P14_PACK:-} socket_dir=${TIER_S_P14_SOCKET_DIR:-} path
+  if [[ -n $pack || -n $socket_dir ]]; then
+    if [[ -z $pack || -z $socket_dir ]]; then
+      echo "set TIER_S_P14_PACK and TIER_S_P14_SOCKET_DIR together" >&2
+      return 2
+    fi
+    for path in "$pack" "$socket_dir"; do
+      # One literal systemd argument and one Podman volume source per path.
+      if [[ ! $path =~ ^/[A-Za-z0-9_./+-]+$ || $(realpath -e -- "$path") != "$path" ]]; then
+        echo "P14 requires existing, canonical absolute paths without special characters" >&2
+        return 2
+      fi
+    done
+    if [[ ! -f $pack ]]; then
+      echo "TIER_S_P14_PACK must be a regular file" >&2
+      return 2
+    fi
+    if [[ ! -d $socket_dir || $(stat -c '%u:%a' -- "$socket_dir") != "$uid:700" ||
+          -z $(find "$socket_dir" -maxdepth 0 -empty -print) ]]; then
+      echo "TIER_S_P14_SOCKET_DIR must be an empty 0700 directory owned by $u" >&2
+      return 2
+    fi
+    helper_mounts+=" -v $pack:/p14.bin:ro -v $socket_dir:/p14:rw"
+    helper_env+=" TF_P5_PREFILL_PACK=/p14.bin TF_P5_PREFILL_SOCKET=/p14/tail.sock TF_P5_PREFILL_SINGLE_STREAM=0"
+  fi
   cat > "$U"/tier-s-boot.service <<E
 [Unit]
 Description=Tier S: attach the R9700, pin it at profile_peak, start the helper (before DS41 rank 0)
@@ -59,7 +91,7 @@ TimeoutStopSec=8
 KillMode=mixed
 Restart=no
 ExecStartPre=+$D/tier-s.sh helper-pre
-ExecStart=/usr/bin/podman run --rm --pull=never --network=none --userns=keep-id --group-add keep-groups --security-opt label=disable --cgroups=disabled --ulimit memlock=8388608:8388608 --ulimit core=0:0 --name tier-s-helper -e HSA_CU_MASK -e TF_P5_DRAFTER_PACK -e TF_P5_DRX_* -e TF_P5_STATS_EVERY --device=/dev/kfd -v /dev/dri:/dev/dri:ro -v $DIR/run:/w:ro -v $WDIR:/weights:ro --shm-size=8m -v /dev/shm/tf-r9700-slab-w61:/dev/shm/tf-r9700-slab -w /w $image /usr/bin/taskset -c $HCPU /usr/bin/env -u ROCR_VISIBLE_DEVICES -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES HSA_ENABLE_SDMA=0 HSA_ENABLE_PEER_SDMA=0 TF_DS_R9700_SLAB=/dev/shm/tf-r9700-slab /w/helper serve /weights/weights.bin /w
+ExecStart=/usr/bin/podman run --rm --pull=never --network=none --userns=keep-id --group-add keep-groups --security-opt label=disable --cgroups=disabled --ulimit memlock=8388608:8388608 --ulimit core=0:0 --name tier-s-helper -e HSA_CU_MASK -e TF_P5_DRAFTER_PACK -e TF_P5_DRX_* -e TF_P5_STATS_EVERY --device=/dev/kfd -v /dev/dri:/dev/dri:ro -v $DIR/run:/w:ro -v $WDIR:/weights:ro$helper_mounts --shm-size=8m -v /dev/shm/tf-r9700-slab-w61:/dev/shm/tf-r9700-slab -w /w $image /usr/bin/taskset -c $HCPU /usr/bin/env -u ROCR_VISIBLE_DEVICES -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES HSA_ENABLE_SDMA=0 HSA_ENABLE_PEER_SDMA=0 TF_DS_R9700_SLAB=/dev/shm/tf-r9700-slab$helper_env /w/helper serve /weights/weights.bin /w
 E
   cat > "$U"/tier-s-rank0.service <<E
 [Unit]
@@ -100,8 +132,32 @@ RestartSec=10
 WantedBy=multi-user.target
 E
 }
+if [[ ${1:-} == render || ${1:-} == stage ]]; then
+  case $L2 in 0|1) ;; *) echo "TIER_S_L2 must be 0 or 1" >&2; exit 2;; esac
+fi
 case "${1:-}" in
-render) units "${2:?usage: install.sh render DIR}"; echo "rendered into $2: $(ls "$2"/tier-s-*.service | xargs)";;
+render)
+  units "${2:?usage: install.sh render DIR}"
+  cat > "$2/50-tier-s.conf" <<E
+# Install the 50-tier-s.conf from install.sh render in ~/.config/systemd/user/ds41-rank1.service.d/ on the follower.
+# Rank 1 of the permanent Tier S pair: the same safety build, mode r9 and L2_PREFETCH=$L2 as rank 0, in a podman exec of the
+# strixfold container like the window pairs. The unit keeps its name: a failover watcher (DS41_UNIT=ds41-rank1) still stops / starts it.
+# Type=simple + Restart=always: after a rank 0 host restart the process leaves by itself (rank 0 gone) and comes back linking again.
+[Unit]
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+RemainAfterExit=no
+TimeoutStartSec=infinity
+TimeoutStopSec=70
+Restart=always
+RestartSec=20
+ExecStart=
+ExecStop=
+ExecStart=/usr/bin/podman exec -e R9_L2=$L2 strixfold /bin/bash %h/tier-s/rank.sh 1 r9
+ExecStop=/usr/bin/podman exec strixfold /bin/bash %h/tier-s/rank1-stop.sh
+E
+  echo "rendered into $2: $(ls "$2"/tier-s-*.service "$2/50-tier-s.conf" | xargs)";;
 stage)
   install -d -m 755 $D /etc/tier-s /var/log/tier-s
   for f in tier-s.sh r9-pin.sh ups.py; do install -m 755 "$src/$f" "$D/$f"; done
@@ -121,9 +177,19 @@ enable)
   systemctl enable tier-s-boot.service tier-s-rank0.service tier-s-guard.service
   echo "enabled; old user units now: $(for o in $OLDUNITS; do echo -n "$o=$(asuser systemctl --user is-enabled $o 2>&1) "; done); blocked while attached: $(for b in $BLOCKUNITS; do test -e "$h/.config/systemd/user/$b.d/90-tier-s.conf" && echo -n "$b "; done)";;
 disable)
-  systemctl disable --now tier-s-guard.service tier-s-rank0.service tier-s-boot.service 2>/dev/null || true
-  systemctl stop tier-s-helper.service 2>/dev/null || true
-  $D/tier-s.sh off || true
+  "$D/tier-s.sh" check-no-card
+  # Quiesce the attach paths first. A failed stop must not disable any interlock.
+  for unit in tier-s-guard.service tier-s-boot.service tier-s-rank0.service tier-s-helper.service; do
+    if ! systemctl stop "$unit" || ! state=$(systemctl show -p ActiveState --value "$unit") || [ "$state" != inactive ]; then
+      echo "disable: could not confirm $unit stopped, keeping GPU interlocks" >&2
+      : >> /run/tier-s/attached
+      exit 1
+    fi
+  done
+  # An attach may have begun during the stops. Never clear its latch here.
+  "$D/tier-s.sh" check-no-card
+  "$D/tier-s.sh" off
+  systemctl disable tier-s-guard.service tier-s-rank0.service tier-s-boot.service
   for b in $BLOCKUNITS; do rm -f "$h/.config/systemd/user/$b.d/90-tier-s.conf"; rmdir "$h/.config/systemd/user/$b.d" 2>/dev/null || true; done
   asuser systemctl --user daemon-reload
   [ -z "$OLDUNITS" ] || asuser systemctl --user enable $OLDUNITS

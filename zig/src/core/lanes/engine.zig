@@ -112,6 +112,7 @@ pub const Engine = struct {
 
     /// A stream whose prompt is in takes its first token and joins the rounds.
     fn enter(e: *Engine, s: *Stream) !void {
+        errdefer e.unread.clearRetainingCapacity();
         if (s.isCancelled()) { // cancelled in its last chunk: no first token
             e.backend.release(s);
             return error.Cancelled;
@@ -172,8 +173,16 @@ pub const Engine = struct {
         e.release(s);
     }
 
+    /// Release the decode lanes still owned by the engine, including any that finished mid-round.
+    pub fn discardLive(e: *Engine) void {
+        for (e.live.items) |s| e.release(s);
+        e.live.clearRetainingCapacity();
+    }
+
     /// One round for every live stream (Python `_family_step`).
     pub fn step(e: *Engine) !void {
+        // A later request must not resolve logged draws from lanes the host is about to discard.
+        errdefer e.unread.clearRetainingCapacity();
         _ = e.arena.reset(.retain_capacity);
         const a = e.arena.allocator();
         try trail.event(e, &.{ f("ev", str("step")), f("index", int(e.steps)) });
@@ -208,10 +217,15 @@ pub const Engine = struct {
             }
         }
         try trail.resolve(e);
+        // Once compaction starts, finish it even if the log fails. A partial list can duplicate a
+        // survivor or still point at a released stream when the host discards the failed round.
+        var log_error: ?anyerror = null;
         var kept: usize = 0;
         for (e.live.items) |s| {
             if (s.finished) {
-                try trail.finish(e, s);
+                if (log_error == null) trail.finish(e, s) catch |err| {
+                    log_error = err;
+                };
                 e.release(s);
                 continue;
             }
@@ -219,6 +233,7 @@ pub const Engine = struct {
             kept += 1;
         }
         e.live.shrinkRetainingCapacity(kept);
+        if (log_error) |err| return err;
         try trail.state(e);
     }
 

@@ -62,15 +62,20 @@ pub const Entry = enum {
     }
 };
 
+/// The caller owns this snapshot from the rank handshake through Module.load.
+pub const Image = []align(16) const u8;
+
+pub fn readImage(a: std.mem.Allocator, io: std.Io, path: []const u8) !Image {
+    if (!std.fs.path.isAbsolute(path)) return error.ModuleNeedsAbsolutePath;
+    return std.Io.Dir.cwd().readFileAllocOptions(io, path, a, .limited(16 << 20), .@"16", null);
+}
+
 pub const Module = struct {
     module: gpu.Module,
     functions: std.EnumArray(Entry, gpu.Function),
 
-    pub fn load(a: std.mem.Allocator, io: std.Io, d: *const gpu.Driver, arch: []const u8, path: []const u8) !Module {
+    pub fn load(a: std.mem.Allocator, d: *const gpu.Driver, arch: []const u8, image: Image) !Module {
         if (!std.mem.eql(u8, arch, "gfx1151")) return error.UnsupportedArch;
-        if (!std.fs.path.isAbsolute(path)) return error.ModuleNeedsAbsolutePath;
-        const image = try std.Io.Dir.cwd().readFileAllocOptions(io, path, a, .limited(16 << 20), .@"16", null);
-        defer a.free(image);
         try gpu.checkImage(image, arch);
         if (std.mem.readInt(u64, image[40..48], .little) >= image.len) return error.NoKernelImage;
         var arena = std.heap.ArenaAllocator.init(a);

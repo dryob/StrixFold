@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tier-s/rank.sh RANK MODE: the permanent DS41 pair (Tier S): one rank in a fresh container of the strixfold image, the safety
 # build (w61-safety 0687c24) from this directory. Copy of probe/rank.sh (the soak and the A/B windows ran it) with here=${TIER_S_DIR:-$HOME/tier-s}.
-# Units pass R9_PROD=1 (production host and port), R9_L2=1 (L2_PREFETCH on both ranks), R9_DEADLINE_US=5000.
+# Units pass R9_L2 (default 1) on both ranks, R9_PROD=1 (production host and port) and R9_DEADLINE_US=5000 on rank 0.
 set -euo pipefail
 umask 077
 RANK=$1
@@ -17,7 +17,7 @@ serve_load "$RANK"
 # R9_L2 (0 | 1, the SAME on both ranks): this start's L2_PREFETCH instead of the conf's (production's conf has 0).
 # serve_env / serve_cmd below turn it into TF_DS_L2_PREFETCH + DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1 (rank 0) and
 # --prefetch (rank 1), exactly as the conf's own value would.
-case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; esac
+case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; "") ;; *) die "R9_L2 must be 0 or 1";; esac
 pd=$here/prefix-$MODE${R9_L2:+-l2$R9_L2}
 # this host's prompt-cache directory elsewhere (a roomier filesystem the container mounts): its parent's path in $here/prefix-root
 [ -s "$here/prefix-root" ] && pd=$(head -n 1 "$here/prefix-root")/prefix-$MODE${R9_L2:+-l2$R9_L2}
@@ -26,15 +26,23 @@ if [ -e "$here/head-argmax" ]; then
   HEAD_ARGMAX=$(head -n 1 "$here/head-argmax")
   serve_head_argmax_check
 fi
-serve_env
-serve_cmd
+# Check inputs from the rank's working directory before serve_env can create the disk cache.
+cd "$here"
+BIN=$here/bin
 extra=(TF_DS_PROMPT_DISK_DIR="$pd")
+case $MODE in
+  r9|newkit|twice|twice2)
+    KIT=$here/kit/gfx1151/dsv41
+    # serve_env sets this on rank 0. Rank 1 also gets --hip-kit from serve_cmd.
+    [ "$RANK" = 0 ] || extra+=(TENSORFOLD_HIP_KERNELS="$KIT");;
+esac
+serve_cmd
+serve_check "${SERVE_CMD[0]}"
+serve_env
 # R9_PROBE=1 (a measurement, both ranks alike): while $here/skip exists a decode round leaves the shared expert out
 # (round.zig skipMode), so the replies are not the model's. Off unless asked: a file must not change a serving pair.
 [ "${R9_PROBE:-0}" = 1 ] && extra+=(TF_DS_R9700_PROBE="$here/skip")
 [ "$MODE" = fuse ] && extra+=(TF_DS_SHARED_FUSE=1)
-# the probe build's own kit (r9700.hip's kernels), both ranks alike: the handshake compares its manifest
-kit=$here/kit/gfx1151/dsv41
 if [ "$MODE" = r9 ]; then
   extra+=(TF_DS_R9700=shared TF_DS_R9700_SLAB=/dev/shm/tf-r9700-slab-w61 TF_DS_R9700_DEADLINE_US="${R9_DEADLINE_US:-300}")
 fi
@@ -42,25 +50,15 @@ fi
 [ "$MODE" = twice ] && extra+=(TF_DS_ROUND_TWICE=1)
 # twice2: every round runs once with every shared expert left out (results dropped), then again as it should
 [ "$MODE" = twice2 ] && extra+=(TF_DS_ROUND_TWICE=2)
-if [ "$MODE" = r9 ] || [ "$MODE" = newkit ] || [ "$MODE" = twice ] || [ "$MODE" = twice2 ]; then
-  extra+=(TENSORFOLD_HIP_KERNELS="$kit")
-  for ((i=0;i<${#SERVE_CMD[@]}-1;i++)); do
-    if [[ ${SERVE_CMD[i]} == --hip-kit ]]; then SERVE_CMD[i+1]=$kit; fi
-  done
-fi
 if [ "$RANK" = 0 ]; then
-  SERVE_CMD[0]=$here/bin/tensorfold-native
   for ((i=0;i<${#SERVE_CMD[@]}-1;i++)); do
     # (R9_PROD=1: the production host and port stay, the pair serves the real callers: the soak)
     if [[ -z ${R9_PROD:-} && ${SERVE_CMD[i]} == --host ]]; then SERVE_CMD[i+1]=127.0.0.1; fi
     if [[ -z ${R9_PROD:-} && ${SERVE_CMD[i]} == --port ]]; then SERVE_CMD[i+1]=18870; fi
   done
   extra+=(ROCR_VISIBLE_DEVICES=0)
-else
-  SERVE_CMD[0]=$here/bin/tf-dsv41-lanes
 fi
 mkdir -p "$pd"; rm -f "$here/skip" "$here/skip.t" "$here/skip.e"
-cd "$here"
 ulimit -c 0
 [ -n "${R9_SLAB:-}" ] && extra+=(TF_DS_R9700_SLAB="$R9_SLAB")
 # the safety branch's settings, when the caller passes them (rank 0)
@@ -86,6 +84,9 @@ if [ -s "$here/keep-grain" ]; then kg=$(tr -cd 0-9 < "$here/keep-grain" | head -
 if [[ -e "$here/tail-live" ]]; then
   extra+=(TF_DS_TAIL_LIVE=1)
   [[ $RANK != 0 ]] || extra+=(TF_DS_TAIL_SOCKET="$here/p14/tail.sock")
+  # the helper's first layer (TF_DS_TAIL_FROM, 15..18, EVERY rank alike: the same file on both hosts or on neither;
+  # the handshake refuses a pair that differs, and the helper's pack must be staged with the same --first-layer)
+  if [ -s "$here/tail-from" ]; then tf=$(tr -cd 0-9 < "$here/tail-from" | head -c 2); [ -n "$tf" ] && extra+=(TF_DS_TAIL_FROM="$tf"); fi
 fi
 [ -e "$here/prefill-wide" ] && extra+=(TF_DS_PREFILL_WIDE=1)
 # JM prefill: isolated staged launchers only; individual switches also work via extra.
@@ -129,5 +130,15 @@ fi
 # this host's CPU list for the rank (taskset -c syntax) instead of the conf's ENGINE_CPUS, in $here/engine-cpus: on the helper's host
 # it must leave out the helper's CPU (an engine thread on it delays the helper's poll, and a late reply trips the deadline)
 if [ -s "$here/engine-cpus" ]; then ec=$(head -n 1 "$here/engine-cpus" | tr -cd '0-9,-'); [ -n "$ec" ] && ENGINE_CPUS=$ec; fi
+# Before sf-disk reconciles, the handshake compares conf= (its first 16 hex digits). Keep the default -l21
+# identity and distinguish -l20 from no suffix. Neither the local prefix-root nor conf= enters the disk keys.
+if [[ $MODE == r9 && ${R9_L2:-} != 1 ]] && serve_disk_on; then
+  for i in "${!SERVE_ENV[@]}"; do
+    [[ ${SERVE_ENV[i]} == TF_DS_CONF=* ]] || continue
+    conf=$(printf '%s\n' "${SERVE_ENV[i]}" "R9_L2=${R9_L2:-}" | sha256sum | cut -d' ' -f1)
+    SERVE_ENV[i]=TF_DS_CONF=$conf
+    break
+  done
+fi
 # Keep the lock in the rank process, so a signal to this PID reaches the engine.
 exec flock -n -F /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"
