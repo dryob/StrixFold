@@ -3,7 +3,7 @@ name: Linux host checks
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, next]
 
 permissions:
   contents: read
