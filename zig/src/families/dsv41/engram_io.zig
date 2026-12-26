@@ -227,9 +227,9 @@ pub const Pool = struct {
         while (true) {
             const i = j.next.fetchAdd(1, .monotonic);
             if (i >= j.ids.len) return;
-            const id: u64 = @intCast(j.ids[i]);
-            const ok = id < j.t.rows;
-            if (ok) {
+            const row = j.ids[i];
+            if (row >= 0 and row < j.t.rows) {
+                const id: u64 = @intCast(row);
                 if (builtin.is_test) if (p.test_read_gate) |gate| gate.beforeRead(id);
                 const w = j.out_w[i * j.t.row_w ..][0..j.t.row_w];
                 const s = j.out_s[i * j.t.row_s ..][0..j.t.row_s];
@@ -308,6 +308,8 @@ test "rows of a toy table by id, on the pool" {
     defer pool.deinit(a);
     var w: [3 * 4]u8 = undefined;
     var s: [3]u8 = undefined;
+    try std.testing.expectError(error.ReadFailed, pool.gather(tab, &.{-1}, w[0..4], s[0..1]));
+    try std.testing.expectError(error.ReadFailed, pool.gatherDirect(tab, &.{ 5, -1, 2 }, &w, &s));
     try pool.gather(tab, &.{ 5, 0, 2 }, &w, &s);
     try std.testing.expectEqualSlices(u8, &.{ 20, 21, 22, 23, 0, 1, 2, 3, 8, 9, 10, 11 }, &w);
     try std.testing.expectEqualSlices(u8, &.{ 29, 24, 26 }, &s);
