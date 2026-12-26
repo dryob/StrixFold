@@ -972,6 +972,74 @@ test "co-tenant lease yields both ranks without touching the breaker or a pendin
     try std.testing.expect(f.onCard());
 }
 
+fn testPlainPreparation(fail_wire: bool) !void {
+    const saved = .{ cotenant.directory, r9700.shared, r9700.tripped, r9700.plain_round, r9700.rows_cap };
+    defer {
+        cotenant.directory, r9700.shared, r9700.tripped, r9700.plain_round, r9700.rows_cap = saved;
+    }
+    cotenant.directory = null;
+    r9700.shared = true;
+    r9700.tripped = false;
+    r9700.plain_round = false;
+    r9700.rows_cap = 1;
+    const trips = r9700.trips;
+    var m: Model = undefined;
+    m.io = std.testing.io;
+    m.base_model = null;
+    m.head_argmax = .off;
+    m.sampled_enabled = false;
+    m.loop = null;
+    var slab: [std.heap.page_size_min]u8 align(std.heap.page_size_min) = @splat(0);
+    std.mem.writeInt(u64, slab[512..520], r9700.monoNow(), .little);
+    m.r9 = @as(r9700.R9700, undefined);
+    m.r9.?.map = &slab;
+    m.r9.?.stale_ns = std.time.ns_per_s * 60;
+    m.r9.?.grace = .{ .normal = 1 };
+
+    // Build frames and count flushes, with no actual links to write to.
+    m.world = 1;
+    const a = std.testing.allocator;
+    var ln: Lanes = .{ .gpa = a, .m = &m, .peer = .{ .fd = -1 }, .step = 7 };
+    defer ln.wire.deinit(a);
+    defer ln.seqs[0].deinit(a);
+    var wins = [_]Win{.{ .slot = 0, .base = 0, .end = 2048, .start = 0, .absorb = false, .ids = &.{ 42, 43 } }};
+    // The plain header fits. Fail just the verify frame's growth or just the sequence's.
+    try ln.wire.buf.ensureTotalCapacityPrecise(a, if (fail_wire) 9 else 128);
+    if (fail_wire) try ln.seqs[0].ensureTotalCapacity(a, 2);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0, .resize_fail_index = 0 });
+    ln.gpa = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, ln.startVerify(&wins, .full, 0));
+    try std.testing.expectEqual(@as(u64, 7), ln.step);
+    try std.testing.expect(r9700.active() and r9700.trips == trips);
+
+    ln.gpa = a;
+    const retry = try ln.startVerify(&wins, .full, 0);
+    try std.testing.expect(r9700.plain_round and !r9700.tripped and r9700.trips == trips);
+    try std.testing.expectEqual(@as(u64, 8), retry.step);
+    try std.testing.expectEqual(@as(u64, 9), ln.step);
+    var r: Reader = .{ .b = ln.wire.buf.items };
+    try std.testing.expectEqual(@backingInt(Kind.verify), try r.int(u8));
+    try std.testing.expectEqual(retry.step, try r.int(u64));
+    try std.testing.expectEqualSlices(i64, &.{ 42, 43 }, retry.rows.ids);
+
+    r9700.plain_round = false; // verify's defer at the end of the round
+    wins[0].start = 1;
+    wins[0].ids = &.{44};
+    const next = try ln.startVerify(&wins, .full, 0);
+    try std.testing.expect(r9700.active() and r9700.trips == trips);
+    try std.testing.expectEqual(@as(u64, 9), next.step);
+    try std.testing.expectEqual(@as(u64, 10), ln.step);
+    try std.testing.expectEqualSlices(i32, &.{ 42, 44 }, ln.seqs[0].items);
+}
+
+test "plain round waits for verify wire allocation" {
+    try testPlainPreparation(true);
+}
+
+test "plain round waits for verify sequence allocation" {
+    try testPlainPreparation(false);
+}
+
 test "tail live cold pass stays on card across one-batch slices, never admits a cache resume" {
     var s: lanes.Stream = undefined;
     s.images = &.{};
@@ -1883,10 +1951,41 @@ pub const Lanes = struct {
         }
     }
 
+    fn startVerify(self: *Lanes, wins: []const Win, head: round.HeadMode, head_want: u8) !struct { rows: round.Rows, step: u64, t0: u64 } {
+        const m = self.m;
+        const gpa = self.gpa;
+        // A follower clears .plain only at .verify. Finish local checks and allocations before either frame.
+        var rows = try self.built.build(gpa, &self.seqs, wins, head);
+        rows.head_want = head_want;
+        self.built.head_want = head_want;
+        if (m.ouSlot(wins[0].slot)) {
+            // Wire.begin retains capacity across control frames. Allow for kind/step, count, mode/width/loop,
+            // then slot, base/end/start, absorb and id count per window, and all the ids.
+            if (r9700.shared and self.peer != null)
+                try self.wire.buf.ensureTotalCapacity(gpa, 9 + 4 + 3 + wins.len * (4 + 3 * 8 + 1 + 4) + rows.ids.len * 4);
+            if (!try self.yieldRound()) try self.prepareOffload(wins);
+        }
+        const t0 = m.now();
+        const verify_step = self.step;
+        if (try self.begin(.verify)) {
+            try writeVerifyHeadSampled(&self.wire, gpa, wins.len, m.head_argmax, m.sampled_enabled, head, head_want);
+            if (m.loop != null) try self.wire.int(gpa, u8, @intFromBool(m.rd.loop_on));
+            for (wins) |w| {
+                try self.wire.int(gpa, u32, @intCast(w.slot));
+                try self.wire.int(gpa, u64, w.base);
+                try self.wire.int(gpa, u64, w.end);
+                try self.wire.int(gpa, u64, w.start);
+                try self.wire.int(gpa, u8, @intFromBool(w.absorb));
+                try self.wire.ids(gpa, w.ids);
+            }
+            try self.flush();
+        }
+        return .{ .rows = rows, .step = verify_step, .t0 = t0 };
+    }
+
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const self = of(ptr);
         const m = self.m;
-        const gpa = self.gpa;
         if (windows.len > max_streams) return error.WindowTooWide;
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
@@ -1923,9 +2022,6 @@ pub const Lanes = struct {
         // Only adapted evaluations need local shared weights. The helper
         // sequences requests, not layer numbers; round.moe can skip them.
         m.rd.loop_on = m.loop != null and m.ouSlot(wins[0].slot) and windows[0].stream.wantsLoop();
-        if (m.ouSlot(wins[0].slot)) {
-            if (!try self.yieldRound()) try self.prepareOffload(wins[0..windows.len]);
-        }
         const traced_source = tracedSource(greedy);
         const full_logits = logits_sha or traced_source != .none;
         const head: round.HeadMode = if (!greedy and !saw_greedy and !constrained and !full_logits and candidate_eligible)
@@ -1933,26 +2029,11 @@ pub const Lanes = struct {
         else
             model.decodeHead(m.head_argmax, greedy, constrained, full_logits);
         const head_want = if (head == .candidates) candidate_width else 0;
-        const t0 = m.now();
-        const verify_step = self.step;
-        if (try self.begin(.verify)) {
-            try writeVerifyHeadSampled(&self.wire, gpa, windows.len, m.head_argmax, m.sampled_enabled, head, head_want);
-            if (m.loop != null) try self.wire.int(gpa, u8, @intFromBool(m.rd.loop_on));
-            for (wins[0..windows.len]) |w| {
-                try self.wire.int(gpa, u32, @intCast(w.slot));
-                try self.wire.int(gpa, u64, w.base);
-                try self.wire.int(gpa, u64, w.end);
-                try self.wire.int(gpa, u64, w.start);
-                try self.wire.int(gpa, u8, @intFromBool(w.absorb));
-                try self.wire.ids(gpa, w.ids);
-            }
-            try self.flush();
-        }
+        const prepared = try self.startVerify(wins[0..windows.len], head, head_want);
+        const rows = prepared.rows;
+        const t0 = prepared.t0;
         const t1 = m.now();
-        var rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len], head);
-        rows.head_want = head_want;
-        self.built.head_want = head_want;
-        verifyOnLeader(m, self.peer, verify_step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms) catch |err| {
+        verifyOnLeader(m, self.peer, prepared.step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms) catch |err| {
             if (err != error.R9700Failed) return err;
             // Tier S's fallback: the round's sums lack the shared expert, none of its results was read. The breaker
             // trips for good, rank 1 hears it, and both ranks run the same round again as without the offload
