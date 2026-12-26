@@ -12,7 +12,6 @@ pub const min_from: usize = 15;
 pub fn outputBytes(from: usize) usize {
     return batch * 356 + 2 * (20 - from) * ring_bytes;
 }
-pub const output_bytes = outputBytes(default_from);
 pub const timeout_ms = 30000;
 
 /// TF_DS_TAIL_FROM's value: unset is the default 18; 15..18 or the setting is refused.
@@ -126,6 +125,10 @@ pub const State = struct {
             try gpu.copyD2H(m.ctx.d, dst[0 .. half * 128], m.view.comp_codes[14] + ch.start * 128);
             try gpu.copyD2H(m.ctx.d, dst[half * 128 ..], m.view.comp_scales[14] + ch.start * 16);
         }
+    }
+    /// Rank 1: the reply rank 0 forwarded is this cut's size (TF_DS_TAIL_FROM: one ring per helper layer).
+    pub fn acceptReply(t: *const State, len: usize) !void {
+        if (len != outputBytes(t.from) or len != t.result.len) return error.OutOfStep;
     }
     pub fn install(t: *State, m: anytype, start: usize) !void {
         if (m.fill_slot != t.slot or !t.cursor.active or start != t.cursor.committed or start >= t.cursor.produced or start + batch > m.view.cap) return error.OutOfStep;
@@ -282,13 +285,25 @@ test "tail live from L15 installs the rings of L15..L19 and leaves L14 alone" {
     try placeCase(min_from);
     try placeCase(16);
 }
+test "tail live rank 1 takes the forwarded reply of its own cut only" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 15, 16, 17, 18 }) |from| {
+        const buf = try a.alloc(u8, outputBytes(from));
+        defer a.free(buf);
+        const t = State{ .from = from, .result = buf };
+        try t.acceptReply(outputBytes(from));
+        // L15 window 12/26: rank 1 checked the L18 size and left the pair OutOfStep at the first install
+        const other = if (from == default_from) min_from else default_from;
+        try std.testing.expectError(error.OutOfStep, t.acceptReply(outputBytes(other)));
+    }
+}
 test "tail live TF_DS_TAIL_FROM parses 15..18 only" {
     try std.testing.expectEqual(default_from, try parseFrom(null));
     try std.testing.expectEqual(default_from, try parseFrom(""));
     try std.testing.expectEqual(@as(usize, 15), try parseFrom("15"));
     try std.testing.expectEqual(@as(usize, 18), try parseFrom("18"));
     for ([_][]const u8{ "14", "19", "20", "-1", "x", " 15" }) |bad| try std.testing.expectError(error.BadSetting, parseFrom(bad));
-    try std.testing.expectEqual(@as(usize, 2_048_000), output_bytes);
+    try std.testing.expectEqual(@as(usize, 2_048_000), outputBytes(default_from));
     try std.testing.expectEqual(@as(usize, 4096 * 356 + 10 * ring_bytes), outputBytes(15));
 }
 test "tail live helper layers are plain ratio-2 readers of L14 on the DS41 layout" {
