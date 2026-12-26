@@ -114,7 +114,7 @@ pub const Plugin = struct {
     }
 };
 
-test "decode sweep v1 refuses off, missing and foreign architecture before HIP" {
+test "decode sweep v2 refuses off, missing and foreign architecture before HIP" {
     if (gpu.backend != .hip) return;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -128,7 +128,7 @@ test "decode sweep v1 refuses off, missing and foreign architecture before HIP" 
     try std.testing.expect((try Plugin.fromEnv(a, io, &d, arch, 1, 4)) == null);
 }
 
-test "decode sweep v1 object cannot bind to the v2 launch contract" {
+test "decode sweep v2 rejects the v1 object before HIP" {
     if (gpu.backend != .hip) return;
     const a = std.testing.allocator;
     const io = std.testing.io;

@@ -1092,6 +1092,11 @@ pub const Model = struct {
         m.decode_sweep = null;
         m.decode_attn = null;
         m.dense_verify = null;
+        // Keep these guards in scope through the fallible base view setup below.
+        errdefer if (m.gu_b2) |*p| p.module.unload();
+        errdefer if (m.decode_sweep) |*p| p.module.unload();
+        errdefer if (m.decode_attn) |*p| p.module.unload();
+        errdefer if (m.dense_verify) |*p| p.module.unload();
         if (gpu.backend == .hip and o.rank == 1 and o.world == 2) {
             if (std.c.getenv("TF_DS_JM_MOE")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
                 if (m.exk.pf) |*pf| {
@@ -1099,11 +1104,8 @@ pub const Model = struct {
                     if (m.gu_b2) |*plugin| pf.b2 = plugin;
                 }
             };
-            errdefer if (m.gu_b2) |*p| p.module.unload();
             m.decode_sweep = try @import("decode_sweep.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch, o.rank, o.world);
-            errdefer if (m.decode_sweep) |*p| p.module.unload();
             if (m.aux.attn != null) m.decode_attn = try @import("strix_decode_attn.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch);
-            errdefer if (m.decode_attn) |*p| p.module.unload();
             m.dense_verify = try @import("dense_verify.zig").Plugin.fromEnv(gpa, io, d, m.kit.m.arch, o.rank, o.world);
             m.eng.decode_sweep = if (m.decode_sweep) |*p| p else null;
             m.eng.t.strix_decode_attn = if (m.decode_attn) |*p| p else null;
