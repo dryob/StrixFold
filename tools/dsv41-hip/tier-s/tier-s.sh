@@ -42,6 +42,20 @@ mkdir -p "$RUN" "$LOG"
 say() { echo "$(date '+%F %T') $*" | tee -a "$LOG/tier-s.log"; }
 asuser() { runuser -u "$u" -- env HOME="$h" XDG_RUNTIME_DIR=/run/user/$uid "$@"; }
 gpu() { lspci -D -d "$GPUID" | awk 'NR==1{print $1}'; }
+# The latch covers an attach in progress or a card that disappeared from PCI.
+# Only a host restart clears it. An empty result counts only if lspci succeeded.
+check_no_card() {
+  local devices
+  [ -d "$RUN" ] || { echo "isolation: cannot check the latch in $RUN" >&2; exit 1; }
+  if [ -e "$RUN/attached" ]; then
+    say "isolation: $RUN/attached is set, refusing another attach or rollback"
+    return 1
+  fi
+  if devices=$(lspci -D -d "$GPUID" 2>&1) && [ -z "$devices" ]; then return 0; fi
+  : >> "$RUN/attached" || exit 1
+  say "isolation: cannot confirm absence of $GPUID (${devices:-lspci failed}), set $RUN/attached"
+  return 1
+}
 mode() { cat "$ETC/mode" 2>/dev/null || echo off; }
 # power: "auto" = the card's own power management (default DPM, runtime PM; idle 7 W, measured 12-10); "peak" = profile_peak + power/control=on on the
 # path (idle 130-145 W, the setting of every window before 12-10 14:42). /etc/tier-s/power; anything but "auto" means peak.
@@ -102,7 +116,8 @@ mark_use() { touch "$STATE/last-use"; }
 gap() { local m; m=$(stat -c %Y "$STATE/last-use" 2>/dev/null) || { echo 999999; return; }; echo $(( $(date +%s) - m )); }
 attach_all() { # the attach sequence: dock, pin, checks, helper. 0 = helper READY. Otherwise 1 and $WHY says what stopped it.
   WHY=
-  : > "$RUN/attached"                 # from here on a GPU process of ours beside the card is a hazard (fn-halogen's unit checks this file)
+  # Claim the latch before authorizing the dock, even if another caller raced the check.
+  (set -C; : > "$RUN/attached") || { WHY="could not claim $RUN/attached"; say "attach: $WHY"; return 1; }
   mark_use
   say "attach: starting"
   ${TIER_S_ATTACH:-/usr/local/sbin/r9700-attach.sh} now >> "$LOG/tier-s.log" 2>&1 || { WHY="no-card: r9700-attach.sh failed (see the log; the card may need a restart of the host and some minutes)"; say "attach: $WHY"; return 1; }
@@ -134,17 +149,19 @@ late_attach() { # the guard's: rank 0 has been serving plain since boot; stop it
 
 case "${1:-status}" in
   on|off)
-    mkdir -p "$ETC"; echo "$1" > "$ETC/mode"; say "mode file: $1 (read at the next boot)";;
+    mkdir -p "$ETC" && echo "$1" > "$ETC/mode" || exit 1
+    say "mode file: $1 (read at the next boot)";;
   power-auto|power-peak)   # the card's power setting for the NEXT attach (a running card is changed by hand, see NOTES)
     mkdir -p "$ETC"; echo "${1#power-}" > "$ETC/power"; say "power file: ${1#power-} (read at the next attach)";;
 
+  check-no-card) check_no_card;;  # install.sh disable
   boot)
-    rm -f "$RUN/degraded" "$RUN/attached" "$RUN/late-tries"
+    check_no_card || exit 0      # leave any live helper's boot and guard state intact
+    rm -f "$RUN/degraded" "$RUN/late-tries"
     : > "$RUN/boot.txt"
     fail() { say "boot: NO CARD: $*"; echo "no-card: $*" >> "$RUN/boot.txt"; exit 0; }       # exit 0: rank 0 starts anyway, plain
     [ "$(mode)" = on ] || fail "mode is $(mode)"
     [ -x "$B/run/helper" ] && [ -s "${TIER_S_WEIGHTS_DIR:?}/weights.bin" ] || fail "the helper or its weights are missing (is the weights directory mounted?)"
-    [ -z "$(gpu)" ] || fail "an R9700 is on the bus at boot already (unexpected: not touching it)"
     [ ! -e /usr/lib/firmware/updates/amdgpu ] || fail "a firmware override is installed (this setup is checked with the packaged firmware only)"
     ups_bad && fail "the UPS is not on line power"
     if compgen -G '/sys/class/kfd/kfd/proc/[0-9]*' > /dev/null; then fail "a process has a GPU open already: $(ls /sys/class/kfd/kfd/proc | xargs)"; fi
@@ -211,7 +228,7 @@ case "${1:-status}" in
         fi
       fi
       # a start without the card or the helper ("settling", or an attach that failed): try again once the card has settled, twice at most
-      if [ "$(mode)" = on ] && [ ! -e "$RUN/degraded" ] && ! grep -q '^ready' "$RUN/boot.txt" 2>/dev/null \
+      if [ "$(mode)" = on ] && [ ! -e "$RUN/attached" ] && [ ! -e "$RUN/degraded" ] && ! grep -q '^ready' "$RUN/boot.txt" 2>/dev/null \
          && grep -q 'no-card: settling' "$RUN/boot.txt" 2>/dev/null \
          && [ "$(cat "$RUN/late-tries" 2>/dev/null || echo 0)" -lt 2 ] && [ "$(gap)" -ge "$SETTLE" ] && ! ups_bad \
          && [ "$(awk '{print int($1)}' /proc/uptime)" -ge 300 ]; then
@@ -253,5 +270,5 @@ case "${1:-status}" in
     echo "ds41: $(curl -s -o /dev/null -w '%{http_code}' -m5 $DS41_URL)   kernel alert lines this boot: $(journalctl -k -b --no-pager | grep -c -E -i "$alert")   trips this boot: $(journalctl -b -u "$ru" --no-pager -o cat 2>/dev/null | grep -c 'the offload failed')"
     journalctl -b -u "$ru" --no-pager -o cat 2>/dev/null | grep -E 'offload failed|on again|not usable|TF_DS_R9700=shared' | awk '!s[$0]++' | tail -n 4 | cut -c1-200
     tail -n 1 "$LOG/telemetry.log" 2>/dev/null | cut -c1-330;;
-  *) echo "usage: tier-s.sh boot|helper-pre|rank0-pre|rank0-stop|guard|recycle|status|on|off"; exit 2;;
+  *) echo "usage: tier-s.sh boot|helper-pre|rank0-pre|rank0-stop|guard|recycle|status|on|off|check-no-card"; exit 2;;
 esac
