@@ -14,15 +14,30 @@ const Allocator = std.mem.Allocator;
 const posix = std.posix;
 
 var stop_requested: std.atomic.Value(bool) = .init(false);
-const shutdown_grace_s = 5;
+const default_shutdown_grace_s = 5;
+const max_shutdown_grace_s = 35;
+
+fn shutdownGrace(value: []const u8) ?u8 {
+    if (value.len == 0) return default_shutdown_grace_s;
+    if (value[0] == '0') return null;
+    for (value) |c| if (!std.ascii.isDigit(c)) return null;
+    const seconds = std.fmt.parseInt(u8, value, 10) catch return null;
+    return if (seconds <= max_shutdown_grace_s) seconds else null;
+}
 
 fn onStop(_: posix.SIG) callconv(.c) void {
     stop_requested.store(true, .release);
 }
 
 /// Install before model load; the shutdown watchdog stays armed through engine close and process exit.
-pub fn installSignals() !void {
-    const watchdog = try std.Thread.spawn(.{}, watchShutdown, .{});
+pub fn installSignals(environ: *const std.process.Environ.Map) !void {
+    const grace_s = shutdownGrace(environ.get("TENSORFOLD_SHUTDOWN_GRACE_S") orelse "") orelse {
+        log_time.print("tensorfold: TENSORFOLD_SHUTDOWN_GRACE_S must be whole seconds from 1 to {d} (unset or empty: {d})\n", .{
+            max_shutdown_grace_s, default_shutdown_grace_s,
+        });
+        return error.InvalidShutdownGrace;
+    };
+    const watchdog = try std.Thread.spawn(.{}, watchShutdown, .{grace_s});
     watchdog.detach();
     const stop: posix.Sigaction = .{ .handler = .{ .handler = onStop }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.TERM, &stop, null);
@@ -35,11 +50,12 @@ pub fn stopping() bool {
     return stop_requested.load(.acquire);
 }
 
-fn watchShutdown() void {
+fn watchShutdown(grace_s: u8) void {
     // Avoid the server, its IO, libc exit handlers and logging: they may be gone or holding a shutdown lock.
     const tick: std.c.timespec = .{ .sec = 0, .nsec = 25 * std.time.ns_per_ms };
     while (!stopping()) _ = std.c.nanosleep(&tick, null);
-    const deadline = monotonicNs() + shutdown_grace_s * std.time.ns_per_s;
+    // Worker drain and engine close share this deadline, even after another signal.
+    const deadline = monotonicNs() + @as(i64, grace_s) * std.time.ns_per_s;
     while (true) {
         const ns = deadline - monotonicNs();
         if (ns <= 0) break;
@@ -204,6 +220,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     lis.close();
     srv.stopConnections();
     if (drawing) ticker.finish();
+    // A worker can still be waiting for the engine's finished event after socket shutdown.
+    // Keep the server and caller-owned engine alive until every worker releases them.
     while (srv.open_connections.load(.acquire) > 0) std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
     return 0;
 }
@@ -237,6 +255,12 @@ fn shownSampling(a: Allocator, sampling: ?json.Value) []const u8 {
         parts.append(a, std.fmt.allocPrint(a, "{s} {s}", .{ k, text }) catch return "greedy") catch return "greedy";
     }
     return std.mem.join(a, ", ", parts.items) catch "greedy";
+}
+
+test "shutdown grace defaults to five seconds and accepts both bounds" {
+    try std.testing.expectEqual(@as(?u8, 5), shutdownGrace(""));
+    try std.testing.expectEqual(@as(?u8, 1), shutdownGrace("1"));
+    try std.testing.expectEqual(@as(?u8, 35), shutdownGrace("35"));
 }
 
 test "the targets are the hard limit, or the fallbacks under an unlimited one" {
