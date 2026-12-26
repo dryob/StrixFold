@@ -21,7 +21,11 @@ case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; "") ;; *) die "R9_L2 must be 0 or
 pd=$here/prefix-$MODE${R9_L2:+-l2$R9_L2}
 # this host's prompt-cache directory elsewhere (a roomier filesystem the container mounts): its parent's path in $here/prefix-root
 [ -s "$here/prefix-root" ] && pd=$(head -n 1 "$here/prefix-root")/prefix-$MODE${R9_L2:+-l2$R9_L2}
-# The first line overrides serve.conf. Use the same mode on both ranks; the engine handshake checks it.
+# Each first line overrides serve.conf. Use the same settings on both ranks.
+if [ -e "$here/sampled-head" ]; then
+  SAMPLED_HEAD=$(head -n 1 "$here/sampled-head")
+  serve_sampled_head_check
+fi
 if [ -e "$here/head-argmax" ]; then
   HEAD_ARGMAX=$(head -n 1 "$here/head-argmax")
   serve_head_argmax_check
@@ -104,20 +108,16 @@ done
 if [ -s "$here/engram-readers" ]; then er=$(tr -cd 0-9 < "$here/engram-readers" | head -c 4); [ -n "$er" ] && extra+=(TF_DS_ENGRAM_READERS="$er"); fi
 [ -e "$here/engram-early" ] && extra+=(TF_DS_ENGRAM_EARLY=1)
 # host-only settings ported from the orenaksakal fork (builds without them ignore the variables; no file = off, as before):
-#   load-ring (each rank its own): expert reads and uploads through a pinned ring (TF_DS_LOAD_RING=1)
 #   link-threads (each rank its own): one thread per USB4 link in a prompt pass's exchanges (TF_COLL_LINK_THREADS=1)
 #   prompt-wait (each rank its own; spin | mwaitx | block): how the host waits in a prompt pass (TF_COLL_PROMPT_WAIT)
 #   copy-corpus (rank 0; a number of tokens): the copy drafter's cross-request corpus (TENSORFOLD_COPY_CORPUS)
 #   copy-no-head (rank 0): no head pass before a copy window (TF_LANES_COPY_NO_HEAD=1)
-#   fill-rounds (rank 0; a number): decode rounds between two slices of a paused prompt pass (TF_FILL_ROUNDS)
 #   tokenizer-thread, models-capabilities (rank 0): TF_TOKENIZER_THREAD=1, TENSORFOLD_MODELS_CAPABILITIES=1
-[ -e "$here/load-ring" ] && extra+=(TF_DS_LOAD_RING=1)
 [ -e "$here/link-threads" ] && extra+=(TF_COLL_LINK_THREADS=1)
 if [ -s "$here/prompt-wait" ]; then pw=$(head -n 1 "$here/prompt-wait" | tr -cd a-z); case "$pw" in spin|mwaitx|block) extra+=(TF_COLL_PROMPT_WAIT="$pw");; esac; fi
 if [ "$RANK" = 0 ]; then
   if [ -s "$here/copy-corpus" ]; then cc=$(tr -cd 0-9 < "$here/copy-corpus" | head -c 9); [ -n "$cc" ] && extra+=(TENSORFOLD_COPY_CORPUS="$cc"); fi
   [ -e "$here/copy-no-head" ] && extra+=(TF_LANES_COPY_NO_HEAD=1)
-  if [ -s "$here/fill-rounds" ]; then fr=$(tr -cd 0-9 < "$here/fill-rounds" | head -c 3); [ -n "$fr" ] && extra+=(TF_FILL_ROUNDS="$fr"); fi
   [ -e "$here/tokenizer-thread" ] && extra+=(TF_TOKENIZER_THREAD=1)
   [ -e "$here/models-capabilities" ] && extra+=(TENSORFOLD_MODELS_CAPABILITIES=1)
 fi

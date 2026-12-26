@@ -99,6 +99,7 @@ serve_load() {
   if [ "$DRAFTS" != 1 ] || [ "$WORLD" != 2 ] || [ "$DRAFT_BYPASS_AT" -gt "$STREAMS" ]; then DRAFT_BYPASS_AT=0; fi
   for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD LOG_TIME; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
   serve_head_argmax_check
+  serve_sampled_head_check
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   ROUND_ENGRAM_ROWS=${ROUND_ENGRAM_ROWS:-}
@@ -124,6 +125,14 @@ serve_head_argmax_check() {
     ''|0) ;;
     1|check) [ "$WORLD" = 2 ] || die 'HEAD_ARGMAX needs WORLD=2';;
     *) die 'HEAD_ARGMAX must be empty, 0, 1 or check';;
+  esac
+}
+
+serve_sampled_head_check() {
+  case ${SAMPLED_HEAD:-} in
+    ''|0) ;;
+    1) [ "$WORLD" = 2 ] || die 'SAMPLED_HEAD needs WORLD=2';;
+    *) die 'SAMPLED_HEAD must be empty, 0 or 1';;
   esac
 }
 
@@ -307,6 +316,7 @@ serve_env() {
   [ "${COPY_PROPOSER_FIXES:-0}" = 1 ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_COPY_PROPOSER_FIXES=1)
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   case ${HEAD_ARGMAX:-} in 1|check) SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX");; esac
+  [ -n "${SAMPLED_HEAD:-}" ] && SERVE_ENV+=(TF_DS_SAMPLED_HEAD="$SAMPLED_HEAD")
   [ -n "${TF_DS_HEAD_ROW_SCALE:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ROW_SCALE="$TF_DS_HEAD_ROW_SCALE")
   if [[ ${TF_DS_R3_AUX:-} == 1 ]]; then
     SERVE_ENV+=(TF_DS_R3_AUX=1 "TF_DS_R3_AUX_MODULE=${TF_DS_R3_AUX_MODULE:-}")
