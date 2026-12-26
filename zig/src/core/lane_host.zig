@@ -884,7 +884,8 @@ pub const LaneHost = struct {
 
     fn dropWith(h: *LaneHost, job: *Job, message: []const u8, refused: bool) bool {
         h.remove(job);
-        if (job.started and !job.stream.finished) h.core.discard(&job.stream);
+        // A failed admission still owns its lane even if the first token finished the stream.
+        if (job.started) h.core.discard(&job.stream);
         h.finish(job, .failed, message, refused);
         return true;
     }
@@ -1022,16 +1023,16 @@ pub const LaneHost = struct {
 
     /// A failed round ends every job it admitted, with the backend's error; the list is taken whole, not copied.
     pub fn failAll(h: *LaneHost, message: []const u8) void {
-        h.filling = null; // (its stream is released with the others)
         h.lock();
         var jobs = h.admitted;
         h.admitted = .empty;
         h.unlock();
         defer jobs.deinit(h.gpa);
-        for (jobs.items) |job| {
-            if (job.started and !job.stream.finished) h.core.discard(&job.stream);
-            h.finish(job, .failed, message, false);
-        }
+        h.core.discardLive();
+        // A paused prompt pass owns a lane but has not joined the decode rounds yet.
+        if (h.filling) |job| h.core.discard(&job.stream);
+        h.filling = null;
+        for (jobs.items) |job| h.finish(job, .failed, message, false);
     }
 
     /// Ends every queued and admitted job cancelled (the cancellations named before it first), copying nothing.
@@ -1156,6 +1157,127 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try std.testing.expectEqual(Reason.cancelled, lone.wait());
     try std.testing.expect(target.prefill_count <= 3);
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
+}
+
+test "a failed admission releases a stream when logging its first-token finish fails" {
+    try checkStreamRelease(.admission);
+}
+
+test "a failed round releases a stream that finished before its peer failed" {
+    try checkStreamRelease(.verify);
+}
+
+test "a failed round releases each stream once when logging a later finish fails" {
+    try checkStreamRelease(.finish);
+}
+
+test "a failed round leaves already released streams alone when logging state fails" {
+    try checkStreamRelease(.state);
+}
+
+fn checkStreamRelease(failure: enum { admission, verify, finish, state }) !void {
+    const Probe = struct {
+        done: [4]usize = @splat(0),
+        reasons: [4]?Reason = @splat(null),
+        releases: usize = 0,
+        core: *lanes.Engine,
+        fail_log: ?*lanes.events.Log = null,
+
+        fn event(ctx: *anyopaque, id: Id, e: *const Event) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            if (e.* == .finished) {
+                p.done[id] += 1;
+                p.reasons[id] = e.finished.reason;
+            }
+        }
+
+        fn stop(ctx: *anyopaque, _: []const u32) bool {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.core.log = p.fail_log;
+            return true;
+        }
+
+        fn release(ctx: *anyopaque, s: *lanes.Stream) void {
+            const target: *lanes.fake.Fake = @ptrCast(@alignCast(ctx));
+            const p: *@This() = @ptrCast(@alignCast(target.prefill_hook_ctx.?));
+            p.releases += 1;
+            target.backend().release(s);
+            if (p.fail_log) |log| p.core.log = log;
+        }
+    };
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .mtp = true, .speculate = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var vtable = target.backend().vtable.*;
+    vtable.release = Probe.release;
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, .{ .ptr = &target, .vtable = &vtable }, clock.clock());
+    defer core.deinit();
+    var log = lanes.events.Log.init(gpa);
+    defer log.deinit();
+    var fail_log = lanes.events.Log.init(std.testing.failing_allocator);
+    defer fail_log.deinit();
+    core.log = &log;
+    var probe: Probe = .{ .core = &core };
+    target.prefill_hook_ctx = &probe;
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 3 });
+    defer host.stop();
+    const sink: Sink = .{ .ctx = &probe, .event = Probe.event };
+    const short: Request = .{ .prompt = &.{1}, .max_tokens = 2, .drafts = false };
+    const long: Request = .{ .prompt = &.{2}, .max_tokens = 8 };
+    const jobs: usize = switch (failure) {
+        .admission => 1,
+        .verify, .state => 2,
+        .finish => 3,
+    };
+    if (failure == .admission) {
+        // Switch logs at the first commit, before the stream can join live.
+        probe.fail_log = &fail_log;
+        const first: Request = .{ .prompt = &.{1}, .max_tokens = 1, .stop = .{ .ctx = &probe, .check = Probe.stop } };
+        try host.engine().submit(0, &first, sink);
+        try std.testing.expect(host.admitOne());
+    } else {
+        for (0..jobs) |id| {
+            try host.engine().submit(id, if (id == 1) &long else &short, sink);
+            try std.testing.expect(host.admitOne());
+        }
+        if (failure == .verify) {
+            // The first stream lands its last pipelined token before the second calls verify.
+            target.fail_round.store(true, .release);
+            try std.testing.expectError(error.RoundFailed, core.step());
+        } else {
+            // After the first release the survivor moves up. The next log entry is finish or state.
+            probe.fail_log = &fail_log;
+            try std.testing.expectError(error.OutOfMemory, core.step());
+        }
+        try std.testing.expect(host.admitted.items[0].stream.finished);
+        try std.testing.expect(!host.admitted.items[1].stream.finished);
+        if (failure == .finish) try std.testing.expect(host.admitted.items[2].stream.finished);
+        host.failAll("failed round");
+    }
+    try std.testing.expectEqual(0, core.live.items.len);
+    try std.testing.expectEqual(0, core.unread.items.len);
+    try std.testing.expectEqual(0, host.admitted.items.len + host.queued.items.len);
+    try std.testing.expect(host.filling == null);
+    try std.testing.expectEqual(0, target.lanes.count());
+    try std.testing.expectEqual(jobs, probe.releases);
+
+    probe.fail_log = null;
+    core.log = &log;
+    try host.engine().submit(jobs, &short, sink);
+    try std.testing.expect(host.admitOne());
+    try core.step();
+    try std.testing.expect(host.deliver(host.admitted.orderedRemove(0)));
+    for (0..jobs + 1) |id| {
+        try std.testing.expectEqual(1, probe.done[id]);
+        try std.testing.expectEqual(if (id == jobs) Reason.length else Reason.failed, probe.reasons[id].?);
+    }
+    try std.testing.expectEqual(jobs + 1, probe.releases);
+    try std.testing.expectEqual(0, target.lanes.count());
+    try std.testing.expectEqual(0, core.live.items.len);
+    try std.testing.expectEqual(0, core.unread.items.len);
 }
 
 test { _ = @import("lane_host_test.zig"); }
