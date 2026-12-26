@@ -6,7 +6,7 @@ set -euo pipefail
 umask 077
 RANK=$1
 MODE=${2:-plain}
-here=$HOME/tier-s
+here=${TIER_S_DIR:-$HOME/tier-s}
 cd "$HOME/tfp/deploy/current/tools/dsv41-hip"
 export TF_SERVE_CONF=$HOME/tfp/run/conf/my.conf
 source ./serve_lib.sh
