@@ -22,6 +22,7 @@ const cq_depth = 4096;
 const stage_threads = 512;
 const collect_threads = 256;
 const wc_recv_rdma_with_imm = 129;
+const wc_recv = 128; // IBV_WC_RECV
 const host_register_portable = 0x01;
 const host_register_devicemap = 0x02;
 
@@ -390,7 +391,8 @@ pub const Ring = struct {
                         r.fail(r.v.statusText(w.status));
                         return;
                     }
-                    if (w.opcode == wc_recv_rdma_with_imm) {
+                    // E810/irdma: accept RECV (128) with WITH_IMM as well
+                    if (w.opcode == wc_recv_rdma_with_imm or (w.opcode == wc_recv and (w.wc_flags & vabi.wc_with_imm) != 0)) {
                         const p = r.peerOf(nic, w.qp_num) orelse {
                             r.fail("receive completion on an unknown QP");
                             return;

@@ -14,6 +14,12 @@ const send_depth = 64; // one write in flight per gather; room for the flushes o
 const cq_depth = 512;
 const recv_sge_bytes = 64; // mlx5: a small SGE keeps a posted receive to one ring slot
 pub const wc_recv_rdma_with_imm = 129; // IBV_WC_RECV_RDMA_WITH_IMM
+pub const wc_recv = 128; // IBV_WC_RECV
+
+/// A write-with-immediate completes as RECV_RDMA_WITH_IMM (129), or as RECV (128) on E810/irdma, with WITH_IMM set.
+pub fn isImmRecv(opcode: c_int, wc_flags: c_uint) bool {
+    return (opcode == wc_recv_rdma_with_imm or opcode == wc_recv) and (wc_flags & vabi.wc_with_imm) != 0;
+}
 const wc_wr_flush_err = 5; // IBV_WC_WR_FLUSH_ERR: this rank's QP left RTS (abort, close)
 const wc_rem_inv_req_err = 9; // IBV_WC_REM_INV_REQ_ERR: the peer's QP is gone or in error
 const wc_rem_op_err = 11;
