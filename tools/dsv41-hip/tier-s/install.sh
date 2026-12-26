@@ -26,6 +26,38 @@ MOUNTS=${TIER_S_RANK0_MOUNTS:--v $h:$h -v /var/tmp:/var/tmp -v /etc/localtime:/e
 asuser() { runuser -u "$u" -- env HOME="$h" XDG_RUNTIME_DIR=/run/user/$uid "$@"; }
 units() { # DIR: the four unit files
   local U=$1
+  local power=/etc/tier-s/power helper_mounts= helper_env=
+  # Match tier-s.sh power(). Only expose the explicit auto policy, never its parent.
+  if [[ -f $power && ! -L $power && $(<"$power") == auto ]]; then
+    helper_mounts+=" -v $power:/etc/tier-s/power:ro"
+  fi
+
+  # Validate the private P14 inputs before writing any units. The kit stays under /w/p14.
+  local pack=${TIER_S_P14_PACK:-} socket_dir=${TIER_S_P14_SOCKET_DIR:-} path
+  if [[ -n $pack || -n $socket_dir ]]; then
+    if [[ -z $pack || -z $socket_dir ]]; then
+      echo "set TIER_S_P14_PACK and TIER_S_P14_SOCKET_DIR together" >&2
+      return 2
+    fi
+    for path in "$pack" "$socket_dir"; do
+      # One literal systemd argument and one Podman volume source per path.
+      if [[ ! $path =~ ^/[A-Za-z0-9_./+-]+$ || $(realpath -e -- "$path") != "$path" ]]; then
+        echo "P14 requires existing, canonical absolute paths without special characters" >&2
+        return 2
+      fi
+    done
+    if [[ ! -f $pack ]]; then
+      echo "TIER_S_P14_PACK must be a regular file" >&2
+      return 2
+    fi
+    if [[ ! -d $socket_dir || $(stat -c '%u:%a' -- "$socket_dir") != "$uid:700" ||
+          -z $(find "$socket_dir" -maxdepth 0 -empty -print) ]]; then
+      echo "TIER_S_P14_SOCKET_DIR must be an empty 0700 directory owned by $u" >&2
+      return 2
+    fi
+    helper_mounts+=" -v $pack:/p14.bin:ro -v $socket_dir:/p14:rw"
+    helper_env+=" TF_P5_PREFILL_PACK=/p14.bin TF_P5_PREFILL_SOCKET=/p14/tail.sock TF_P5_PREFILL_SINGLE_STREAM=0"
+  fi
   cat > "$U"/tier-s-boot.service <<E
 [Unit]
 Description=Tier S: attach the R9700, pin it at profile_peak, start the helper (before DS41 rank 0)
@@ -59,7 +91,7 @@ TimeoutStopSec=8
 KillMode=mixed
 Restart=no
 ExecStartPre=+$D/tier-s.sh helper-pre
-ExecStart=/usr/bin/podman run --rm --pull=never --network=none --userns=keep-id --group-add keep-groups --security-opt label=disable --cgroups=disabled --ulimit memlock=8388608:8388608 --ulimit core=0:0 --name tier-s-helper -e HSA_CU_MASK -e TF_P5_DRAFTER_PACK -e TF_P5_DRX_* -e TF_P5_STATS_EVERY --device=/dev/kfd -v /dev/dri:/dev/dri:ro -v $DIR/run:/w:ro -v $WDIR:/weights:ro --shm-size=8m -v /dev/shm/tf-r9700-slab-w61:/dev/shm/tf-r9700-slab -w /w $image /usr/bin/taskset -c $HCPU /usr/bin/env -u ROCR_VISIBLE_DEVICES -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES HSA_ENABLE_SDMA=0 HSA_ENABLE_PEER_SDMA=0 TF_DS_R9700_SLAB=/dev/shm/tf-r9700-slab /w/helper serve /weights/weights.bin /w
+ExecStart=/usr/bin/podman run --rm --pull=never --network=none --userns=keep-id --group-add keep-groups --security-opt label=disable --cgroups=disabled --ulimit memlock=8388608:8388608 --ulimit core=0:0 --name tier-s-helper -e HSA_CU_MASK -e TF_P5_DRAFTER_PACK -e TF_P5_DRX_* -e TF_P5_STATS_EVERY --device=/dev/kfd -v /dev/dri:/dev/dri:ro -v $DIR/run:/w:ro -v $WDIR:/weights:ro$helper_mounts --shm-size=8m -v /dev/shm/tf-r9700-slab-w61:/dev/shm/tf-r9700-slab -w /w $image /usr/bin/taskset -c $HCPU /usr/bin/env -u ROCR_VISIBLE_DEVICES -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES HSA_ENABLE_SDMA=0 HSA_ENABLE_PEER_SDMA=0 TF_DS_R9700_SLAB=/dev/shm/tf-r9700-slab$helper_env /w/helper serve /weights/weights.bin /w
 E
   cat > "$U"/tier-s-rank0.service <<E
 [Unit]
