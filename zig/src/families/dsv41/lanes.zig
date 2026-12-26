@@ -3176,6 +3176,39 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
     return followEnd(&held, m, followHeld(gpa, m, &held, &disk_settings));
 }
 
+/// A receive or frame error can bypass followPassEnd while Engram still reads the pass's ids.
+fn releaseFollowSeqs(gpa: std.mem.Allocator, m: anytype, seqs: *[max_streams]std.ArrayList(i32)) void {
+    m.joinAhead();
+    m.fill_seq = &.{};
+    for (seqs) |*q| q.deinit(gpa);
+}
+
+test "follower joins Engram readers before freeing the pass ids on a peer disconnect" {
+    const Follower = struct {
+        alloc: std.testing.FailingAllocator = .init(std.testing.allocator, .{}),
+        fill_seq: []const i32 = &.{},
+        joined_while_live: bool = false,
+
+        fn joinAhead(f: *@This()) void {
+            f.joined_while_live = f.fill_seq.len != 0 and f.alloc.deallocations == 0;
+        }
+
+        fn disconnect(f: *@This()) !void {
+            const gpa = f.alloc.allocator();
+            var seqs: [max_streams]std.ArrayList(i32) = @splat(.empty);
+            defer releaseFollowSeqs(gpa, f, &seqs);
+            try seqs[0].append(gpa, 42);
+            f.fill_seq = seqs[0].items;
+            return error.PeerDown;
+        }
+    };
+    var f: Follower = .{};
+    try std.testing.expectError(error.PeerDown, f.disconnect());
+    try std.testing.expect(f.joined_while_live);
+    try std.testing.expectEqual(0, f.fill_seq.len);
+    try std.testing.expectEqual(1, f.alloc.deallocations);
+}
+
 /// follow's loop, with what it keeps on the GPU in `held`.
 fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, disk_mod.Disk), disk_settings: *?disk_mod.Settings) !void {
     const peer = m.peer();
@@ -3183,7 +3216,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
     const buf = try gpa.alloc(u8, (m.pool_cap + 1) * 4 + (1 << 16));
     defer gpa.free(buf);
     var seqs: [max_streams]std.ArrayList(i32) = @splat(.empty);
-    defer for (&seqs) |*q| q.deinit(gpa);
+    defer releaseFollowSeqs(gpa, m, &seqs);
     var win_ids: [max_streams]std.ArrayList(i32) = @splat(.empty);
     defer for (&win_ids) |*q| q.deinit(gpa);
     var built: Built = .{};
