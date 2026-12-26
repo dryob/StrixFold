@@ -97,10 +97,10 @@ pub const Ops = struct {
     }
 
     /// Startup only, with the model's HIP context current. Call only when the loop is enabled.
-    pub fn loadLoop(o: *Ops, a: std.mem.Allocator, io: std.Io, d: *const gpu.Driver, arch: []const u8, path: []const u8) !void {
+    pub fn loadLoop(o: *Ops, a: std.mem.Allocator, d: *const gpu.Driver, arch: []const u8, image: loop_kernels.Image) !void {
         if (gpu.backend != .hip) return error.UnsupportedBackend;
         if (o.loop_module != null) return error.LoopModuleAlreadyLoaded;
-        o.loop_module = try loop_kernels.Module.load(a, io, d, arch, path);
+        o.loop_module = try loop_kernels.Module.load(a, d, arch, image);
     }
 
     /// Also valid on startup rollback before any launch. On close call only after graphs are destroyed
@@ -575,8 +575,9 @@ test "loop launches use the separate module without bypassing the stock kit hook
     const dual: gpu.Function = .{ .d = &d, .handle = @ptrFromInt(0x20) };
     var o: Ops = undefined;
     o.loop_module = null;
-    try std.testing.expectError(error.UnsupportedArch, o.loadLoop(std.testing.allocator, std.testing.io, &d, "gfx1201", "loop.hsaco"));
-    try std.testing.expectError(error.ModuleNeedsAbsolutePath, o.loadLoop(std.testing.allocator, std.testing.io, &d, "gfx1151", "loop.hsaco"));
+    try std.testing.expectError(error.ModuleNeedsAbsolutePath, loop_kernels.readImage(std.testing.allocator, std.testing.io, "loop.hsaco"));
+    try std.testing.expectError(error.UnsupportedArch, o.loadLoop(std.testing.allocator, &d, "gfx1201", &.{}));
+    try std.testing.expectError(error.NoKernelImage, o.loadLoop(std.testing.allocator, &d, "gfx1151", &.{}));
     try std.testing.expectError(error.LoopModuleNotLoaded, o.addF32(s, 16, 32, 2048));
     o.loop_module = .{ .module = undefined, .functions = undefined };
     o.loop_module.?.functions.set(.add_f32, add);
