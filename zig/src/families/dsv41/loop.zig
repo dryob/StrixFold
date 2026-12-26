@@ -1031,7 +1031,8 @@ fn coreBounds(obj: std.json.ObjectMap, n_layers: usize) ![2]usize {
     if (v != .array or v.array.items.len != 2) return error.BadLoopConfig;
     const start = try metaInt(v.array.items[0]);
     const end = try metaInt(v.array.items[1]);
-    if (start >= end or end > n_layers or n_layers > max_layers) return error.LoopShapeMismatch;
+    // fillWhole checks for the core before replayCut, so even a start at the cut skips bounded replay.
+    if (start <= n_layers / 2 or start >= end or end > n_layers or n_layers > max_layers) return error.LoopShapeMismatch;
     return .{ start, end };
 }
 
@@ -1137,6 +1138,34 @@ test "f32ToBf16Bits matches IEEE-754 RNE rounding" {
     // NaN stays NaN
     const nan_bf16 = f32ToBf16Bits(std.math.nan(f32));
     try std.testing.expect((nan_bf16 & 0x7f80) == 0x7f80 and (nan_bf16 & 0x007f) != 0);
+}
+
+test "coreBounds requires a nonempty core strictly after the prefill replay cut" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ha = arena.allocator();
+    const cases = [_]struct { start: usize, end: usize, layers: usize = 40, valid: bool = false }{
+        .{ .start = 19, .end = 36 },
+        .{ .start = 20, .end = 36 },
+        .{ .start = 21, .end = 36, .valid = true },
+        .{ .start = 24, .end = 36, .valid = true },
+        .{ .start = 21, .end = 36, .layers = 42 },
+        .{ .start = 24, .end = 40, .valid = true },
+        .{ .start = 24, .end = 24 },
+        .{ .start = 24, .end = 23 },
+        .{ .start = 24, .end = 41 },
+        .{ .start = 30, .end = 36, .layers = max_layers + 1 },
+    };
+    for (cases) |case| {
+        const json = try std.fmt.allocPrint(ha, "{{\"core\":[{d},{d}]}}", .{ case.start, case.end });
+        const meta = try std.json.parseFromSliceLeaky(std.json.Value, ha, json, .{});
+        const bounds = coreBounds(meta.object, case.layers);
+        if (case.valid) {
+            try std.testing.expectEqual([2]usize{ case.start, case.end }, try bounds);
+        } else {
+            try std.testing.expectError(error.LoopShapeMismatch, bounds);
+        }
+    }
 }
 
 test "parseAdapterLayers handles v41-000060 subset coda [36, 37] and R5-A full coda [36..39]" {
