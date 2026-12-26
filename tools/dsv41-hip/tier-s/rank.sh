@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tier-s/rank.sh RANK MODE: the permanent DS41 pair (Tier S): one rank in a fresh container of the strixfold image, the safety
 # build (w61-safety 0687c24) from this directory. Copy of probe/rank.sh (the soak and the A/B windows ran it) with here=${TIER_S_DIR:-$HOME/tier-s}.
-# Units pass R9_PROD=1 (production host and port), R9_L2=1 (L2_PREFETCH on both ranks), R9_DEADLINE_US=5000.
+# Units pass R9_L2 (default 1) on both ranks, R9_PROD=1 (production host and port) and R9_DEADLINE_US=5000 on rank 0.
 set -euo pipefail
 umask 077
 RANK=$1
@@ -17,7 +17,7 @@ serve_load "$RANK"
 # R9_L2 (0 | 1, the SAME on both ranks): this start's L2_PREFETCH instead of the conf's (production's conf has 0).
 # serve_env / serve_cmd below turn it into TF_DS_L2_PREFETCH + DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1 (rank 0) and
 # --prefetch (rank 1), exactly as the conf's own value would.
-case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; esac
+case "${R9_L2:-}" in 0|1) L2_PREFETCH=$R9_L2;; "") ;; *) die "R9_L2 must be 0 or 1";; esac
 pd=$here/prefix-$MODE${R9_L2:+-l2$R9_L2}
 # this host's prompt-cache directory elsewhere (a roomier filesystem the container mounts): its parent's path in $here/prefix-root
 [ -s "$here/prefix-root" ] && pd=$(head -n 1 "$here/prefix-root")/prefix-$MODE${R9_L2:+-l2$R9_L2}
@@ -129,5 +129,15 @@ fi
 # this host's CPU list for the rank (taskset -c syntax) instead of the conf's ENGINE_CPUS, in $here/engine-cpus: on the helper's host
 # it must leave out the helper's CPU (an engine thread on it delays the helper's poll, and a late reply trips the deadline)
 if [ -s "$here/engine-cpus" ]; then ec=$(head -n 1 "$here/engine-cpus" | tr -cd '0-9,-'); [ -n "$ec" ] && ENGINE_CPUS=$ec; fi
+# Before sf-disk reconciles, the handshake compares conf= (its first 16 hex digits). Keep the default -l21
+# identity and distinguish -l20 from no suffix. Neither the local prefix-root nor conf= enters the disk keys.
+if [[ $MODE == r9 && ${R9_L2:-} != 1 ]] && serve_disk_on; then
+  for i in "${!SERVE_ENV[@]}"; do
+    [[ ${SERVE_ENV[i]} == TF_DS_CONF=* ]] || continue
+    conf=$(printf '%s\n' "${SERVE_ENV[i]}" "R9_L2=${R9_L2:-}" | sha256sum | cut -d' ' -f1)
+    SERVE_ENV[i]=TF_DS_CONF=$conf
+    break
+  done
+fi
 # Keep the lock in the rank process, so a signal to this PID reaches the engine.
 exec flock -n -F /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${extra[@]}" "${SERVE_CMD[@]}"

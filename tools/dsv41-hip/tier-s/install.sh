@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # install.sh: root, on the rank 0 host. Installs the permanent Tier S units. Usage: install.sh render DIR | stage | enable | disable
-#   render DIR  writes the four unit files into DIR (nothing is installed: look at what would run)
+#   render DIR  writes the four local units and the follower's 50-tier-s.conf into DIR (nothing is installed)
 #   stage       scripts and unit files only (nothing runs, production untouched)
 #   enable      mode on, units enabled; the old user units in TIER_S_OLD_USER_UNITS disabled; the units in TIER_S_BLOCK_UNITS (anything
 #               that can start a GPU process, e.g. a fail-over service) get a drop-in that keeps them from starting while the card is
@@ -100,8 +100,32 @@ RestartSec=10
 WantedBy=multi-user.target
 E
 }
+if [[ ${1:-} == render || ${1:-} == stage ]]; then
+  case $L2 in 0|1) ;; *) echo "TIER_S_L2 must be 0 or 1" >&2; exit 2;; esac
+fi
 case "${1:-}" in
-render) units "${2:?usage: install.sh render DIR}"; echo "rendered into $2: $(ls "$2"/tier-s-*.service | xargs)";;
+render)
+  units "${2:?usage: install.sh render DIR}"
+  cat > "$2/50-tier-s.conf" <<E
+# Install the 50-tier-s.conf from install.sh render in ~/.config/systemd/user/ds41-rank1.service.d/ on the follower.
+# Rank 1 of the permanent Tier S pair: the same safety build, mode r9 and L2_PREFETCH=$L2 as rank 0, in a podman exec of the
+# strixfold container like the window pairs. The unit keeps its name: a failover watcher (DS41_UNIT=ds41-rank1) still stops / starts it.
+# Type=simple + Restart=always: after a rank 0 host restart the process leaves by itself (rank 0 gone) and comes back linking again.
+[Unit]
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+RemainAfterExit=no
+TimeoutStartSec=infinity
+TimeoutStopSec=70
+Restart=always
+RestartSec=20
+ExecStart=
+ExecStop=
+ExecStart=/usr/bin/podman exec -e R9_L2=$L2 strixfold /bin/bash %h/tier-s/rank.sh 1 r9
+ExecStop=/usr/bin/podman exec strixfold /bin/bash %h/tier-s/rank1-stop.sh
+E
+  echo "rendered into $2: $(ls "$2"/tier-s-*.service "$2/50-tier-s.conf" | xargs)";;
 stage)
   install -d -m 755 $D /etc/tier-s /var/log/tier-s
   for f in tier-s.sh r9-pin.sh ups.py; do install -m 755 "$src/$f" "$D/$f"; done
