@@ -85,6 +85,8 @@ serve_load() {
   [[ $FILL_CUT_IN =~ ^[0-9]{1,7}$ ]] || die "FILL_CUT_IN must be a whole number of prompt tokens up to 9999999 (0: no cut-ins)"
   FILL_CUT_IN=$((10#$FILL_CUT_IN)) FILL_SLICE_MS=$((10#$FILL_SLICE_MS))
   [ "$FILL_CUT_IN" = 0 ] || [ "$FILL_SLICE_MS" != 0 ] || die "FILL_CUT_IN needs FILL_SLICE_MS above 0: a request cuts in between a prompt's slices"
+  [[ ${FILL_ROUNDS_AUTO:-} =~ ^[01]?$ ]] || die "FILL_ROUNDS_AUTO must be empty, 0 or 1 (got '$FILL_ROUNDS_AUTO')"
+  [[ ${FILL_ROUNDS_STREAM:-} =~ ^[1-8]?$ ]] || die "FILL_ROUNDS_STREAM must be empty or 1..8 (got '$FILL_ROUNDS_STREAM')"
   # the image keys (rank 0; unset, empty or 0: off, the engine and server as before; none enters the plan text)
   IMAGE_ROWS_CACHE_MIB=${IMAGE_ROWS_CACHE_MIB:-0} IMAGE_MEMO=${IMAGE_MEMO:-0} FILL_IMAGES=${FILL_IMAGES:-0} TOWER_SLICE_MS=${TOWER_SLICE_MS:-0}
   IMAGE_ROWS_BUDGET_MIB=${IMAGE_ROWS_BUDGET_MIB:-0}
