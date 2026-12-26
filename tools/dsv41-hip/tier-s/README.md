@@ -29,7 +29,7 @@ Measured on two Strix Halo nodes (gfx1151) with the card on rank 0's host, `L2_P
 | `r9-pin.sh` | root | pins the card at `profile_peak` and keeps its PCIe path out of runtime PM |
 | `ups.py` | root | read-only NUT query (optional) |
 | `rank.sh` | the ranks' containers | launches one rank with the safety build, mode `r9` |
-| `rank1-drop-in.conf`, `rank1-stop.sh` | rank 1 host (user unit) | makes the unit that starts rank 1 run `rank.sh 1 r9` |
+| `50-tier-s.conf` (rendered), `rank1-stop.sh` | rank 1 host (user unit) | makes the unit that starts rank 1 run `rank.sh 1 r9` |
 | `helper/` | build once | `helper.hip`, `slab.h`, `build.sh` (builds the helper and its `.hsaco` kernels from this repo's kernel sources) |
 
 The scripts contain no host name, address, path or service name: everything comes from the env file, and the names of further units or containers that may hold a GPU process beside the attached card come from `/etc/tier-s/gpu-allow` (local to the machine, optional, one name a line, `#` comments; without it `tier-s.sh rank0-pre` accepts only the helper's and rank 0's units). `install.sh render /tmp/units` shows the exact units without touching the system.
@@ -47,9 +47,13 @@ The scripts contain no host name, address, path or service name: everything come
    Run the command from `tools/dsv41-hip/tier-s`. Omit `--edit` for a plain pack. The helper's shared kernels
    require K2 8 or 10. Existing `TFP5WG01` packs still load; rank-k edits use `TFP5WG02` and a rebuilt helper kit.
    The rank compares the helper's pack edit ID before using it.
-3. Rank 0 host, as root: copy `tier-s.env.example` to `/etc/tier-s/tier-s.env`, fill it in; copy `rank.sh`, `install.sh`, `tier-s.sh`, `r9-pin.sh`, `ups.py` to `$TIER_S_DIR/ops/` (`rank.sh` also to `$TIER_S_DIR/`); `install.sh stage`; `install.sh enable`; reboot (or `systemctl start tier-s-boot tier-s-rank0`).
-4. Rank 1 host: copy `rank.sh`, `rank1-stop.sh` to `$TIER_S_DIR/`; install `rank1-drop-in.conf` as `~/.config/systemd/user/<rank1 unit>.service.d/50-tier-s.conf`; `systemctl --user daemon-reload`; restart the unit.
+3. On rank 0 as root, copy `tier-s.env.example` to `/etc/tier-s/tier-s.env` and fill it in. Copy `rank.sh`, `install.sh`, `tier-s.sh`, `r9-pin.sh`, `ups.py` to `$TIER_S_DIR/ops/` (`rank.sh` also to `$TIER_S_DIR/`). Run `install.sh render DIR` into an existing directory, then `install.sh stage` with the same settings.
+4. On rank 1, copy `rank.sh` and `rank1-stop.sh` to `~/tier-s/`. Install **only the rendered** `DIR/50-tier-s.conf` from rank 0 as `~/.config/systemd/user/<rank1 unit>.service.d/50-tier-s.conf`. Run `systemctl --user daemon-reload` and restart the unit. On rank 0 run `install.sh enable` and reboot (or `systemctl start tier-s-boot tier-s-rank0`).
 5. `tier-s.sh status` on the rank 0 host.
+
+`TIER_S_L2` sets `R9_L2` on both ranks. The default `1` keeps `prefix-r9-l21` and the original config hash. Setting `0` selects `prefix-r9-l20`. Before changing it, stop the pair and check both cache directories (rule 6 below). Update `rank.sh` on both hosts, render and stage again, and replace the follower drop-in before restarting the pair.
+
+With sf-disk enabled, the `r9` launchers distinguish `0`, `1` and a missing override (`prefix-r9`) in the handshake's `conf=` field. A stale choice fails before the ranks reconcile. This check leaves the disk keys unchanged and cannot detect a wrong or empty local `prefix-root`.
 
 You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9700-attach.sh`): a fail-closed script that authorizes the dock, resizes BAR0 to 32 GiB and probes amdgpu, refusing while a non-isolated GPU process exists. It is host-specific (dock UUID) and not part of this directory.
 
