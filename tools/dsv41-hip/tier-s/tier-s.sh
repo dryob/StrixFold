@@ -173,7 +173,9 @@ case "${1:-status}" in
     exit 0;;
 
   helper-pre)
-    [ -e "$slab" ] || install -o 1000 -g 1000 -m 600 /dev/null "$slab";;
+    if [ ! -e "$slab" ]; then
+      gid=$(id -g "$u") && install -o "$uid" -g "$gid" -m 600 /dev/null "$slab"
+    fi;;
 
   rank0-pre)
     if [ -n "$(gpu)" ]; then   # an attached card and a GPU process outside the two isolated units must never meet

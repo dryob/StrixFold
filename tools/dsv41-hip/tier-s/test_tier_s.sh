@@ -18,8 +18,9 @@ sed -e '/^\[\[ \$EUID == 0 \]\]/d' \
     -e "s|/sys/|$T/sys/|g; s|/usr/local/libexec/tier-s|$T/libexec|g" \
     "$src/tier-s.sh" > "$T/tier-s.sh"
 cat > "$T/fakes" <<'EOF'
-id() { case $1 in -u) echo 2401;; *) return 2;; esac; }
+id() { case "$1 $2" in '-u operator') echo 2401;; '-g operator') echo 3402;; *) return 2;; esac; }
 getent() { printf 'operator:x:2401:3402::%s:/bin/bash\n' "$HOME"; }
+install() { printf '%s\n' "$*" >> "$T/installs"; : > "$T/shm/slab"; }
 lspci() { echo '0000:01:00.0'; }
 date() { case $1 in +%s*) echo 1000;; *) echo time;; esac; }
 lock_held() { ! flock -n "$T/run/guard.lock" true; }
@@ -116,11 +117,89 @@ check 'only the first and fresh kernel entry are recorded' \
 check 'recycle owns the lock through new helper READY and rank start; guard sleeps unlocked' \
   $'stop-pair\nstart-helper\nstart-rank\nstop-pair\nstart-helper\nstart-rank' "$(< "$T/lifecycle")"
 
+bash "$T/tier-s.sh" helper-pre
 printf 'mapped slab\n' > "$T/shm/slab"
+bash "$T/tier-s.sh" helper-pre
+check 'helper-pre creates a private slab once with the configured UID and primary GID' \
+  "-o 2401 -g 3402 -m 600 /dev/null $T/shm/slab" "$(< "$T/installs")"
+check 'helper-pre preserves the mapped slab' 'mapped slab' "$(< "$T/shm/slab")"
+
 saved_latch=$(< "$T/run/degraded")
 touch "$T/stop-fails"
 rc=0; bash "$T/tier-s.sh" recycle >> "$T/guard.stdout" || rc=$?
 check 'failed stop refuses rotation and keeps the degraded latch' \
   "4:mapped slab:$saved_latch:stop-pair" "$rc:$(cat "$T/shm/slab"):$([ ! -f "$T/run/degraded" ] || cat "$T/run/degraded"):$(tail -1 "$T/lifecycle")"
+
+# Render only. The service account has no group named after it.
+mkdir -p "$T/units" "$T/bin" "$HOME/tfp/deploy/current/tools/dsv41-hip"
+sed '/^\[\[ \$EUID == 0 \]\]/d' "$src/install.sh" > "$T/install.sh"
+export TIER_S_DIR=$HOME/alternate
+allowed=(TF_DS_R9700_{ROWS,REARM_S,REARM_MAX,STALE_MS,GRACE_S,GRACE_US,WARMUP_US})
+unset "${allowed[@]}"
+export TF_DS_R9700_UNDOCUMENTED=unexpected SESSION_TOKEN=synthetic
+TIER_S_WEIGHTS_DIR=$T/weights TIER_S_IMAGE=test-image TIER_S_RANK0_MOUNTS= TIER_S_L2=1 \
+  bash "$T/install.sh" render "$T/units" > "$T/render.stdout"
+unit=$T/units/tier-s-rank0.service
+check 'helper and rank 0 use the service account primary group' $'User=operator\nUser=operator' \
+  "$(sed -n '/^\(User\|Group\)=/p' "$T/units/tier-s-helper.service" "$unit")"
+check 'rank 0 has an optional unit environment file' 'EnvironmentFile=-/etc/tier-s/rank0.env' \
+  "$(sed -n '/^EnvironmentFile=/p' "$unit")"
+
+# Run the real rank wrapper with a fake lock, affinity and engine.
+cat > "$HOME/tfp/deploy/current/tools/dsv41-hip/serve_lib.sh" <<'EOF'
+serve_load() { ENGINE_CPUS=0; }
+serve_env() { SERVE_ENV=(PATH=/usr/bin:/bin); }
+serve_cmd() { SERVE_CMD=("$BIN/tensorfold-native" --hip-kit "$KIT"); }
+serve_check() { :; }
+EOF
+cat > "$T/bin/flock" <<'EOF'
+#!/bin/bash
+[[ $4 == taskset && $7 == env ]] || exit 2
+shift 6
+exec "$@"
+EOF
+chmod +x "$T/bin/flock"
+for dir in "$HOME/tier-s" "$TIER_S_DIR"; do
+  mkdir -p "$dir/bin"
+  cat > "$dir/bin/tensorfold-native" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$PWD" "$0" "$2" "$TF_DS_PROMPT_DISK_DIR" "${TF_DS_R9700_ROWS:-unset}"
+EOF
+  chmod +x "$dir/bin/tensorfold-native"
+done
+cp "$src/rank.sh" "$TIER_S_DIR/rank.sh"
+echo "$T/cache" > "$TIER_S_DIR/prefix-root"
+rank_path=$T/bin:/usr/bin:/bin
+check 'rank defaults to the home tier-s directory without an override' \
+  "$(printf '%s\n' "$HOME/tier-s" "$HOME/tier-s/bin/tensorfold-native" "$HOME/tier-s/kit/gfx1151/dsv41" "$HOME/tier-s/prefix-r9" unset)" \
+  "$(env -i PATH="$rank_path" HOME="$HOME" bash "$src/rank.sh" 0 r9)"
+
+# Simulate Podman's -e NAME imports from the unit, with no inherited host environment.
+read -r -a argv <<< "$(sed -n 's/^ExecStart=//p' "$unit")"
+imports=()
+container_env=()
+export TF_DS_R9700_ROWS=32  # set at service start, after rendering
+for ((i=1; i<${#argv[@]}; i++)); do
+  case ${argv[i]} in
+    -e)
+      name=${argv[++i]}
+      if [[ $name == *=* ]]; then
+        container_env+=("$name")
+      else
+        [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*$ ]] || { echo "unexpected environment import: $name" >&2; exit 1; }
+        imports+=("$name")
+        [[ -v $name ]] && container_env+=("$name=${!name}")
+      fi;;
+    --env*|-e*) echo "unexpected environment option: ${argv[i]}" >&2; exit 1;;
+    test-image) break;;
+  esac
+done
+check 'rank 0 imports only the documented R9700 settings by name' \
+  "$(printf '%s\n' "${allowed[@]}" | sort)" "$(printf '%s\n' "${imports[@]}" | sort)"
+check 'unrelated and unset variables stay out of the rank container' 'TF_DS_R9700_ROWS=32' \
+  "$(printf '%s\n' "${container_env[@]}" | grep -E '^(TF_DS_R9700_|SESSION_TOKEN=)')"
+check 'rendered rank uses the override for its binary, kit and cache settings and receives ROWS' \
+  "$(printf '%s\n' "$TIER_S_DIR" "$TIER_S_DIR/bin/tensorfold-native" "$TIER_S_DIR/kit/gfx1151/dsv41" "$T/cache/prefix-r9-l21" 32)" \
+  "$(env -i PATH="$rank_path" "${container_env[@]}" "${argv[@]:i+1}")"
 
 exit "$failed"

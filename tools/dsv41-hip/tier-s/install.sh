@@ -78,7 +78,6 @@ E
 Description=Tier S helper on the R9700 (isolated: KFD + $RCARD only, SDMA off)
 [Service]
 User=$u
-Group=$u
 Environment=HOME=$h
 Environment=XDG_RUNTIME_DIR=/run/user/$uid
 Type=exec
@@ -93,6 +92,11 @@ Restart=no
 ExecStartPre=+$D/tier-s.sh helper-pre
 ExecStart=/usr/bin/podman run --rm --pull=never --network=none --userns=keep-id --group-add keep-groups --security-opt label=disable --cgroups=disabled --ulimit memlock=8388608:8388608 --ulimit core=0:0 --name tier-s-helper -e HSA_CU_MASK -e TF_P5_DRAFTER_PACK -e TF_P5_DRX_* -e TF_P5_STATS_EVERY --device=/dev/kfd -v /dev/dri:/dev/dri:ro -v $DIR/run:/w:ro -v $WDIR:/weights:ro$helper_mounts --shm-size=8m -v /dev/shm/tf-r9700-slab-w61:/dev/shm/tf-r9700-slab -w /w $image /usr/bin/taskset -c $HCPU /usr/bin/env -u ROCR_VISIBLE_DEVICES -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES HSA_ENABLE_SDMA=0 HSA_ENABLE_PEER_SDMA=0 TF_DS_R9700_SLAB=/dev/shm/tf-r9700-slab$helper_env /w/helper serve /weights/weights.bin /w
 E
+  # Import only the documented settings from the rank 0 unit at container start.
+  local rank0_env=(
+    -e TF_DS_R9700_ROWS -e TF_DS_R9700_REARM_S -e TF_DS_R9700_REARM_MAX
+    -e TF_DS_R9700_STALE_MS -e TF_DS_R9700_GRACE_S -e TF_DS_R9700_GRACE_US -e TF_DS_R9700_WARMUP_US
+  )
   cat > "$U"/tier-s-rank0.service <<E
 [Unit]
 Description=DS41 rank 0 with Tier S (isolated: KFD + the main GPU's $RMAIN only; always the r9 mode, L2_PREFETCH=$L2)
@@ -101,9 +105,9 @@ Wants=tier-s-boot.service
 StartLimitIntervalSec=0
 [Service]
 User=$u
-Group=$u
 Environment=HOME=$h
 Environment=XDG_RUNTIME_DIR=/run/user/$uid
+EnvironmentFile=-/etc/tier-s/rank0.env
 Type=exec
 DevicePolicy=closed
 DeviceAllow=/dev/kfd rw
@@ -114,7 +118,7 @@ TimeoutStopSec=70
 Restart=always
 RestartSec=30
 ExecStartPre=+$D/tier-s.sh rank0-pre
-ExecStart=/usr/bin/podman run --rm --pull=never --name tier-s-rank0 --cgroups=disabled --network=host --ipc=host --uts=host --userns=keep-id --group-add keep-groups --security-opt label=disable --ulimit core=0:0 --init --device=/dev/kfd -v /dev/dri:/dev/dri $MOUNTS -w $h -e HOME=$h -e R9_DEADLINE_US=$DEADLINE -e R9_PROD=1 -e R9_L2=$L2 -e TIER_S_DIR=$DIR $image /bin/bash $DIR/rank.sh 0 r9
+ExecStart=/usr/bin/podman run --rm --pull=never --name tier-s-rank0 --cgroups=disabled --network=host --ipc=host --uts=host --userns=keep-id --group-add keep-groups --security-opt label=disable --ulimit core=0:0 --init --device=/dev/kfd -v /dev/dri:/dev/dri $MOUNTS -w $h -e HOME=$h -e R9_DEADLINE_US=$DEADLINE -e R9_PROD=1 -e R9_L2=$L2 -e TIER_S_DIR=$DIR ${rank0_env[*]} $image /bin/bash $DIR/rank.sh 0 r9
 ExecStop=+$D/tier-s.sh rank0-stop
 [Install]
 WantedBy=multi-user.target
