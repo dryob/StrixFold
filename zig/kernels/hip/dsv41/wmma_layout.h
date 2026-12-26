@@ -38,8 +38,8 @@ TF_DS_WMMA_INLINE Float8 f16_mma(const Half16& a, const Half16& b, Float8 c, int
     using half8 = _Float16 __attribute__((ext_vector_type(8)));
     using half16 = _Float16 __attribute__((ext_vector_type(16)));
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
-        rdna4_slice<half8>(__builtin_bit_cast(half16, a), lane, own_first),
-        rdna4_slice<half8>(__builtin_bit_cast(half16, b), lane, own_first), c);
+        rdna4_slice<half8>(__builtin_bit_cast(half16, a), lane, own_first),  // bitcast-ok: whole f16x16 A to half16 before slicing
+        rdna4_slice<half8>(__builtin_bit_cast(half16, b), lane, own_first), c);  // bitcast-ok: whole f16x16 B to half16 before slicing
 #else
     (void)lane;
     (void)own_first;
@@ -53,8 +53,8 @@ TF_DS_WMMA_INLINE Float8 bf16_mma(Bf16x16 a, Bf16x16 b, Float8 c, int lane) {
     using bits8 = short __attribute__((ext_vector_type(8)));
     using bits16 = short __attribute__((ext_vector_type(16)));
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
-        rdna4_slice<bits8>(__builtin_bit_cast(bits16, a), lane),
-        rdna4_slice<bits8>(__builtin_bit_cast(bits16, b), lane), c);
+        rdna4_slice<bits8>(__builtin_bit_cast(bits16, a), lane),  // bitcast-ok: whole bf16x16 A to bits16 before slicing
+        rdna4_slice<bits8>(__builtin_bit_cast(bits16, b), lane), c);  // bitcast-ok: whole bf16x16 B to bits16 before slicing
 #else
     (void)lane;
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
