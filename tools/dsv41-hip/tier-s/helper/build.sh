@@ -1,10 +1,13 @@
 #!/bin/bash
 # helper/build.sh [OUTDIR]: builds the Tier S helper (helper.hip) and the kernels it loads (subset-*.hsaco, dense-*.hsaco, drx-*.hsaco: the drafter stages' experts) for
 # gfx1151 and gfx1201 from this repository's kernel sources. Needs hipcc (run it inside the container the ranks run in).
-# The result: OUTDIR/helper + OUTDIR/*.hsaco; put them in ~/tier-s/run/ (the helper looks for the .hsaco next to itself).
+# The result: OUTDIR/helper + OUTDIR/*.hsaco and, unless TF_BUILD_P14=0, OUTDIR/p14/*.hsaco.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 KERN=${KERN:-$here/../../../../zig/kernels/hip/dsv41}
+[[ $KERN == /* ]] || KERN=$PWD/$KERN  # resolve relative to the caller before changing directory
+build_p14=${TF_BUILD_P14:-1}
+case $build_p14 in 0|1) ;; *) echo "TF_BUILD_P14 must be 0 or 1" >&2; exit 2;; esac
 OUT=${1:-$here/build}
 mkdir -p "$OUT/src"; cd "$OUT"
 cp "$here/helper.hip" "$here/slab.h" "$here/p14_backend.hpp" "$here/p14_server.hpp" .
@@ -41,7 +44,9 @@ for arch in gfx1151 gfx1201; do
     hipcc "${flags[@]}" -DEXL3_WIDE=0 --offload-arch="$arch" --offload-device-only --no-gpu-bundle-output "$source" -o "$kind-$arch.hsaco"
   done
 done
-bash "$here/../tail/build-gfx.sh" "$PWD/p14"
-hipcc "${flags[@]}" --offload-arch=gfx1201 --offload-device-only --no-gpu-bundle-output "$here/p14_math.hip" -o p14/p14_math.hsaco
+if [[ $build_p14 == 1 ]]; then
+  KERN="$KERN" bash "$here/../tail/build-gfx.sh" "$PWD/p14"
+  hipcc "${flags[@]}" --offload-arch=gfx1201 --offload-device-only --no-gpu-bundle-output "$here/p14_math.hip" -o p14/p14_math.hsaco
+fi
 hipcc "${flags[@]}" -pthread --offload-arch=gfx1151 --offload-arch=gfx1201 helper.hip -o helper
 sha256sum subset.hip drx.hip *.hsaco helper

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <cassert>
 #include <fstream>
+struct hipDeviceProp_t { int pciDomainID,pciBusID,pciDeviceID; char gcnArchName[64]; };
 using hipStream_t=int; using hipEvent_t=int; using hipModule_t=int; using hipFunction_t=int;
 constexpr int hipSuccess=0,hipEventDefault=0,hipHostMallocDefault=0,hipStreamNonBlocking=1,hipEventDisableTiming=2,hipMemcpyHostToDevice=3,hipMemcpyDeviceToDevice=4,hipMemcpyDeviceToHost=5;
 static int handles=0, streams=0;
@@ -72,6 +73,22 @@ static void hipStreamDestroy(int){} static void hipEventDestroy(int){} static vo
 #include "p14_backend.hpp"
 #include "p14_server.hpp"
 static_assert(p14::half_input_bytes == p14::in_half && p14::output_bytes == 2*p14::out_half);
+static void device_selection() {
+    const auto rejects=[](auto check) {
+        try { check(); } catch(const std::runtime_error&) { return; }
+        throw std::runtime_error("invalid P14 device admitted");
+    };
+    const hipDeviceProp_t legacy{0,5,0,"gfx1201"};
+    p14::check_prefill_device(legacy,p14::prefill_pci(nullptr));
+    p14::check_prefill_device(legacy,p14::prefill_pci(""));
+    const auto pci=p14::prefill_pci("000a:bc:1f.0");
+    p14::check_prefill_device({10,188,31,"gfx1201:xnack-"},pci);
+    rejects([&]{ p14::check_prefill_device(legacy,pci); });
+    rejects([&]{ p14::check_prefill_device({10,188,31,"gfx1151"},pci); });
+    for(auto bad:{"000a:BC:1f.0","000a:bc:20.0","000a:bc:1f.1","000a:bc:1f.0/..","bc:1f.0","a:bc:1f.0"})
+        rejects([&]{ p14::prefill_pci(bad); });
+}
+
 static void pack_io() {
     // A real file and the production directory loader, with only hipMalloc/copy faked.
     char path[]=".p14-pack-test-XXXXXX";
@@ -121,6 +138,7 @@ static void pack_io() {
 }
 
 int main(int argc,char** argv){
+    device_selection();
     pack_io();
     const std::string mode=argc>1?argv[1]:"legacy";
     assert(mode=="legacy" || mode=="rank-k" || mode=="plain" || mode=="from15");

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-side P14 supervisor for W61 (root, with the installed Tier S r9-pin.sh).
+"""Host-side P14 supervisor (root, with a trusted Tier S r9-pin.sh).
 
 Run: python3 -B p14_window.py --telemetry NEW_JSONL_PATH
 Keep one instance and both pipes open across all rank boots and idle gaps.
@@ -38,7 +38,7 @@ from typing import TextIO
 BDF = '0000:05:00.0'
 PEAK = 'profile_peak'
 PIN = Path('/usr/local/libexec/tier-s/r9-pin.sh')
-UNIT = '/system.slice/tier-s-helper.service'
+CGROUP = Path('/sys/fs/cgroup/system.slice/tier-s-helper.service')
 INTERVAL = 1.0
 # Stop at the first new MES/TLB line, even without a known failure suffix.
 KERNEL_FAULT = re.compile(r'(?<![a-z0-9])(?:MES|TLBS?)(?![a-z0-9])', re.IGNORECASE)
@@ -77,12 +77,14 @@ def raw_lines(fd: int) -> Iterator[str]:
 
 
 class Host:
-    def __init__(self) -> None:
-        self.device = Path('/sys/bus/pci/devices') / BDF
+    def __init__(self, bdf: str = BDF, pin: Path = PIN, cgroup: Path = CGROUP) -> None:
+        self.bdf = bdf
+        self.pin_script = pin
+        self.device = Path('/sys/bus/pci/devices') / bdf
         self.level = self.device / 'power_dpm_force_performance_level'
         self.proc = Path('/proc')
         self.kfd = Path('/sys/class/kfd/kfd/proc')
-        self.cgroup = Path('/sys/fs/cgroup' + UNIT)
+        self.cgroup = cgroup
         self.pin_child: subprocess.Popen[str] | None = None
         self.pin_lock = Lock()
         self.pin_note = ''
@@ -93,9 +95,9 @@ class Host:
 
     def controls(self) -> list[Path]:
         gpu = self.device.resolve(strict=True)
-        audio = self.device.with_name(BDF[:-1] + '1') / 'power/control'
+        audio = self.device.with_name(self.bdf[:-1] + '1') / 'power/control'
         controls = [audio] + [p / 'power/control' for p in (gpu, *gpu.parents)
-                              if p.name.startswith('0000:')]
+                              if p.name.startswith(self.bdf[:5])]
         return [path for path in controls if os.access(path, os.W_OK)]
 
     def stop_pin(self) -> None:
@@ -110,7 +112,7 @@ class Host:
         with self.pin_lock:
             check_stopped(stop)
             child = self.pin_child = subprocess.Popen(
-                ['/usr/bin/bash', str(PIN), *args], stdout=subprocess.PIPE,
+                ['/usr/bin/bash', '--', str(self.pin_script), *args], stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, start_new_session=True)
         try:
             output, _ = child.communicate(timeout=15)
@@ -126,12 +128,12 @@ class Host:
     def pin(self, stop: Event) -> None:
         # show may exit 1 if the previous performance level is not peak.
         _, show = self.run_pin(stop, 'show')
-        if not show.startswith(f'r9-pin: {BDF} driver=amdgpu level='):
-            raise RuntimeError(f'r9-pin.sh did not identify amdgpu at {BDF}: {show.strip()}')
+        if not show.startswith(f'r9-pin: {self.bdf} driver=amdgpu level='):
+            raise RuntimeError(f'r9-pin.sh did not identify amdgpu at {self.bdf}: {show.strip()}')
         status, output = self.run_pin(stop)
         check_stopped(stop)
         if status or read(self.level) != PEAK:
-            raise RuntimeError(f'{PEAK} not confirmed at {BDF}: {output.strip()}')
+            raise RuntimeError(f'{PEAK} not confirmed at {self.bdf}: {output.strip()}')
         self.pin_note = output.strip()
         for path in self.controls():
             check_stopped(stop)
@@ -154,7 +156,7 @@ class Host:
         level = read(self.level)
         check_stopped(stop)
         try:
-            pci = subprocess.run(['lspci', '-Dvv', '-s', BDF], capture_output=True,
+            pci = subprocess.run(['lspci', '-Dvv', '-s', self.bdf], capture_output=True,
                                  text=True, check=True, timeout=0.75).stdout
             match = re.search(r'^[ \t]*LnkSta:[ \t]*(.+)$', pci, re.MULTILINE)
             link = match[1] if match else None
@@ -307,12 +309,24 @@ def supervise(host: Host, commands: Iterable[str], journal: Iterable[str],
         stop_samples.set()
 
 
-def main() -> int:
+def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--telemetry', required=True, type=Path, metavar='NEW_JSONL_PATH')
-    args = parser.parse_args()
-    host = Host()
+    parser.add_argument('--gpu-bdf', default=BDF, help='isolated GPU PCI address (default %(default)s)')
+    parser.add_argument('--pin-script', default=PIN, type=Path,
+                        help='trusted root-owned r9-pin.sh (default %(default)s)')
+    parser.add_argument('--helper-cgroup', default=CGROUP, type=Path,
+                        help='helper cgroup directory (default %(default)s)')
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.0', args.gpu_bdf):
+        parser.error('--gpu-bdf requires a canonical lowercase PCI address for GPU function 0')
+    return args
+
+
+def main() -> int:
+    args = parse_args(sys.argv[1:])
+    host = Host(args.gpu_bdf, args.pin_script, args.helper_cgroup)
     journal = None
     try:
         if os.geteuid() != 0:

@@ -36,6 +36,28 @@ static_assert(in_half==88408064 && out_half==1024000);
 inline void check(bool ok,const string& what) { if (!ok) throw std::runtime_error("P14: "+what); }
 inline void* ptr(Address p) { return reinterpret_cast<void*>(p); }
 
+inline string gpu_bdf(unsigned domain,unsigned bus,unsigned device) {
+    char bdf[32];
+    std::snprintf(bdf,sizeof(bdf),"%04x:%02x:%02x.0",domain,bus,device);
+    return bdf;
+}
+
+// Validate before using the address as a sysfs path component, before HIP initialization.
+inline string prefill_pci(const char* value) {
+    if(!value || !*value) return "0000:05:00.0";
+    unsigned domain,bus,device;
+    check(std::sscanf(value,"%4x:%2x:%2x",&domain,&bus,&device)==3 && device<32 &&
+          gpu_bdf(domain,bus,device)==value,
+          "TF_P5_PREFILL_PCI must be a canonical lowercase PCI address for GPU function 0");
+    return value;
+}
+
+inline void check_prefill_device(const hipDeviceProp_t& prop,const string& expected) {
+    const auto actual=gpu_bdf(prop.pciDomainID,prop.pciBusID,prop.pciDeviceID);
+    check(actual==expected && !std::strncmp(prop.gcnArchName,"gfx1201",7),
+          "expected isolated gfx1201 at "+expected+" (TF_P5_PREFILL_PCI), got "+prop.gcnArchName+" at "+actual);
+}
+
 // Keep module ownership explicit: hipErrorNotFound is sticky even if the next
 // lookup succeeds. Every kernel is bound exactly once to its defining ELF.
 struct Modules {

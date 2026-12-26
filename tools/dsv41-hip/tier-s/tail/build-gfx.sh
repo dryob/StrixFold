@@ -7,7 +7,7 @@ if [[ $# != 1 || -z ${1:-} ]]; then
     exit 2
 fi
 here=$(cd -- "$(dirname -- "$0")" && pwd)
-kern=$here/../../../../zig/kernels/hip/dsv41
+kern=${KERN:-$here/../../../../zig/kernels/hip/dsv41}
 out=$1
 mkdir -p -- "$out"
 flags=(--offload-arch=gfx1201 --offload-device-only --no-gpu-bundle-output

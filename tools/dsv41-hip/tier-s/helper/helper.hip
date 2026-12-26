@@ -1051,12 +1051,14 @@ int main(int argc,char** argv){try {
     const char* arch_env=getenv("TF_P5_ARCH");
     const char* arch=arch_env&&*arch_env?arch_env:(serve?"gfx1201":"gfx1151");
     const bool prefill=serve && getenv("TF_P5_PREFILL_PACK") && *getenv("TF_P5_PREFILL_PACK");
+    std::string prefill_bdf;
     if(prefill){
+        prefill_bdf=p14::prefill_pci(getenv("TF_P5_PREFILL_PCI"));
         // The production container bind-mounts the host policy read-only.
         // Without that opt-in (manual P14 windows), still require peak.
         std::string policy, level;
         std::ifstream("/etc/tier-s/power") >> policy;
-        std::ifstream("/sys/bus/pci/devices/0000:05:00.0/power_dpm_force_performance_level") >> level;
+        std::ifstream("/sys/bus/pci/devices/"+prefill_bdf+"/power_dpm_force_performance_level") >> level;
         fprintf(stderr,"P14 boot pid=%d level=%s mono_ns=%llu\n",getpid(),level.empty()?"unavailable":level.c_str(),(unsigned long long)ns());
         if(policy=="auto") require(level=="auto","P14 needs host R9700 auto");
         else require(level=="profile_peak","P14 needs host R9700 profile_peak");
@@ -1068,8 +1070,7 @@ int main(int argc,char** argv){try {
     HIP(hipDeviceGetAttribute(&rate,hipDeviceAttributeWallClockRate,0));require(rate>0,"unavailable wall clock");
     auto path=getenv("TF_DS_R9700_SLAB");
     const char* slab_path=path&&*path?path:"/dev/shm/tf-r9700-slab";
-    if (prefill)
-        require(!strncmp(prop.gcnArchName,"gfx1201",7) && prop.pciDomainID==0 && prop.pciBusID==5 && prop.pciDeviceID==0,"P14 requires the isolated R9700 at 0000:05:00.0");
+    if(prefill) p14::check_prefill_device(prop,prefill_bdf);
     Mapping m(slab_path,serve);
     const bool compute_weights=serve||mode=="verify";
     if(compute_weights){
