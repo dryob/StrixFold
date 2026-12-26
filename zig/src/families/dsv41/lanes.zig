@@ -1130,7 +1130,7 @@ pub const Lanes = struct {
     vocab: ?*const grammar.Vocab = null,
     /// sf-disk's tier on this rank (attachDisk; null: off).
     disk: ?*disk_mod.Disk = null,
-    image_rows_cap: ?usize = null, // test override for m.imageRowsCap() when gpu.backend != .hip
+    image_rows_cap: ?usize = null, // test override for the leader's m.imageRowsCap()
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
@@ -1457,8 +1457,9 @@ pub const Lanes = struct {
         };
         errdefer if (self.passDisk()) |d| d.endPass(); // (the pass's end: closeFill)
         // check before placement so a refused request never evicts another chat's kept state
+        const image_rows_cap = self.image_rows_cap orelse m.imageRowsCap();
         const best_resume: usize = if (kept) |sn| sn.at else if (disk_k > 0) @as(usize, disk_k) * model.chunk_rows else 0;
-        if (!imageRowsFit(self.image_rows_cap orelse m.imageRowsCap(), spanRowsPast(s.images, best_resume))) return error.TooManyImageRows;
+        if (!imageRowsFit(image_rows_cap, spanRowsPast(s.images, best_resume))) return error.TooManyImageRows;
         const placed: Resume = if (kept) |sn| try self.placeResume(taken[0..nt], size, sn, key, s.cache_spans) else blk: {
             const b = try self.placeKept(taken[0..nt], size, null);
             self.staleOver(b, b + size, null); // the rows this stream writes are no kept state's
@@ -1477,7 +1478,7 @@ pub const Lanes = struct {
         }
         kept = placed.kept;
         const resume_at: usize = if (kept) |sn| sn.at else if (disk_k > 0) @as(usize, disk_k) * model.chunk_rows else 0;
-        if (!imageRowsFit(m.imageRowsCap(), spanRowsPast(s.images, resume_at))) return error.TooManyImageRows;
+        if (!imageRowsFit(image_rows_cap, spanRowsPast(s.images, resume_at))) return error.TooManyImageRows;
         if (self.peer != null) {
             var rb: [192]u8 = undefined;
             const detail: []const u8 = (if (kept) |sn| (if (moved)
@@ -1548,7 +1549,7 @@ pub const Lanes = struct {
             try fill_spans.rowSpans(gpa, s.images, start, &spans);
             var need: usize = 0;
             for (spans.items) |sp| need += sp.len;
-            if (!imageRowsFit(m.imageRowsCap(), need)) return error.TooManyImageRows;
+            if (!imageRowsFit(image_rows_cap, need)) return error.TooManyImageRows;
             try rows.ensureTotalCapacityPrecise(gpa, need * row_bytes); // the pass's rows exactly, no doubling
             for (s.images, 0..) |img, k| {
                 if (!fill_spans.pastResume(img.at, img.tokens, start)) continue;
@@ -5294,5 +5295,67 @@ test "fillStart refuses TooManyImageRows before placement without evicting anoth
     defer s.deinit(gpa);
     try std.testing.expectError(error.TooManyImageRows, ln.fillStart(&s));
     try std.testing.expect(!other.stale);
+    try std.testing.expectEqual(@as(usize, 0), ln.streams.count());
+}
+
+test "fillStart caps uncached image rows again when placement loses the kept prefix" {
+    const gpa = std.testing.allocator;
+    const c = model.chunk_rows;
+    var m: Model = undefined;
+    passModel(&m, &m.cfg, &m.w, &.{}, &.{});
+    m.cfg.layers = 0; // no device copies on restore
+    m.cfg.image_token = 2;
+    m.graphs = null;
+    m.tail_dump = null;
+    m.eng.round_rows = 4;
+    m.context_cap = 3 * c;
+    m.pool_cap = 3 * c;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .image_rows_cap = 4 };
+    defer {
+        ln.snaps.clearRetainingCapacity();
+        ln.deinit();
+    }
+    const imgs = [_]lanes.stream.Image{
+        .{ .at = c - 1, .tokens = 1, .bytes = "cached" },
+        .{ .at = c + 1, .tokens = 4, .bytes = "new" },
+    };
+    var ids: [c + 256]u32 = @splat(1);
+    for (imgs) |img| @memset(ids[img.at..][0..img.tokens], 2);
+    const spans = try image_key.spansOf(gpa, &imgs);
+    defer gpa.free(spans);
+    const key = try image_key.keyIds(gpa, &ids, spans);
+    defer gpa.free(key);
+    var source: Snap = .{
+        .id = 1,
+        .at = c,
+        .base = c,
+        .end = 3 * c,
+        .path = pathKey(key[0..c], spans),
+        .buf = .{ .d = undefined, .ptr = 0, .len = 0 },
+    };
+    try ln.snaps.append(gpa, &source);
+    var s = try lanes.Stream.init(gpa, .{
+        .id = "resume",
+        .prompt = &ids,
+        .max_new = 4,
+        .images = &imgs,
+        .cache_key = key,
+        .cache_spans = spans,
+        .reuse = .{ .saved = @ptrCast(&source), .at = c },
+    });
+    defer s.deinit(gpa);
+
+    // The two-chunk extent fits in place. Four rows pass every check and reach the missing tower.
+    m.image_rows = 3;
+    try std.testing.expectError(error.NoVisionTower, ln.fillStart(&s));
+    try std.testing.expectEqual(@as(u32, c), s.cached);
+    const view_cap = m.view.cap;
+
+    // A three-chunk extent fits only from zero. All five rows now count, even with a larger model cap.
+    s.max_new = c;
+    m.image_rows = 5;
+    try std.testing.expectError(error.TooManyImageRows, ln.fillStart(&s));
+    try std.testing.expect(source.stale and s.reuse_failed);
+    try std.testing.expectEqual(view_cap, m.view.cap); // refused before fillBegin changes the view
     try std.testing.expectEqual(@as(usize, 0), ln.streams.count());
 }
