@@ -23,9 +23,9 @@ C.log_open("t_hipgate")
 L = json.loads((C.ROOT / "upstream" / "launches.json").read_text())
 OBJ = os.environ.get("TRI_GATE_HSACO", str(C.ROOT / "build" / "aux_gate.hsaco"))
 MOD = H.Module(open(OBJ, "rb").read())
-FN = MOD.function("tf_ds_aux_gate_logits_d5120")             # ne a multiple of 128: 64 x 128 a workgroup, 256 threads
+FN = MOD.function("tf_ds_aux_gate_logits_d5120")             # ne a multiple of 64: 128 x 64 a workgroup, 256 threads
 FN32 = MOD.function("tf_ds_aux_gate_logits_n32_d5120")       # ne = 32 (the indexer's head weights): 32 x 32, 128
-D, BM, BN = 5120, 64, 128
+D, BM, BN = 5120, 128, 64
 
 
 def build_of(ne):

@@ -21,6 +21,16 @@ test "trailer placement and the slot capacity" {
     try testing.expect(nic.wireLen(nic.capacity(4_456_448)) == 4_456_448);
 }
 
+// E810/irdma: accept RECV (128) with WITH_IMM as well
+test "a write with immediate completes as RECV (128) or RECV_RDMA_WITH_IMM (129), both need WITH_IMM" {
+    try testing.expect(nic.isImmRecv(128, 2));
+    try testing.expect(nic.isImmRecv(129, 2));
+    try testing.expect(!nic.isImmRecv(128, 0));
+    try testing.expect(!nic.isImmRecv(129, 0));
+    try testing.expect(!nic.isImmRecv(0, 2)); // a send completion with WITH_IMM is not a receive
+    try testing.expect(!nic.isImmRecv(2, 2));
+}
+
 test "the GID index defaults to 3 and refuses malformed settings" {
     try testing.expectEqual(@as(u8, 3), try nic.parseGidIndex(null));
     try testing.expectEqual(@as(u8, 5), try nic.parseGidIndex("5"));
