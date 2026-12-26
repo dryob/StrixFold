@@ -324,7 +324,7 @@ pub const TcpProxy = struct {
     }
 
     fn coll_(t: *TcpProxy) coll.Coll {
-        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true };
+        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true, .session_epoch = t.w.epoch };
     }
 
     fn txSlot(t: *TcpProxy, slot: usize) []u8 {

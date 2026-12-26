@@ -63,6 +63,7 @@ test {
     _ = @import("edit.zig");
     _ = @import("draft.zig");
     _ = @import("round.zig");
+    _ = @import("rank_phase.zig");
     _ = @import("prompt.zig");
     _ = @import("lanes.zig");
     _ = @import("stop_marker.zig");

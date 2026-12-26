@@ -16,6 +16,7 @@ const loop_kernels = @import("loop_kernels.zig");
 const tri_basic = @import("tri_basic.zig");
 const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
+const rank_phase = @import("rank_phase.zig");
 const draft = @import("draft.zig");
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
@@ -419,6 +420,7 @@ pub const Model = struct {
     timer: ?*round.PhaseTimer = null, // a profile's GPU time by phase (eager rounds)
     ptimer: ?*round.PhaseTimer = null, // the same for prompt chunks (fills), a chunk a 'round'
     phase_timer: bool = false, // Options.phase_timer: the handshake said this rank may time its phases
+    rank_phase_trace: ?rank_phase.Trace = null,
     t_enqueue: u64 = 0, // the host's time to issue the forward (the GPU idle before it)
     // Model.useClock: the rounds' GPU clock gaps summed (ns; gap i = clock i + 1 - clock i: the forward's start to
     // the first stretch, then each stretch, then the wait before the next), and the rounds counted
@@ -470,6 +472,14 @@ pub const Model = struct {
         round_twice = if (std.c.getenv("TF_DS_ROUND_TWICE")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch return error.BadSetting else 0;
         if (round_twice > 2) return error.BadSetting;
         if (round_twice != 0) std.log.info("dsv41: TF_DS_ROUND_TWICE={d}: every decode round runs twice (a replay test)", .{round_twice});
+        const phase_setting = if (std.c.getenv("TF_DS_RANK_PHASE")) |v| try rank_phase.Trace.parse(
+            std.mem.span(v),
+            if (std.c.getenv("TF_DS_RANK_PHASE_RUN")) |label| std.mem.span(label) else null,
+            o.round_rows,
+        ) else null;
+        if (phase_setting != null and (gpu.backend != .hip or o.world != 2 or o.open_coll == null or o.phase_timer or round_twice != 0))
+            return error.BadRankPhaseSetting;
+        m.rank_phase_trace = phase_setting;
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
         m.base_view = null;
         m.slot_edits = @splat(false);
@@ -538,6 +548,7 @@ pub const Model = struct {
         m.world = o.world;
         m.plan_text = "";
         m.kit_dir = try a.dupe(u8, o.kit_dir);
+        if (m.rank_phase_trace) |*t| t.run = try a.dupe(u8, t.run);
         m.engram_dir = if (o.engram_dir) |e| try a.dupe(u8, e) else null;
         m.token_map = if (o.token_map) |t| try a.dupe(u8, t) else null;
         if (o.streams == 0 or o.streams > max_streams) return error.BadStreams;
@@ -607,6 +618,7 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
+        if (phase_setting) |t| if (t.layer >= c.layers) return error.BadRankPhaseSetting;
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
         m.zip_trace = .{};
@@ -652,7 +664,7 @@ pub const Model = struct {
         // there for the peers' handshake
         if (gpu.backend == .hip) {
             const caps = try ctx.caps();
-            m.kit = try gpu.Kit.open(gpa, io, d, o.hip_kit orelse try std.fs.path.join(a, &.{ o.kit_dir, "hip" }), caps.archName(), .{ .drafts = o.drafts, .engram = c.engram_layers.slice().len > 0, .graphs = o.graphs, .vision = o.modalities == .text_image and o.rank == 0 });
+            m.kit = try gpu.Kit.open(gpa, io, d, o.hip_kit orelse try std.fs.path.join(a, &.{ o.kit_dir, "hip" }), caps.archName(), .{ .drafts = o.drafts, .engram = c.engram_layers.slice().len > 0, .graphs = o.graphs, .vision = o.modalities == .text_image and o.rank == 0, .profile = phase_setting != null });
             m.aux_which = try tri_aux.Which.fromEnv();
         }
         errdefer if (gpu.backend == .hip) m.kit.deinit();
@@ -729,8 +741,10 @@ pub const Model = struct {
             const tail_flag = " r9_tail_v2=1";
             const pair_flag = " prompt_batch=1"; // handshake only: no change to the ordinary prompt-cache namespace
             const sampled_flag = sampled_head.planTag(m.sampled_enabled);
-            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len + from_buf.len + pair_flag.len + sampled_head.plan_tag.len]u8 = undefined;
-            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "", from_flag, if (m.prompt_batch) pair_flag else "", sampled_flag });
+            var phase_buf: [rank_phase.Trace.tag_size]u8 = undefined;
+            const phase_flag = try rank_phase.Trace.planTag(m.rank_phase_trace, &phase_buf);
+            var handshake_plan: [plan.len + ready_flag.len + keep_flag.len + tail_flag.len + from_buf.len + pair_flag.len + sampled_head.plan_tag.len + phase_buf.len]u8 = undefined;
+            id.plan = try std.fmt.bufPrint(&handshake_plan, "{s}{s}{s}{s}{s}{s}{s}{s}", .{ id.plan, if (engram_startup) ready_flag else "", if (inline_keep) keep_flag else "", if (m.tail.enabled) tail_flag else "", from_flag, if (m.prompt_batch) pair_flag else "", sampled_flag, phase_flag });
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
         } else if (gpu.backend == .cuda) {
             m.nccl = try comm_mod.Comm.fromFan(&m.fan, o.rank, o.world);
@@ -949,6 +963,14 @@ pub const Model = struct {
         if (inline_keep) m.bindCuts(try m.arena.take(2 * m.snapBytes()));
         if (m.tail.enabled) try m.tail.reserve(m, a);
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
+        if (phase_setting) |t| {
+            // A v1 record identifies one visit to a layer. Repeated visits would overwrite the same markers.
+            if (m.loop) |lp| if (lp.cfg.depth > 1 and t.layer >= lp.core_start and t.layer < lp.core_end)
+                return error.BadRankPhaseSetting;
+            if (m.coll.session_epoch == null or m.ops.gpu_clock == null or m.ops.clock_ns_q32 == 0)
+                return error.RankPhaseUnavailable;
+            m.rd.rank_phase_buf = try m.arena.take(@sizeOf(rank_phase.Words));
+        }
         m.rd.enableSharedOverlap(&m.eng);
         errdefer m.rd.dropSharedSide();
         m.amax = try m.arena.take(round.max_rows * 4);
@@ -2232,7 +2254,7 @@ pub const Model = struct {
     /// whose stream drafts has its rows' taps absorbed into its slot's drafter rings at its positions (the served
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts.
-    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, phase_key: rank_phase.Context) !void {
         if (m.base_model != null) {
             const slots = rows.slots orelse return error.BadSlot;
             if (slots.len == 0 or slots[0] < 0 or slots[0] >= m.streams) return error.BadSlot;
@@ -2243,17 +2265,18 @@ pub const Model = struct {
             }
             m.selectVariant(edited);
         }
+        const key = if (m.rank_phase_trace) |*t| t.claim(phase_key, rows.ids.len) else null;
         if (round_twice == 2) {
             round.force_skip = true;
             defer round.force_skip = false;
-            try m.verifyOnce(rows, absorb);
+            try m.verifyOnce(rows, absorb, null);
         }
         round.force_skip = false;
-        try m.verifyOnce(rows, absorb);
+        try m.verifyOnce(rows, absorb, key);
         if (m.head_argmax != .off or m.sampled_observe) m.noteHead(rows.ids.len);
     }
 
-    fn verifyOnce(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+    fn verifyOnce(m: *Model, rows: round.Rows, absorb: []const bool, key: ?rank_phase.Context) !void {
         // Tier S on rank 0 with no helper object: this round would leave the shared expert out and add nothing for
         // it. Refused before it runs (lanes.zig ends the offload before its first round; this is every other caller's)
         if (m.r9_want and m.r9 == null and m.eng.sharedOffload() and !round.force_skip) return error.R9700Failed;
@@ -2261,7 +2284,7 @@ pub const Model = struct {
         m.sampled_fallback = false;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        const sample = try m.verifyForward(rows, key);
         // TF_DS_ROUND_TWICE=1 (a test, every rank alike): each round runs again at once, the first run's results
         // dropped: a replayed round must leave what a single one does (the replies' bytes are the single run's)
         if (round_twice == 1) try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
@@ -2312,6 +2335,48 @@ pub const Model = struct {
         if (m.rd.head == .check) try m.checkHeadArgmax(rows.ids.len);
         if (m.round_engram == .check) try round.checkEngramRows(e, &m.rd);
         if (m.prof) m.t_absorb = m.now() - t1;
+        // Only local-success samples, after the verify path's existing stream sync and checks.
+        if (sample) |s| try m.readRankPhase(s);
+    }
+
+    fn verifyForward(m: *Model, rows: round.Rows, key: ?rank_phase.Context) !?rank_phase.Sample {
+        var sample: ?rank_phase.Sample = null;
+        if (key) |k| {
+            sample = .{
+                .key = k,
+                .wall_ns = std.Io.Timestamp.now(m.io, .real).nanoseconds,
+                .mono_ns = m.now(),
+                .tier_s = m.eng.sharedOffload(),
+            };
+            m.rd.rank_phase_layer = m.rank_phase_trace.?.layer;
+            m.rd.rank_phase_path = .eager;
+        }
+        defer if (key != null) {
+            m.rd.rank_phase_layer = null;
+        };
+        try round.forward(&m.eng, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        if (sample) |*s| {
+            s.cpu_enqueue_ns = m.now() - s.mono_ns;
+            s.path = m.rd.rank_phase_path;
+        }
+        return sample;
+    }
+
+    fn readRankPhase(m: *Model, sample: rank_phase.Sample) error{DeviceFault}!void {
+        var words: rank_phase.Words = undefined;
+        const trace = m.rank_phase_trace.?;
+        const epoch = m.coll.session_epoch.?;
+        gpu.copyD2H(m.ctx.d, std.mem.asBytes(&words), m.rd.rank_phase_buf) catch |err| {
+            sample.unavailable(trace, epoch, m.rank, err);
+            // A sticky fault must fail verify, including on the follower, not just the receipt.
+            if (err == error.DeviceFault) return error.DeviceFault;
+            return;
+        };
+        const durations = rank_phase.Intervals.read(&words) catch |err| {
+            sample.unavailable(trace, epoch, m.rank, err);
+            return;
+        };
+        sample.log(trace, epoch, m.rank, durations);
     }
 
     fn readSampledHead(m: *Model, R: usize) !void {
@@ -2389,6 +2454,7 @@ pub const Model = struct {
 
     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
     pub fn useClock(m: *Model, marks: u8) !void {
+        if (m.rank_phase_trace != null) return error.BadRankPhaseSetting;
         m.rd.clk_marks = marks == 1 or marks == 3;
         m.rd.clk_ratio = if (marks == 3) 2 else null;
         m.rd.clk_layers = marks == 2 or marks == 3;

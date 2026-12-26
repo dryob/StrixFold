@@ -20,6 +20,7 @@ const tail = @import("tail_state.zig");
 const ipc = @import("tail_ipc.zig");
 const coll_mod = @import("coll.zig");
 const round = @import("round.zig");
+const rank_phase = @import("rank_phase.zig");
 const draft = @import("draft.zig");
 const sampled_head = @import("sampled_head.zig");
 const sampling = @import("sampling.zig");
@@ -355,35 +356,35 @@ const HeadVerdict = enum(u8) {
 };
 
 /// Use checked results only after the follower acknowledges this exact attempt.
-fn verifyOnLeader(m: anytype, peer: ?link.Link, step: u64, rows: round.Rows, absorb: []const bool, wait_ms: u32) !void {
-    if (rows.head != .check) return m.verify(rows, absorb);
+fn verifyOnLeader(m: anytype, peer: ?link.Link, key: rank_phase.Context, rows: round.Rows, absorb: []const bool, wait_ms: u32) !void {
+    if (rows.head != .check) return m.verify(rows, absorb, key);
     const follower = peer orelse return error.PeerDown;
-    const local = m.verify(rows, absorb);
+    const local = m.verify(rows, absorb, key);
     local catch |err| {
         if (err != error.R9700Failed) return err;
     };
     // Drain the first ACK before a Tier S redo so it cannot authorize the redo.
-    HeadVerdict.recv(follower, step, wait_ms) catch |err| {
-        std.log.warn("lanes: step {d} follower head verdict failed ({t})", .{ step, err });
+    HeadVerdict.recv(follower, key.step, wait_ms) catch |err| {
+        std.log.warn("lanes: step {d} follower head verdict failed ({t})", .{ key.step, err });
         return err;
     };
     return local;
 }
 
-fn verifyOnFollower(m: anytype, peer: link.Link, step: u64, rows: round.Rows, absorb: []const bool, wait_ms: u32) !void {
+fn verifyOnFollower(m: anytype, peer: link.Link, key: rank_phase.Context, rows: round.Rows, absorb: []const bool, wait_ms: u32) !void {
     if (rows.head != .check) {
-        m.verify(rows, absorb) catch |err| try refused(m, err);
+        m.verify(rows, absorb, key) catch |err| try refused(m, err);
         return;
     }
-    m.verify(rows, absorb) catch |err| {
+    m.verify(rows, absorb, key) catch |err| {
         const verdict: HeadVerdict = if (err == error.HeadArgmaxMismatch) .mismatch else .failed;
-        verdict.send(peer, step, wait_ms) catch |send_err| {
-            std.log.warn("lanes: step {d} sending follower head verdict failed ({t})", .{ step, send_err });
+        verdict.send(peer, key.step, wait_ms) catch |send_err| {
+            std.log.warn("lanes: step {d} sending follower head verdict failed ({t})", .{ key.step, send_err });
         };
         std.debug.print("{{\"follow_refused\": \"{s}\"}}\n", .{@errorName(err)});
         return err;
     };
-    try HeadVerdict.ok.send(peer, step, wait_ms);
+    try HeadVerdict.ok.send(peer, key.step, wait_ms);
 }
 
 /// A window of a round as both ranks build it: its stream's slot and extent, its first position, whether its rows'
@@ -2084,7 +2085,7 @@ pub const Lanes = struct {
         const rows = prepared.rows;
         const t0 = prepared.t0;
         const t1 = m.now();
-        verifyOnLeader(m, self.peer, prepared.step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms) catch |err| {
+        verifyOnLeader(m, self.peer, rank_phase.Context.initial(prepared.step), rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms) catch |err| {
             if (err != error.R9700Failed) return err;
             // Tier S's fallback: the round's sums lack the shared expert, none of its results was read. The breaker
             // trips for good, rank 1 hears it, and both ranks run the same round again as without the offload
@@ -2092,7 +2093,7 @@ pub const Lanes = struct {
             r9700.trip(f0, .normal);
             const redo_step = self.step;
             if (try self.begin(.redo)) try self.flush();
-            try verifyOnLeader(m, self.peer, redo_step, rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms);
+            try verifyOnLeader(m, self.peer, rank_phase.Context.redo(prepared.step, redo_step), rows, self.built.absorb[0..windows.len], HeadVerdict.timeout_ms);
             std.log.warn("lanes: step {d} rank 0: the shared-expert offload ended; the round ran again without it ({d:.2} ms), the offload stays off", .{ self.step, @as(f64, @floatFromInt(m.now() - f0)) / 1e6 });
         };
         const t2 = m.now();
@@ -3353,6 +3354,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
     defer for (&win_ids) |*q| q.deinit(gpa);
     var built: Built = .{};
     var step: u64 = 0;
+    var verify_step: u64 = 0;
     var slot: usize = 0;
     var plan_diffs: u64 = 0; // chunks whose read-ahead plan here differed from rank 0's (the warning: oftenEnough)
     var img_rows: std.ArrayList(u8) = .empty; // a prompt's image rows as their pieces come
@@ -3518,7 +3520,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 rows.head_want = head.want;
                 built.head_want = head.want;
                 defer r9700.plain_round = false;
-                try verifyOnFollower(m, peer, step - 1, rows, built.absorb[0..nw], HeadVerdict.timeout_ms);
+                verify_step = step - 1;
+                try verifyOnFollower(m, peer, rank_phase.Context.initial(verify_step), rows, built.absorb[0..nw], HeadVerdict.timeout_ms);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
@@ -3548,7 +3551,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 r9700.tripped = true;
                 std.log.warn("lanes: step {d} rank 1: rank 0 ended the shared-expert offload; the last round runs again without it", .{step - 1});
                 const rows = try built.last();
-                try verifyOnFollower(m, peer, step - 1, rows, built.absorb[0..built.n], HeadVerdict.timeout_ms);
+                try verifyOnFollower(m, peer, rank_phase.Context.redo(verify_step, step - 1), rows, built.absorb[0..built.n], HeadVerdict.timeout_ms);
             },
             .pass => {
                 const f = try PassFrame.read(&r);
@@ -3789,13 +3792,31 @@ test "extents take the first chunk-aligned gap" {
 
 const HeadTestRank = struct {
     result: anyerror!void = {},
-    fn verify(p: @This(), _: round.Rows, _: []const bool) !void {
+    observed: ?*rank_phase.Context = null,
+    fn verify(p: @This(), _: round.Rows, _: []const bool, key: rank_phase.Context) !void {
+        if (p.observed) |out| out.* = key;
         return p.result;
     }
     fn contextFailed(_: @This()) bool {
         return false;
     }
 };
+
+test "rank phase passes the original verify step and actual attempt to both ranks" {
+    const rows: round.Rows = .{ .ids = &.{42}, .pos = &.{10}, .head = .full };
+    const initial = rank_phase.Context.initial(41);
+    const redo = rank_phase.Context.redo(41, 42);
+    for ([_]rank_phase.Context{ initial, redo }) |key| {
+        var leader: rank_phase.Context = undefined;
+        var follower: rank_phase.Context = undefined;
+        try verifyOnLeader(HeadTestRank{ .observed = &leader }, null, key, rows, &.{}, 0);
+        try verifyOnFollower(HeadTestRank{ .observed = &follower }, .{ .fd = -1 }, key, rows, &.{}, 0);
+        try std.testing.expectEqual(key, leader);
+        try std.testing.expectEqual(key, follower);
+        try std.testing.expectEqual(41, leader.seq);
+        try std.testing.expectEqual(if (leader.attempt == .redo) @as(u64, 42) else 41, leader.step);
+    }
+}
 
 test "HEAD_ARGMAX final verify rejects a follower-only mismatch before publishing tokens" {
     const Rank = HeadTestRank;
@@ -3806,21 +3827,24 @@ test "HEAD_ARGMAX final verify rejects a follower-only mismatch before publishin
     const leader: link.Link = .{ .fd = sv[0] };
     var follower: link.Link = .{ .fd = sv[1] };
     defer if (follower.fd >= 0) follower.close();
-    try verifyOnFollower(Rank{}, follower, 41, rows, &.{}, 1000);
-    try verifyOnLeader(Rank{}, leader, 41, rows, &.{}, 1000);
+    const initial = rank_phase.Context.initial(41);
+    const final = rank_phase.Context.initial(42);
+    try verifyOnFollower(Rank{}, follower, initial, rows, &.{}, 1000);
+    try verifyOnLeader(Rank{}, leader, initial, rows, &.{}, 1000);
 
     // Rank 0's GPU succeeds. Rank 1 rejects the final attempt, sends its verdict and leaves; there is no next verify.
-    try std.testing.expectError(error.HeadArgmaxMismatch, verifyOnFollower(Rank{ .result = error.HeadArgmaxMismatch }, follower, 42, rows, &.{}, 1000));
+    try std.testing.expectError(error.HeadArgmaxMismatch, verifyOnFollower(Rank{ .result = error.HeadArgmaxMismatch }, follower, final, rows, &.{}, 1000));
     follower.close();
     follower.fd = -1;
     try std.testing.expect(broken(error.HeadArgmaxMismatch));
-    try std.testing.expectError(error.HeadArgmaxMismatch, verifyOnLeader(Rank{}, leader, 42, rows, &.{}, 1000));
+    try std.testing.expectError(error.HeadArgmaxMismatch, verifyOnLeader(Rank{}, leader, final, rows, &.{}, 1000));
 }
 
 test "HEAD_ARGMAX verdict fails closed on missing, partial, stale and negative frames; redo needs its own ACK" {
     const Rank = HeadTestRank;
     const rows: round.Rows = .{ .ids = &.{42}, .pos = &.{10}, .head = .check };
     const step = 41;
+    const initial = rank_phase.Context.initial(step);
     const Case = enum { eof, idle, partial, stale, malformed, failure, redo };
     for ([_]Case{ .eof, .idle, .partial, .stale, .malformed, .failure, .redo }) |case| {
         var sv: [2]std.c.fd_t = undefined;
@@ -3852,19 +3876,20 @@ test "HEAD_ARGMAX verdict fails closed on missing, partial, stale and negative f
                 break :blk error.BadHeadVerdict;
             },
             .failure => blk: {
-                try std.testing.expectError(error.GpuFailed, verifyOnFollower(Rank{ .result = error.GpuFailed }, follower, step, rows, &.{}, 1000));
+                try std.testing.expectError(error.GpuFailed, verifyOnFollower(Rank{ .result = error.GpuFailed }, follower, initial, rows, &.{}, 1000));
                 break :blk error.PeerHeadCheckFailed;
             },
             .redo => {
-                try verifyOnFollower(Rank{}, follower, step, rows, &.{}, 1000);
-                try std.testing.expectError(error.R9700Failed, verifyOnLeader(Rank{ .result = error.R9700Failed }, leader, step, rows, &.{}, 1000));
-                try verifyOnFollower(Rank{}, follower, step + 1, rows, &.{}, 1000);
-                try verifyOnLeader(Rank{}, leader, step + 1, rows, &.{}, 1000);
+                try verifyOnFollower(Rank{}, follower, initial, rows, &.{}, 1000);
+                try std.testing.expectError(error.R9700Failed, verifyOnLeader(Rank{ .result = error.R9700Failed }, leader, initial, rows, &.{}, 1000));
+                const redo = rank_phase.Context.redo(step, step + 1);
+                try verifyOnFollower(Rank{}, follower, redo, rows, &.{}, 1000);
+                try verifyOnLeader(Rank{}, leader, redo, rows, &.{}, 1000);
                 continue;
             },
         };
         try std.testing.expect(broken(want));
-        try std.testing.expectError(want, verifyOnLeader(Rank{}, leader, step, rows, &.{}, if (want == error.Timeout) 20 else 1000));
+        try std.testing.expectError(want, verifyOnLeader(Rank{}, leader, initial, rows, &.{}, if (want == error.Timeout) 20 else 1000));
     }
 
     var sv: [2]std.c.fd_t = undefined;
@@ -3874,8 +3899,8 @@ test "HEAD_ARGMAX verdict fails closed on missing, partial, stale and negative f
     };
     for ([_]round.HeadMode{ .full, .argmax }) |head| {
         const plain: round.Rows = .{ .ids = rows.ids, .pos = rows.pos, .head = head };
-        try verifyOnFollower(Rank{}, .{ .fd = sv[1] }, step, plain, &.{}, 20);
-        try verifyOnLeader(Rank{}, .{ .fd = sv[0] }, step, plain, &.{}, 20);
+        try verifyOnFollower(Rank{}, .{ .fd = sv[1] }, initial, plain, &.{}, 20);
+        try verifyOnLeader(Rank{}, .{ .fd = sv[0] }, initial, plain, &.{}, 20);
         var one: u8 = undefined;
         const n = std.c.recv(sv[0], &one, 1, std.c.MSG.DONTWAIT);
         try std.testing.expect(n < 0);
