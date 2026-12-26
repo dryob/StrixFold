@@ -15,11 +15,11 @@ struct alignas(8) __attribute__((may_alias)) F32Pair { float x, y; };
 struct alignas(16) __attribute__((may_alias)) F32Quad { float x, y, z, w; };
 
 static __device__ __forceinline__ float widen(Bf16 v) {
-    return __builtin_bit_cast(float, uint32_t(v) << 16);
+    return __builtin_bit_cast(float, uint32_t(v) << 16);  // bitcast-ok: scalar BF16 bits shifted into a u32, then cast to fp32
 }
 
 static __device__ __forceinline__ Bf16 round_bf16(float v) {
-    const uint32_t bits = __builtin_bit_cast(uint32_t, v);
+    const uint32_t bits = __builtin_bit_cast(uint32_t, v);  // bitcast-ok: scalar fp32 to u32 before BF16 rounding
     // CUDA cvt.rn.bf16.f32 canonicalizes NaN.
     if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fffu;
     return Bf16((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
