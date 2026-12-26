@@ -33,8 +33,8 @@ units() { # DIR: the four unit files
   fi
 
   # Validate the private P14 inputs before writing any units. The kit stays under /w/p14.
-  local pack=${TIER_S_P14_PACK:-} socket_dir=${TIER_S_P14_SOCKET_DIR:-} path
-  if [[ -n $pack || -n $socket_dir ]]; then
+  local pack=${TIER_S_P14_PACK:-} socket_dir=${TIER_S_P14_SOCKET_DIR:-} pci=${TIER_S_P14_PCI:-} path
+  if [[ -n $pack || -n $socket_dir || -n $pci ]]; then
     if [[ -z $pack || -z $socket_dir ]]; then
       echo "set TIER_S_P14_PACK and TIER_S_P14_SOCKET_DIR together" >&2
       return 2
@@ -57,6 +57,13 @@ units() { # DIR: the four unit files
     fi
     helper_mounts+=" -v $pack:/p14.bin:ro -v $socket_dir:/p14:rw"
     helper_env+=" TF_P5_PREFILL_PACK=/p14.bin TF_P5_PREFILL_SOCKET=/p14/tail.sock TF_P5_PREFILL_SINGLE_STREAM=0"
+    if [[ -n $pci ]]; then
+      if [[ ! $pci =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.0$ ]]; then
+        echo "TIER_S_P14_PCI requires a canonical lowercase PCI address for GPU function 0" >&2
+        return 2
+      fi
+      helper_env+=" TF_P5_PREFILL_PCI=$pci"
+    fi
   fi
   cat > "$U"/tier-s-boot.service <<E
 [Unit]

@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 import p14_window as window
 
+FIXTURE_BDF = '000a:bc:1f.0'
+
 
 class Lines:
     def __init__(self):
@@ -104,7 +106,7 @@ class SupervisorTest(unittest.TestCase):
         commands.send('BOOT')
         self.assertEqual(events.get(timeout=2)['event'], 'ready')
         self.assertTrue(host.sampled.wait(2))
-        first = 'amdgpu 0000:05:00.0: MES(1) unexpected response'
+        first = f'amdgpu {FIXTURE_BDF}: MES(1) unexpected response'
         for index, (timestamp, message) in enumerate([
             (99, 'amdgpu: old TLB flush timeout'),
             (100, 'acpi: firmware tables loaded'),
@@ -135,11 +137,36 @@ class SupervisorTest(unittest.TestCase):
 
 
 class HostTest(unittest.TestCase):
+    def test_supervisor_arguments(self):
+        required = ['--telemetry', 'log.jsonl']
+        args = window.parse_args(required)
+        self.assertEqual((args.gpu_bdf, args.pin_script, args.helper_cgroup),
+                         (window.BDF, window.PIN, window.CGROUP))
+        args = window.parse_args(required + ['--gpu-bdf', FIXTURE_BDF, '--pin-script', '/test/pin.sh',
+                                             '--helper-cgroup', '/test/cgroup'])
+        self.assertEqual((args.gpu_bdf, args.pin_script, args.helper_cgroup),
+                         (FIXTURE_BDF, Path('/test/pin.sh'), Path('/test/cgroup')))
+        for bad in ('bc:1f.0', '000A:bc:1f.0', '000a:bc:20.0', '000a:bc:1f.1', '/tmp', '000a:bc:1f.0/..'):
+            with self.subTest(bdf=bad), patch.object(window.sys, 'stderr', io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    window.parse_args(required + ['--gpu-bdf', bad])
+                self.assertEqual(error.exception.code, 2)
+
+    def test_pin_script_must_identify_selected_card_before_writes(self):
+        host = window.Host(FIXTURE_BDF, Path('/test/pin.sh'))
+        with patch.object(window.subprocess, 'Popen') as popen:
+            popen.return_value.communicate.return_value = (
+                f'r9-pin: {window.BDF} driver=amdgpu level=profile_peak', None)
+            with self.assertRaisesRegex(RuntimeError, 'did not identify amdgpu'):
+                host.pin(threading.Event())
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args.args[0], ['/usr/bin/bash', '--', '/test/pin.sh', 'show'])
+
     def test_pin_and_clean_restore_include_bridge_and_audio(self):
-        host = window.Host()
-        bridge = Path('/sys/devices/pci0000:00/0000:00:01.0')
-        gpu = bridge / window.BDF
-        controls = [host.device.with_name('0000:05:00.1') / 'power/control',
+        host = window.Host(FIXTURE_BDF)
+        bridge = Path('/sys/devices/pci000a:00/000a:00:01.0')
+        gpu = bridge / host.bdf
+        controls = [host.device.with_name('000a:bc:1f.1') / 'power/control',
                     gpu / 'power/control', bridge / 'power/control']
         files = {**dict.fromkeys(controls, 'auto'), host.level: 'low'}
         calls = []
@@ -150,7 +177,7 @@ class HostTest(unittest.TestCase):
                 files.update(dict.fromkeys(controls, 'on'))
                 files[host.level] = 'profile_peak'
             return (0 if not args else 1,
-                    f'r9-pin: {window.BDF} driver=amdgpu level={files[host.level]}')
+                    f'r9-pin: {host.bdf} driver=amdgpu level={files[host.level]}')
 
         def write_fixture(path, value):
             files[path] = value.strip()
@@ -169,7 +196,9 @@ class HostTest(unittest.TestCase):
             self.assertEqual(files, {**dict.fromkeys(controls, 'auto'), host.level: 'low'})
 
     def test_samples_real_formats_and_idle_without_system_io(self):
-        host = window.Host()
+        host = window.Host(FIXTURE_BDF, cgroup=Path('/test/helper-cgroup'))
+        self.assertEqual(host.cgroup, Path('/test/helper-cgroup'))
+        self.assertEqual(host.device, Path('/sys/bus/pci/devices/000a:bc:1f.0'))
         eviction = host.kfd / '120/stats_701/evicted_ms'
         files = {
             host.level: 'profile_peak\n', eviction: '53\n',
@@ -189,7 +218,7 @@ class HostTest(unittest.TestCase):
             self.assertEqual((path, pattern), (host.kfd, '[0-9]*/stats_*/evicted_ms'))
             return [eviction] if eviction in files else []
 
-        command = ['lspci', '-Dvv', '-s', '0000:05:00.0']
+        command = ['lspci', '-Dvv', '-s', FIXTURE_BDF]
         output = '\t\tLnkSta: Speed 16GT/s, Width x8\n\t\tLnkSta2: irrelevant\n'
         with (patch.object(Path, 'read_text', autospec=True, side_effect=read_fixture),
               patch.object(Path, 'glob', autospec=True, side_effect=glob_fixture),

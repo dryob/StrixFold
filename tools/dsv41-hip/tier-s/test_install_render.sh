@@ -20,7 +20,7 @@ id() { echo "${test_uid:-$EUID}"; }
 EOF
 render() {
   env -i PATH=/usr/bin:/bin T="$T" TIER_S_ENV="$T/tier-s.env" \
-    TF_P5_PREFILL_PACK=ignored TF_P5_PREFILL_SOCKET=ignored "$@" \
+    TF_P5_PREFILL_PACK=ignored TF_P5_PREFILL_SOCKET=ignored TF_P5_PREFILL_PCI=ignored "$@" \
     bash "$T/install.sh" render "$T/units" > "$T/log"
 }
 reject() {
@@ -36,8 +36,13 @@ reject() {
 unit=$T/units/tier-s-helper.service
 pack=TIER_S_P14_PACK=$T/pack
 ipc=TIER_S_P14_SOCKET_DIR=$T/ipc
+pci=000a:bc:1f.0
 reject "$pack"
 reject "$ipc"
+reject TIER_S_P14_PCI="$pci"
+for bad in bc:1f.0 000A:bc:1f.0 000a:bc:20.0 000a:bc:1f.1 "$pci/.." "$pci OTHER=1"; do
+  reject "$pack" "$ipc" TIER_S_P14_PCI="$bad"
+done
 reject "$ipc" TIER_S_P14_PACK="$T/missing"
 reject "$ipc" TIER_S_P14_PACK="$T/weights"
 touch "$T/pack:rw" "$T/pack%u"
@@ -81,6 +86,8 @@ render
 expected "$power"
 render "$pack" "$ipc"
 expected "$power $mounts" "$settings"
+render "$pack" "$ipc" TIER_S_P14_PCI="$pci"
+expected "$power $mounts" "$settings TF_P5_PREFILL_PCI=$pci"
 rm "$T/power"
 render "$pack" "$ipc"
 expected "$mounts" "$settings"
