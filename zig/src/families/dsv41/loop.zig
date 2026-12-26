@@ -199,11 +199,10 @@ pub const State = struct {
         // 1. Validate the export before opening any tensor file.
         var host_arena = std.heap.ArenaAllocator.init(gpa);
         defer host_arena.deinit();
-        const ha = host_arena.allocator();
-        const obj = try readMetadata(ha, io, dir);
-        const bounds = try coreBounds(obj, e.c.layers);
-        st.core_start = bounds[0];
-        st.core_end = bounds[1];
+        const inputs = try readAdapterInputs(host_arena.allocator(), io, dir, e.c.layers);
+        const obj = inputs.obj;
+        st.core_start = inputs.bounds[0];
+        st.core_end = inputs.bounds[1];
         st.trained_passes = try metaInt(obj.get("passes"));
         st.entry_rank = try metaInt(obj.get("entry_rank"));
         st.lora_rank = try metaInt(obj.get("lora_rank"));
@@ -231,8 +230,7 @@ pub const State = struct {
             !std.math.isFinite(st.lora_scale)) return error.BadLoopConfig;
 
         // 2. Load entry.safetensors
-        const entry_path = try std.fs.path.join(ha, &.{ dir, "entry.safetensors" });
-        var ef = try core.safetensors.File.open(gpa, io, entry_path);
+        var ef = try core.safetensors.File.open(gpa, io, inputs.entry_path);
         defer ef.close(io);
         var kb: [128]u8 = undefined;
         for (1..cfg.depth) |q| {
@@ -258,8 +256,8 @@ pub const State = struct {
         }
 
         // 3. Load core & coda LoRA safetensors with TP2 sharding (respecting subset coda layers e.g. v41-000060 L36..37)
-        const core_cnt = try st.loadAdapterPart(io, d, ha, dir, obj, "core", st.core_start, st.core_end, c, sp);
-        const coda_cnt = try st.loadAdapterPart(io, d, ha, dir, obj, "coda", st.core_end, c.layers, c, sp);
+        const core_cnt = try st.loadAdapterPart(io, d, inputs.core, c, sp);
+        const coda_cnt = try st.loadAdapterPart(io, d, inputs.coda, c, sp);
 
         // 4. Allocate per-pass SWA window rings for passes 1 .. depth-1
         const rb = e.ringBytes();
@@ -463,19 +461,12 @@ pub const State = struct {
         st: *State,
         io: std.Io,
         d: *const gpu.Driver,
-        ha: std.mem.Allocator,
-        dir: []const u8,
-        meta_obj: std.json.ObjectMap,
-        part: []const u8,
-        l_start: usize,
-        l_end: usize,
+        part: AdapterPart,
         c: *const Config,
         sp: plan.Split,
     ) !usize {
-        const layer_ids = try readAdapterLayers(ha, io, dir, meta_obj, part, l_start, l_end);
-        if (layer_ids.len == 0) return 0;
-
-        const path = try std.fs.path.join(ha, &.{ dir, part, "adapter.safetensors" });
+        const path = part.tensor_path orelse return 0;
+        const layer_ids = part.layers;
         var f = try core.safetensors.File.open(st.gpa, io, path);
         defer f.close(io);
 
@@ -999,25 +990,46 @@ pub fn sharedLayerMask(gpa: std.mem.Allocator, io: std.Io, n_layers: usize, cfg:
     const dir = cfg.dir orelse return error.MissingLoopDir;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const a = arena.allocator();
-    const obj = try readMetadata(a, io, dir);
-    const bounds = try coreBounds(obj, n_layers);
-    const core_ids = try readAdapterLayers(a, io, dir, obj, "core", bounds[0], bounds[1]);
-    const coda_ids = try readAdapterLayers(a, io, dir, obj, "coda", bounds[1], n_layers);
+    const inputs = try readAdapterInputs(arena.allocator(), io, dir, n_layers);
     var mask: u64 = 0;
-    for (core_ids) |li| mask |= @as(u64, 1) << @intCast(li);
-    for (coda_ids) |li| mask |= @as(u64, 1) << @intCast(li);
+    for (inputs.core.layers) |li| mask |= @as(u64, 1) << @intCast(li);
+    for (inputs.coda.layers) |li| mask |= @as(u64, 1) << @intCast(li);
     return mask;
 }
 
-fn readMetadata(a: std.mem.Allocator, io: std.Io, dir: []const u8) !std.json.ObjectMap {
+const AdapterPart = struct {
+    config: ?[]const u8,
+    layers: []const usize,
+    tensor_path: ?[]const u8,
+};
+
+const AdapterInputs = struct {
+    text: []const u8,
+    obj: std.json.ObjectMap,
+    bounds: [2]usize,
+    entry_path: []const u8,
+    core: AdapterPart,
+    coda: AdapterPart,
+};
+
+// The mask, handshake and loader resolve the same files. Keep the original
+// JSON bytes for the handshake and leave tensor files unopened here.
+fn readAdapterInputs(a: std.mem.Allocator, io: std.Io, dir: []const u8, n_layers: usize) !AdapterInputs {
     const path = try std.fs.path.join(a, &.{ dir, "loop.json" });
     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
     if (parsed != .object) return error.BadLoopConfig;
     const fmt = parsed.object.get("format") orelse return error.BadLoopConfig;
     if (fmt != .string or !std.mem.eql(u8, fmt.string, "sushi-dsv41-loop-v1")) return error.BadLoopConfig;
-    return parsed.object;
+    const bounds = try coreBounds(parsed.object, n_layers);
+    return .{
+        .text = text,
+        .obj = parsed.object,
+        .bounds = bounds,
+        .entry_path = try std.fs.path.join(a, &.{ dir, "entry.safetensors" }),
+        .core = try readAdapterPart(a, io, dir, parsed.object, "core", bounds[0], bounds[1]),
+        .coda = try readAdapterPart(a, io, dir, parsed.object, "coda", bounds[1], n_layers),
+    };
 }
 
 fn metaInt(maybe: ?std.json.Value) !usize {
@@ -1035,13 +1047,59 @@ fn coreBounds(obj: std.json.ObjectMap, n_layers: usize) ![2]usize {
     return .{ start, end };
 }
 
-fn readAdapterLayers(a: std.mem.Allocator, io: std.Io, dir: []const u8, obj: std.json.ObjectMap, part: []const u8, lo: usize, hi: usize) ![]const usize {
+fn readAdapterPart(a: std.mem.Allocator, io: std.Io, dir: []const u8, obj: std.json.ObjectMap, part: []const u8, lo: usize, hi: usize) !AdapterPart {
     const path = try std.fs.path.join(a, &.{ dir, part, "adapter_config.json" });
     const text: ?[]const u8 = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
-    return parseAdapterLayers(a, obj, text, part, lo, hi);
+    const layers = try parseAdapterLayers(a, obj, text, part, lo, hi);
+    return .{
+        .config = text,
+        .layers = layers,
+        .tensor_path = if (layers.len == 0) null else try std.fs.path.join(a, &.{ dir, part, "adapter.safetensors" }),
+    };
+}
+
+const Sha = std.crypto.hash.sha2.Sha256;
+
+/// Keep the six file hashes in export order. For incomplete exports only,
+/// append one byte identifying the omitted slots (two bits per part).
+pub fn hashAdapterFiles(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, n_layers: usize, digest: *Sha) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const inputs = try readAdapterInputs(arena.allocator(), io, dir, n_layers);
+    var hash: [Sha.digest_length]u8 = undefined;
+    Sha.hash(inputs.text, &hash, .{});
+    digest.update(&hash);
+    try hashTensor(io, inputs.entry_path, digest);
+    var missing: u8 = 0;
+    for ([_]AdapterPart{ inputs.core, inputs.coda }) |part| {
+        missing <<= 2;
+        if (part.config) |text| {
+            Sha.hash(text, &hash, .{});
+            digest.update(&hash);
+        } else missing |= 1;
+        if (part.tensor_path) |path| {
+            try hashTensor(io, path, digest);
+        } else missing |= 2;
+    }
+    if (missing != 0) digest.update(&.{missing});
+}
+
+fn hashTensor(io: std.Io, path: []const u8, digest: *Sha) !void {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var buffer: [16384]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    var chunk: [32768]u8 = undefined;
+    var h = Sha.init(.{});
+    while (true) {
+        const n = try reader.interface.readSliceShort(&chunk);
+        h.update(chunk[0..n]);
+        if (n != chunk.len) break;
+    }
+    digest.update(&h.finalResult());
 }
 
 fn isAllZeroF32(bytes: []const u8) bool {

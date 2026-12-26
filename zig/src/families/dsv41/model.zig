@@ -702,7 +702,7 @@ pub const Model = struct {
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
             var plan: [768]u8 = undefined;
-            var id = try m.identity(o, &plan);
+            var id = try m.identity(o, loop_cfg, &plan);
             // Never seed the ordinary disk namespace with experimental tail state.
             m.plan_text = if (m.tail.enabled) try std.fmt.allocPrint(a, "{s} r9_tail_v2=1", .{id.plan}) else try a.dupe(u8, id.plan);
             // Refuse mixed binaries at the identity handshake; the startup frame does not change the disk plan.
@@ -1196,7 +1196,7 @@ pub const Model = struct {
 
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
-    fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
+    fn identity(m: *const Model, o: Options, loop_cfg: loop_mod.EnvConfig, buf: []u8) !coll.Identity {
         var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "" };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
@@ -1214,7 +1214,7 @@ pub const Model = struct {
         var loop_buf: [144]u8 = undefined;
         var dual_buf: [22]u8 = undefined;
         id.plan = try planText(buf, .{
-            .loop_key = if (gpu.backend == .hip and (m.base_model == null or m.ou_accel)) try loopIdentity(m.gpa, m.io, &loop_buf) else "",
+            .loop_key = if (gpu.backend == .hip) try loopIdentity(m.gpa, m.io, m.cfg.layers, loop_cfg, &loop_buf) else "",
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
             .graphs = o.graphs,
@@ -1254,29 +1254,13 @@ pub const Model = struct {
 
     // Hash the contents, not the local name: the two ranks can stage the
     // same export in different paths. OFF never opens an adapter file.
-    fn loopIdentity(a: std.mem.Allocator, io: std.Io, buf: []u8) ![]const u8 {
-        const cfg = loop_mod.EnvConfig.fromEnv();
+    fn loopIdentity(a: std.mem.Allocator, io: std.Io, n_layers: usize, cfg: loop_mod.EnvConfig, buf: []u8) ![]const u8 {
         if (!cfg.enabled()) return "";
         const dir = cfg.dir orelse return error.MissingLoopDir;
         const mode = @tagName(cfg.mode);
         const Sha = std.crypto.hash.sha2.Sha256;
         var digest = Sha.init(.{});
-        for ([_][]const u8{ "loop.json", "entry.safetensors", "core/adapter_config.json", "core/adapter.safetensors", "coda/adapter_config.json", "coda/adapter.safetensors" }) |leaf| {
-            const path = try std.fs.path.join(a, &.{ dir, leaf });
-            defer a.free(path);
-            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-            defer file.close(io);
-            var buffer: [16384]u8 = undefined;
-            var reader = file.readerStreaming(io, &buffer);
-            var chunk: [32768]u8 = undefined;
-            var h = Sha.init(.{});
-            while (true) {
-                const n = try reader.interface.readSliceShort(&chunk);
-                h.update(chunk[0..n]);
-                if (n != chunk.len) break;
-            }
-            digest.update(&h.finalResult());
-        }
+        try loop_mod.hashAdapterFiles(a, io, dir, n_layers, &digest);
         return loopKey(buf, mode, cfg.omega, digest.finalResult());
     }
 
@@ -2910,6 +2894,95 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     try std.testing.expectEqualStrings(stock ++ " image_tokens=32768 draft_experts=r9700", try Model.planText(&buf, p));
     p.draft_experts = false;
     try std.testing.expect(!@hasField(Options, "disk") or (Options{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = .{ 0, 0, 0, 0 }, .port = 0 }).disk == false);
+}
+
+test "loop identity follows optional configs and the loaded adapter layers" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const cfg: loop_mod.EnvConfig = .{ .depth = 2, .dir = dir };
+    var buf: [144]u8 = undefined;
+    var other: [144]u8 = undefined;
+
+    try std.testing.expectEqualStrings("", try Model.loopIdentity(a, .failing, 40, .{ .dir = dir }, &buf));
+    try std.testing.expectError(error.FileNotFound, Model.loopIdentity(a, io, 40, cfg, &buf));
+    try tmp.dir.createDirPath(io, "core");
+    try tmp.dir.createDirPath(io, "coda");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop.json", .data =
+        \\{"format":"sushi-dsv41-loop-v1","core":[24,36],"adapters":{"coda":{"layers":[]}}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "entry.safetensors", .data = "entry" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter_config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter.safetensors", .data = "core" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "coda/adapter_config.json", .data =
+        \\{"adapter_layers":[37]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "coda/adapter.safetensors", .data = "coda" });
+    // The original six-file digest, independent of the staging directory.
+    const complete = try Model.loopIdentity(a, io, 40, cfg, &buf);
+    try std.testing.expectEqualStrings(" loop=2:think:0:44beb0cba650d1dcd10a2a794a7b7d3fb6e3daa83e072045bdbebdbf0cd70b9b", complete);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter_config.json", .data =
+        \\{"adapter_layers":[]}
+    });
+    try tmp.dir.deleteFile(io, "core/adapter.safetensors");
+    try std.testing.expectEqual(@as(u64, 1) << 37, try loop_mod.sharedLayerMask(a, io, 40, cfg));
+    const skipped = try Model.loopIdentity(a, io, 40, cfg, &other);
+    try std.testing.expect(!std.mem.eql(u8, complete, skipped));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter.safetensors", .data = "core" });
+    try tmp.dir.deleteFile(io, "core/adapter_config.json");
+    try std.testing.expectEqual(@as(u64, 0xfff) << 24 | @as(u64, 1) << 37, try loop_mod.sharedLayerMask(a, io, 40, cfg));
+    const fallback = try Model.loopIdentity(a, io, 40, cfg, &other);
+    try std.testing.expect(!std.mem.eql(u8, complete, fallback));
+    try tmp.dir.deleteFile(io, "coda/adapter.safetensors");
+    try std.testing.expectError(error.FileNotFound, Model.loopIdentity(a, io, 40, cfg, &buf));
+
+    try tmp.dir.deleteFile(io, "coda/adapter_config.json");
+    try std.testing.expectEqual(@as(u64, 0xfff) << 24, try loop_mod.sharedLayerMask(a, io, 40, cfg));
+    const empty = try Model.loopIdentity(a, io, 40, cfg, &buf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "coda/adapter.safetensors", .data = "unused" });
+    try std.testing.expectEqualStrings(empty, try Model.loopIdentity(a, io, 40, cfg, &other));
+    try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter.safetensors", .data = "changed" });
+    try std.testing.expect(!std.mem.eql(u8, empty, try Model.loopIdentity(a, io, 40, cfg, &other)));
+    try tmp.dir.deleteFile(io, "core/adapter.safetensors");
+    try std.testing.expectError(error.FileNotFound, Model.loopIdentity(a, io, 40, cfg, &other));
+}
+
+test "loop identity distinguishes missing config slots and propagates input errors" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const cfg: loop_mod.EnvConfig = .{ .depth = 2, .dir = dir };
+    var buf: [144]u8 = undefined;
+    var other: [144]u8 = undefined;
+
+    // No adapted layers. Moving the same config between parts leaves the
+    // sequence of present file hashes identical.
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop.json", .data =
+        \\{"format":"sushi-dsv41-loop-v1","core":[24,40],"adapters":{"core":{"layers":[]}}}
+    });
+    try std.testing.expectError(error.FileNotFound, Model.loopIdentity(a, io, 40, cfg, &buf));
+    try tmp.dir.writeFile(io, .{ .sub_path = "entry.safetensors", .data = "entry" });
+    try tmp.dir.createDirPath(io, "core");
+    try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter_config.json", .data = "{}" });
+    const first = try Model.loopIdentity(a, io, 40, cfg, &buf);
+    try tmp.dir.rename("core", tmp.dir, "coda", io);
+    try std.testing.expect(!std.mem.eql(u8, first, try Model.loopIdentity(a, io, 40, cfg, &other)));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "coda/adapter_config.json", .data = "[]" });
+    try std.testing.expectError(error.BadLoopConfig, Model.loopIdentity(a, io, 40, cfg, &buf));
+    try tmp.dir.writeFile(io, .{ .sub_path = "coda/adapter_config.json", .data = "!" });
+    try std.testing.expectError(error.SyntaxError, Model.loopIdentity(a, io, 40, cfg, &buf));
+    try tmp.dir.deleteFile(io, "coda/adapter_config.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "core", .data = "" });
+    try std.testing.expectError(error.NotDir, Model.loopIdentity(a, io, 40, cfg, &buf));
 }
 
 test "loop plan separates the sf-disk namespace and chain by actual adapter, omega and mode" {
