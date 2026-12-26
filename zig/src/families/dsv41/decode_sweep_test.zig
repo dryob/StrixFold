@@ -56,7 +56,7 @@ const SweepWitness = struct {
     }
 };
 
-test "decode sweep v1 replaces only the served gate/up submit; no retry after selection" {
+test "decode sweep v2 replaces only the served gate/up submit; no retry after selection" {
     if (gpu.backend != .hip) return;
     const v = SweepWitness;
     const saved = gpu.launch.before;
