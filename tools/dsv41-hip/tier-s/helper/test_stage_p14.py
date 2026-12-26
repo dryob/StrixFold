@@ -27,7 +27,7 @@ def rank_cache(path, tensors):
         f.write(struct.pack('<Q8s', offset, b'TFDSRK01'))
 
 
-def fixture(path, mismatched=False, edit_ranks=None):
+def fixture(path, mismatched=False, edit_ranks=None, first=18, extra_layers=()):
     rank_tensors = [[], []]
     names = {'cos', 'sin'}
     edit_header: dict[str, dict] = {'__metadata__': {'format': 'strixfold-edit/1'}}
@@ -78,7 +78,7 @@ def fixture(path, mismatched=False, edit_ranks=None):
                                 'data_offsets': [len(edit_data), len(edit_data)+len(raw)]}
             edit_data.extend(raw)
 
-    for layer in (18, 19, 20):
+    for layer in (*extra_layers, *range(first, 21)):
         p = f'layers.{layer}.'
         hc(f'{layer}.am', p, 'attn')
         if layer == 20:
@@ -129,7 +129,8 @@ def fixture(path, mismatched=False, edit_ranks=None):
     for name, f in zip(('cos', 'sin'), (0.125, -0.25)):
         (path/f'rope-compressed-{name}.f32').write_bytes(struct.pack('<f', f) * 96 + bytes(128))
     return (['--rank', *map(str, paths), '--rope', str(path), '--edit', str(path/'edit'),
-             '--max-tokens', '3', '--out', str(path/'pack')], names)
+             '--max-tokens', '3', '--out', str(path/'pack'),
+             *(['--first-layer', str(first)] if first != 18 else [])], names)
 
 
 def run_cli(args):
@@ -236,6 +237,42 @@ class PackTest(unittest.TestCase):
                     if bound:
                         self.assertEqual(f.read(8), struct.pack('<Q', int(hashlib.sha256((root/'edit').read_bytes()).hexdigest()[:16], 16)))
                     self.assertEqual({ENTRY.unpack(f.read(128))[0].rstrip(b'\0').decode() for _ in range(count)}, expected)
+
+    def test_first_layer_15_packs_layers_15_to_19(self):
+        def entries_of(root):
+            with (root/'pack').open('rb') as f:
+                magic, _, count, _ = struct.unpack('<8sQQQ', f.read(32))
+                self.assertEqual(magic, b'TFP14W01')
+                f.seek(24)
+                return {ENTRY.unpack(f.read(128))[0].rstrip(b'\0').decode() for _ in range(count)}
+
+        with tempfile.TemporaryDirectory(dir=HERE) as dd:
+            root = Path(dd)
+            # L14 in the shards must stay out of the pack.
+            args, names = fixture(root, first=15, extra_layers=(14,))
+            at = args.index('--edit')
+            del args[at:at+2]
+            run_cli(args)
+            got = entries_of(root)
+            expected = {n for n in names if '.oe.' not in n and '.se.' not in n and not n.startswith('14.')}
+            self.assertEqual(got, expected)
+            layers = {int(n.split('.')[0]) for n in got if n[0].isdigit()}
+            self.assertEqual(layers, set(range(15, 21)))
+            # Every helper layer brings the same per-layer set as L18 did.
+            per_layer = {li: {n.split('.', 1)[1] for n in got if n.startswith(f'{li}.')} for li in range(15, 20)}
+            self.assertTrue(all(v == per_layer[18] for v in per_layer.values()))
+            self.assertIn('15.ranks.1.experts.w2.tr.383', got)
+
+    def test_rejects_first_layer_outside_15_to_18(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as dd:
+            root = Path(dd)
+            for bad in (14, 19):
+                args, _ = fixture(root)
+                args += ['--first-layer', str(bad)]
+                with self.assertRaises(SystemExit), patch('sys.stderr') as stderr:
+                    run_cli(args)
+                self.assertIn('first-layer must be in 15..18', ''.join(c.args[0] for c in stderr.write.call_args_list))
+            self.assertFalse((root/'pack').exists())
 
     def test_rejects_malformed_tail_edit(self):
         with tempfile.TemporaryDirectory(dir=HERE) as dd:

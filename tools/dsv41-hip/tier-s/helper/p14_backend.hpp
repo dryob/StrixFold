@@ -25,7 +25,12 @@ using Address = uint64_t;
 using std::string;
 using std::to_string;
 constexpr int nrow=2048, hidden=5120, width=1152, experts=384, picks=6;
-constexpr size_t ring_size=144*512*2, in_half=nrow*(40960+16+2048+144), out_half=nrow*356+2*ring_size;
+// The helper runs layers [first, 20) and the L20 KV source. L15..L19 all read L14's compressed KV and
+// selection (the input below), so only the count of returned window rings changes with `first`.
+constexpr int last_layer=20, default_first=18, min_first=15, max_layers=last_layer-min_first;
+constexpr size_t ring_size=144*512*2, in_half=nrow*(40960+16+2048+144);
+constexpr size_t out_half_for(int layers) { return nrow*356+size_t(layers)*ring_size; }
+constexpr size_t out_half=out_half_for(last_layer-default_first);
 constexpr int jobs=nrow*picks/64+experts;
 static_assert(in_half==88408064 && out_half==1024000);
 inline void check(bool ok,const string& what) { if (!ok) throw std::runtime_error("P14: "+what); }
@@ -117,6 +122,16 @@ struct Pack {
               r->second.k2==0 && g->second.k2==0 && a->second.k2==0,"edit shape "+stem);
         return {r->second.addr,g->second.addr,a->second.addr,uint32_t(rank)};
     }
+    // The first helper layer: the lowest L with "L.am.fn" below L20; every layer from it to L19 must be there.
+    int first_layer() const {
+        int first=last_layer;
+        for(int l=min_first;l<last_layer;l++) if(items.count(to_string(l)+".am.fn")) { first=l; break; }
+        check(first<=default_first && first>=min_first,"pack holds no helper layer in 15..18");
+        for(int l=first;l<last_layer;l++) check(items.count(to_string(l)+".am.fn") && items.count(to_string(l)+".fm.fn"),
+                                               "pack layers are not contiguous to L19");
+        check(!items.count(to_string(first-1)+".am.fn"),"pack holds a layer below 15");
+        return first;
+    }
     Address get(const string& name, size_t bytes) const {
         const auto& item=items.at(name);
         check(item.size==bytes,"weight shape "+name);
@@ -205,8 +220,13 @@ struct Backend {
     Modules modules;
     Resources mem;
     Pack pack;
-    ExpertSet routed[2][2];
-    Edit oe[2][2],se[2][2];
+    ExpertSet routed[max_layers][2];
+    Edit oe[max_layers][2],se[max_layers][2];
+    int first=default_first;
+    int layers() const { return last_layer-first; }
+    size_t reply_half() const { return out_half_for(layers()); }
+    size_t output_bytes() const { return 2*reply_half(); }
+    int first_layer() const { return first; }
     Address input_dev[2]{}, result{}, pos{}, history{}, scales{}, rings{};
     uint8_t *inputs[2]{}, *reply{};
     Address states[2]{}, carry[2]{}, part{}, post{}, comb{}, x{}, gathered{}, rot{}, idx{};
@@ -225,8 +245,8 @@ struct Backend {
             inputs[i]=mem.pinned(in_half);input_dev[i]=a(in_half);
             states[i]=a(nrow*hidden*4*2);carry[i]=a(nrow*4*4);
         }
-        result=a(2*out_half); reply=mem.pinned(2*out_half);
-        history=a(pack.limit/2*256);scales=a(pack.limit/2*32);rings=a(2*ring_size);
+        result=a(output_bytes()); reply=mem.pinned(output_bytes());
+        history=a(pack.limit/2*256);scales=a(pack.limit/2*32);rings=a(layers()*ring_size);
         std::vector<int64_t> positions(pack.limit);
         for(size_t i=0;i<positions.size();i++) positions[i]=i;
         pos=a(pack.limit*8);HIP(hipMemcpy(ptr(pos),positions.data(),pack.limit*8,hipMemcpyHostToDevice));
@@ -298,7 +318,7 @@ struct Backend {
         }
     }
     void half(int i,int start) {
-        const Address in=input_dev[i], out=result+i*out_half;
+        const Address in=input_dev[i], out=result+i*reply_half();
         Address h=in,pre=in+nrow*40960;
         const Address selection=pre+nrow*16;
         const Address codes=selection+nrow*2048;
@@ -309,8 +329,8 @@ struct Backend {
         const Address co=pack.get("cos",pack.limit*128)+start*128, si=pack.get("sin",pack.limit*128)+start*128;
         auto rope=[&](Address p,int heads,int dim,int inv=0,int exact=0){math("rope",nrow*heads,p,co,si,heads,dim,inv,exact);};
         auto rms=[&](Address p,int dim,const string& norm,int exact=0){math("rms",nrow,p,pack.get(norm,dim*2),p,dim,exact);};
-        for(int li=0;li<2;li++) {
-            const string layer=to_string(18+li);
+        for(int li=0;li<layers();li++) {
+            const string layer=to_string(first+li);
             hc(layer+".am",h,pre,li*2);
             dense(layer+".qa",x,qr,hidden,1280);rms(qr,1280,layer+".qn");
             dense(layer+".kv",x,kv,hidden,512);rms(kv,512,layer+".kn");rope(kv,1,512);
@@ -335,20 +355,20 @@ struct Backend {
             hc(layer+".fm",h,pre,li*2+1);
             moe(layer,li);
         }
-        hc("20.am",h,pre,4);
+        hc("20.am",h,pre,2*layers());
         dense("20.comp",x,kv,hidden,512);rms(kv,512,"20.norm",1);
         dense("20.idx",kv,keys,512,128);rms(keys,128,"20.inorm",1);
         rope(kv,1,512,0,1);rope(keys,1,128,0,1);
         math("quant",nrow,kv,out,out+nrow*256,512);
         math("quant",nrow,keys,out+nrow*288,out+nrow*352,128);
-        copy(out+nrow*356,rings,2*ring_size);
+        copy(out+nrow*356,rings,layers()*ring_size);
     }
     uint8_t* input(unsigned i) { return inputs[i]; }
     uint8_t* output() { return reply; }
     void reset() {
         next=0;
         // Prefix keys are overwritten before first use; the receiver validates every selection.
-        HIP(hipMemsetAsync(ptr(rings),0,2*ring_size,mem.compute));
+        HIP(hipMemsetAsync(ptr(rings),0,layers()*ring_size,mem.compute));
     }
     // A and B own independent host/device slots. Schedule A before the server
     // reads B; its compute stream can execute while B is received and copied.
@@ -370,7 +390,7 @@ struct Backend {
     void finish(uint64_t start) {
         check(start==next,"unexpected completion");
         HIP(hipEventRecord(mem.computed,mem.compute));
-        HIP(hipMemcpyAsync(reply,ptr(result),2*out_half,hipMemcpyDeviceToHost,mem.compute));
+        HIP(hipMemcpyAsync(reply,ptr(result),output_bytes(),hipMemcpyDeviceToHost,mem.compute));
         HIP(hipEventRecord(mem.returned,mem.compute));
         // All work including D2H has already been queued. Observe each event
         // independently: a later hang must not erase earlier observations.
@@ -398,12 +418,12 @@ struct Backend {
     Backend(const Backend&)=delete;
     Backend& operator=(const Backend&)=delete;
     Backend(const string& path,const string& kit) {
-        mem.init(); pack.load(mem,path); modules.init(kit,bindEdits()); prepare();
+        mem.init(); pack.load(mem,path); first=pack.first_layer(); modules.init(kit,bindEdits()); prepare();
     }
     bool bindEdits() {
         bool rank_k=false;
-        for(int li=0;li<2;li++) for(int r=0;r<2;r++) {
-            const string stem=to_string(li+18)+".ranks."+to_string(r);
+        for(int li=0;li<layers();li++) for(int r=0;r<2;r++) {
+            const string stem=to_string(li+first)+".ranks."+to_string(r);
             oe[li][r]=pack.edit(stem+".oe");
             se[li][r]=pack.edit(stem+".se");
             rank_k=rank_k || oe[li][r].rank>1 || se[li][r].rank>1;
@@ -412,8 +432,8 @@ struct Backend {
     }
     void prepare() {
         allocate();
-        for(int li=0;li<2;li++) for(int r=0;r<2;r++)
-            routed[li][r].init(mem,pack,to_string(li+18)+".ranks."+to_string(r)+".experts");
+        for(int li=0;li<layers();li++) for(int r=0;r<2;r++)
+            routed[li][r].init(mem,pack,to_string(li+first)+".ranks."+to_string(r)+".experts");
         // Exercise every dispatch and both ring positions before the helper's READY.
         // Warm-up has no socket, is not a serving request and never touches the decode slab.
         reset();

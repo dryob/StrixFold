@@ -3314,7 +3314,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     try t.rewind(m, at);
                 } else {
                     const data = try peer.recvWithin(t.result, tail.timeout_ms);
-                    if (data.len != tail.output_bytes) return error.OutOfStep;
+                    try t.acceptReply(data.len);
                     try t.install(m, at);
                     try t.commit(m, at);
                 }

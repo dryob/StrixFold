@@ -9,6 +9,8 @@ V1 supports rank 1 only; v2 permits rank 1..HIDDEN.
 Each payload starts at a 256-byte boundary. K2 is zero for non-trellises.
 Ordinary EXL3 linears use strips; routed trellises are raw, one entry per
 expert, with FP16 signs stacked expert-major. The loader builds device pointers.
+--first-layer F (15..18, default 18) packs layers F..19 and the L20 KV source; the
+helper takes its first layer from the pack's names, so the header is unchanged.
 """
 import argparse
 import hashlib
@@ -34,6 +36,9 @@ MAX_JSON = 128 << 20  # Only the cache index and edit header are read into memor
 HIDDEN, HEAD_DIM, INDEX_DIM, Q_LORA, O_LORA = 5120, 512, 128, 1280, 1024
 HEADS_PER_RANK, GROUPS_PER_RANK, HALF_WIDTH, EXPERTS = 32, 4, 1152, 384
 PROJECTIONS = ('w1', 'w3', 'w2')
+# Layers 15..19 all read L14's compressed KV and index selection, the P14 input; L14 itself is a KV source.
+FIRST_LAYERS = range(15, 19)
+DEFAULT_FIRST = 18
 DTYPE_BYTES = {'bfloat16': 2, 'float16': 2, 'float32': 4, 'int16': 2}
 
 
@@ -108,8 +113,9 @@ def shape_is(shape, expected: tuple[int, ...]) -> bool:
 
 
 class Rank:
-    def __init__(self, file: BinaryIO):
+    def __init__(self, file: BinaryIO, first: int = DEFAULT_FIRST):
         self.file = file
+        prefixes = tuple(f'layers.{layer}.' for layer in range(first, 21))
         end = os.fstat(file.fileno()).st_size - RANK_FOOTER.size
         if end < 0:
             raise ValueError(f'{file.name}: truncated TFDSRK01 footer')
@@ -127,7 +133,7 @@ class Rank:
             if not isinstance(row, list) or len(row) != 5 or not isinstance(row[0], str):
                 raise ValueError(f'{file.name}: invalid TFDSRK01 index row')
             key, *info = row
-            if key.startswith(('layers.18.', 'layers.19.', 'layers.20.')):
+            if key.startswith(prefixes):
                 if key in self.items:
                     raise ValueError(f'{file.name}: duplicate cache key {key}')
                 self.items[key] = info
@@ -246,7 +252,7 @@ def span_of(rank: int, width: int) -> tuple[int, int]:
     return rank * width, (rank + 1) * width
 
 
-def weight_payloads(ranks: list[Rank], edits: Edits | None) -> Iterator[Payload]:
+def weight_payloads(ranks: list[Rank], edits: Edits | None, first: int = DEFAULT_FIRST) -> Iterator[Payload]:
     def plain(dst, src, dtype, shape, *, explicit=False):
         return Payload(dst, (ranks[0].plain(src, dtype, shape, explicit=explicit),))
 
@@ -255,7 +261,7 @@ def weight_payloads(ranks: list[Rank], edits: Edits | None) -> Iterator[Payload]
             yield plain(f'{dst}.{part}', f'{src}hc_{kind}_{part}', 'float32', shape, explicit=True)
         yield plain(f'{dst}.norm', f'{src}{kind}_norm.weight', 'bfloat16', (HIDDEN,))
 
-    for layer in (18, 19, 20):
+    for layer in range(first, 21):
         p = f'layers.{layer}.'
         a = ranks[0]
         yield from hc(f'{layer}.am', p, 'attn')
@@ -326,9 +332,12 @@ def write_pack(out: Path, max_tokens: int, payloads: list[Payload], edit_id: int
     return offset
 
 
-def stage(rank_paths: list[Path], rope: Path, edit: Path | None, max_tokens: int, out: Path) -> None:
+def stage(rank_paths: list[Path], rope: Path, edit: Path | None, max_tokens: int, out: Path,
+          first: int = DEFAULT_FIRST) -> None:
     if not 0 < max_tokens <= 1 << 32:  # Signed L14 key-address space.
         raise ValueError('max-tokens must be in 1..2^32')
+    if first not in FIRST_LAYERS:
+        raise ValueError(f'first-layer must be in {FIRST_LAYERS.start}..{FIRST_LAYERS.stop - 1}')
     rope_paths = [rope/f'rope-compressed-{name}.f32' for name in ('cos', 'sin')]
     with ExitStack() as stack:
         def open_input(path: Path) -> BinaryIO:
@@ -341,9 +350,9 @@ def stage(rank_paths: list[Path], rope: Path, edit: Path | None, max_tokens: int
             file = open_input(path)
             span = make_span(file, name, 0, max_tokens * 32 * 4, os.fstat(file.fileno()).st_size)
             payloads.append(Payload(name, (span,)))
-        ranks = [Rank(open_input(path)) for path in rank_paths]
+        ranks = [Rank(open_input(path), first) for path in rank_paths]
         edits = Edits(open_input(edit)) if edit is not None else None
-        payloads.extend(weight_payloads(ranks, edits))
+        payloads.extend(weight_payloads(ranks, edits, first))
         edit_id = edits.identity() if edits is not None and edits.needs_binding() else None
         size = write_pack(out, max_tokens, payloads, edit_id)
     print(f'{out}: {len(payloads)} entries, {size} bytes, max_tokens={max_tokens}')
@@ -356,9 +365,11 @@ def main() -> None:
     parser.add_argument('--edit', type=Path, metavar='PATH', help='same TF_DS_EDIT file as the ranks (omit for plain)')
     parser.add_argument('--max-tokens', type=int, required=True)
     parser.add_argument('--out', type=Path, required=True, metavar='FILE')
+    parser.add_argument('--first-layer', type=int, default=DEFAULT_FIRST, metavar='F',
+                        help='first layer the helper runs (15..18; the ranks need the same TF_DS_TAIL_FROM)')
     args = parser.parse_args()
     try:
-        stage(args.rank, args.rope, args.edit, args.max_tokens, args.out)
+        stage(args.rank, args.rope, args.edit, args.max_tokens, args.out, args.first_layer)
     except (OSError, ValueError, TypeError, struct.error) as exc:
         parser.error(str(exc))
 

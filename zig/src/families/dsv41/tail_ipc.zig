@@ -8,7 +8,12 @@ const Header = [8 + 6 * @sizeOf(u64)]u8;
 
 pub const Ticket = struct { generation: u64, request_id: u64, slot: u64, base: u64, start: u64 };
 pub const input_bytes: usize = count * (40960 + 16 + 2048 + 144);
-pub const output_bytes: usize = count * 356 + 4 * 144 * 512 * 2;
+/// The helper runs layers [first, 20) and returns one window ring per layer and half (TF_DS_TAIL_FROM).
+pub const legacy_first: usize = 18;
+pub fn outputBytes(first: usize) usize {
+    return count * 356 + 2 * (20 - first) * 144 * 512 * 2;
+}
+pub const output_bytes: usize = outputBytes(legacy_first);
 
 /// One connection for the lifetime of rank 0. Owns the descriptor; do not copy or share an open client.
 pub const Client = struct {
@@ -16,6 +21,8 @@ pub const Client = struct {
     pending: ?Ticket = null,
     /// Elapsed-time cap for each connect, submit, or receive, including partial transfers.
     timeout_ms: u32 = 30_000,
+    /// The first layer the helper must run; the reply size follows from it.
+    first: usize = legacy_first,
 
     pub fn connect(self: *Client, path: []const u8) !void {
         if (self.fd >= 0) return error.AlreadyConnected;
@@ -46,11 +53,24 @@ pub const Client = struct {
         try self.admit(edit_id);
     }
 
+    /// First layer 18 greets TFP14UP2/UP3; another greets TFP14UP4 + u64 first, bound flag, edit id; else refused.
     fn admit(self: *Client, edit_id: ?u64) !void {
         errdefer self.close();
         const deadline = try self.operationDeadline();
         var hello: [8]u8 = undefined;
         try transfer(.read, self.fd, &hello, deadline);
+        if (self.first != legacy_first or std.mem.eql(u8, &hello, "TFP14UP4")) {
+            if (!std.mem.eql(u8, &hello, "TFP14UP4")) return error.TailLayersMismatch;
+            var raw: [24]u8 = undefined;
+            try transfer(.read, self.fd, &raw, deadline);
+            if (std.mem.readInt(u64, raw[0..8], .little) != self.first) return error.TailLayersMismatch;
+            const bound = std.mem.readInt(u64, raw[8..16], .little);
+            const id = std.mem.readInt(u64, raw[16..24], .little);
+            if (edit_id) |expected| {
+                if (bound != 1 or id != expected) return error.TailEditMismatch;
+            } else if (bound != 0) return error.TailEditMismatch;
+            return;
+        }
         if (edit_id) |expected| {
             if (!std.mem.eql(u8, &hello, "TFP14UP3")) return error.TailEditMismatch;
             var raw: [8]u8 = undefined;
@@ -80,7 +100,7 @@ pub const Client = struct {
         const pending = self.pending orelse return error.NoRequestInFlight;
         errdefer self.close();
         if (!std.meta.eql(ticket, pending)) return error.TicketMismatch;
-        if (out.len != output_bytes) return error.InvalidOutputSize;
+        if (out.len != outputBytes(self.first)) return error.InvalidOutputSize;
 
         const deadline = try self.operationDeadline();
         var received: Header = undefined;
@@ -281,6 +301,61 @@ test "P14 boot admission binds rank-k to the staged edit without changing legacy
             try std.testing.expectEqual(fds[0], client.fd);
         }
     }
+}
+
+test "P14 boot admission checks the helper's first layer" {
+    const id: u64 = 0x0807060504030201;
+    const up4 = struct {
+        fn hello(first: u8, bound: u8, edit: u64) [32]u8 {
+            var h: [32]u8 = @splat(0);
+            @memcpy(h[0..8], "TFP14UP4");
+            h[8] = first;
+            h[16] = bound;
+            std.mem.writeInt(u64, h[24..32], edit, .little);
+            return h;
+        }
+    };
+    const plain15 = up4.hello(15, 0, 0);
+    const bound15 = up4.hello(15, 1, id);
+    const plain16 = up4.hello(16, 0, 0);
+    for ([_]struct { hello: []const u8, first: usize, expected: ?u64, failure: ?anyerror = null }{
+        .{ .hello = &plain15, .first = 15, .expected = null },
+        .{ .hello = &bound15, .first = 15, .expected = id },
+        .{ .hello = &plain16, .first = 15, .expected = null, .failure = error.TailLayersMismatch },
+        .{ .hello = &bound15, .first = 15, .expected = id + 1, .failure = error.TailEditMismatch },
+        .{ .hello = &bound15, .first = 15, .expected = null, .failure = error.TailEditMismatch },
+        .{ .hello = &plain15, .first = 15, .expected = id, .failure = error.TailEditMismatch },
+        // A legacy greeting cannot serve another first layer, and a rank left at 18 refuses a UP4 helper.
+        .{ .hello = "TFP14UP2", .first = 15, .expected = null, .failure = error.TailLayersMismatch },
+        .{ .hello = &plain15, .first = 18, .expected = null, .failure = error.TailLayersMismatch },
+        .{ .hello = plain15[0..19], .first = 15, .expected = null, .failure = error.Disconnected },
+    }) |case| {
+        const fds = try socketPair();
+        defer _ = c.close(fds[1]);
+        var client: Client = .{ .fd = fds[0], .timeout_ms = 1000, .first = case.first };
+        defer client.close();
+        try fixtureSend(fds[1], case.hello);
+        try std.testing.expectEqual(@as(c_int, 0), c.shutdown(fds[1], std.os.linux.SHUT.WR));
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, client.admit(case.expected));
+            try std.testing.expectEqual(@as(c.fd_t, -1), client.fd);
+        } else {
+            try client.admit(case.expected);
+            try std.testing.expectEqual(fds[0], client.fd);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2_048_000), outputBytes(18));
+    try std.testing.expectEqual(@as(usize, 2_048_000 + 6 * 144 * 512 * 2), outputBytes(15));
+}
+
+test "a reply for another first layer has its own size" {
+    const fds = try socketPair();
+    defer _ = c.close(fds[1]);
+    var client: Client = .{ .fd = fds[0], .pending = test_ticket, .timeout_ms = 1000, .first = 15 };
+    defer client.close();
+    const legacy = try std.testing.allocator.alloc(u8, output_bytes);
+    defer std.testing.allocator.free(legacy);
+    try std.testing.expectError(error.InvalidOutputSize, client.receive(test_ticket, legacy));
 }
 
 test "pathname Unix stream exchanges exact raw full batches, one request in flight" {
