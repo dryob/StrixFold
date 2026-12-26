@@ -250,6 +250,16 @@ serve_env() {
     TF_DS_MODALITIES="$MODALITIES" TF_DS_GRAPHS="$GRAPHS" TF_DS_ARENA_GIB="$ARENA_GIB"
     TF_COLL_STRIPE_MIB="$COLL_STRIPE_MIB" TF_COLL_RTO_MIN_US="$COLL_RTO_MIN_US" TF_COLL_PROGRESS_MS="$COLL_PROGRESS_MS"
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
+  # Match serve.zig's watchdog. Validate here so a bad override cannot block stop, status or unlock.
+  local grace=${TENSORFOLD_SHUTDOWN_GRACE_S:-}
+  if [[ $RANK == 0 && -n $grace ]]; then
+    [[ $grace =~ ^([1-9]|[12][0-9]|3[0-5])$ ]] || die "TENSORFOLD_SHUTDOWN_GRACE_S must be whole seconds from 1 to 35"
+    # serve-rank0 uses serve_stop. Tier S replaces BIN and stops via Podman (40 seconds).
+    if [[ $BIN == "$DEPLOY_DIR/native-hip/bin" ]]; then
+      [ "$grace" -lt "$STOP_TIMEOUT_S" ] || die "TENSORFOLD_SHUTDOWN_GRACE_S must be less than STOP_TIMEOUT_S"
+    fi
+    SERVE_ENV+=(TENSORFOLD_SHUTDOWN_GRACE_S="$grace")
+  fi
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
   if [ "${STRIX_DECODE_ATTN:-0}" = 1 ]; then
     SERVE_ENV+=(TF_DS_STRIX_DECODE_ATTN=1 "TF_DS_STRIX_DECODE_ATTN_MODULE=${STRIX_DECODE_ATTN_MODULE:-}")
