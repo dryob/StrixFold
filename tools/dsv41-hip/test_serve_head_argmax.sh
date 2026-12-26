@@ -50,6 +50,17 @@ fake_home=$tmp/home
 mkdir -p "$fake_home/tier-s" "$fake_home/tfp/run/conf" "$fake_home/tfp/deploy/current/tools" "$tmp/bin"
 ln -s "$here" "$fake_home/tfp/deploy/current/tools/dsv41-hip"
 { cat "$here/serve.conf"; printf 'DEPLOY_DIR=%q\nHEAD_ARGMAX=1\n' "$tmp/deploy"; } > "$fake_home/tfp/run/conf/my.conf"
+conf=$fake_home/tfp/run/conf/my.conf
+bundle=$tmp/bundle
+mkdir -p "$bundle/model" "$bundle/engram" "$bundle/rank0/rank-cache" "$bundle/rank1/rank-cache"
+touch "$bundle/model/"{config.json,tokenizer.json,chat_template.jinja} "$bundle/dsv41_token_map.json" \
+  "$bundle/rank0/rank-cache/rank0of2-test.bin" "$bundle/rank1/rank-cache/rank1of2-test.bin"
+printf '%s\n' '{"rank_caches":[{"rank":0,"build":{"report":{"file":"rank0of2-test.bin"}}},{"rank":1,"build":{"report":{"file":"rank1of2-test.bin"}}}]}' > "$bundle/inputs_manifest.json"
+printf '\nBUNDLE=%q\nBUNDLE_SHA256=%s\nENGRAM_DIR=%q\nVERIFY_REPORT=0\n' \
+  "$bundle" "$(sha256sum "$bundle/inputs_manifest.json" | cut -d' ' -f1)" "$bundle/engram" >> "$conf"
+mkdir -p "$tmp/deploy/kit" "$fake_home/tier-s/bin"
+touch "$tmp/deploy/kit/manifest.json" "$tmp/deploy/ds-kit/engram.json" "$fake_home/tier-s/bin/"{tensorfold-native,tf-dsv41-lanes}
+printf 'KIT_SUBDIR=kit\n' >> "$conf"
 printf '#!/bin/bash\nprintf "%%s\\n" "$@"\n' > "$tmp/bin/flock"
 chmod +x "$tmp/bin/flock"
 tier() { HOME=$fake_home PATH="$tmp/bin:$PATH" bash "$here/tier-s/rank.sh" "$1"; }

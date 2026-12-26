@@ -145,12 +145,13 @@ serve_key_check() {
   [ -s "$API_KEY_FILE" ] || die "rank 0: API_KEY_FILE names an empty file (value not shown); put a key in it, one a line"
 }
 
-# serve_check: every input this rank reads is here (paths only; verify_inputs.sh checks the bytes).
+# serve_check [BINARY...]: check both deployed binaries by default. Tier S supplies only this rank's binary.
 serve_check() {
   local f
   serve_key_check
+  [ "$#" -gt 0 ] || set -- "$BIN/tensorfold-native" "$BIN/tf-dsv41-lanes"
   for f in "$MODEL_DIR/config.json" "$MODEL_DIR/tokenizer.json" "$MODEL_DIR/chat_template.jinja" "$RANK_CACHE" "$DS_KIT/engram.json" "$ENGRAM_DIR" "$TOKEN_MAP" "$KIT/manifest.json" \
-           "$BIN/tensorfold-native" "$BIN/tf-dsv41-lanes" "$BUNDLE/inputs_manifest.json" "$DEPLOY_DIR/DEPLOY.json"; do
+           "$@" "$BUNDLE/inputs_manifest.json" "$DEPLOY_DIR/DEPLOY.json"; do
     [ -e "$f" ] || die "rank $RANK: missing $f"
   done
   local sum
