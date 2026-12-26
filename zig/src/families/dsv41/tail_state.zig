@@ -135,11 +135,19 @@ pub const State = struct {
         try t.place(m.view, m.ring_view, start, Device{ .m = m });
         try m.stream.synchronize();
         try m.coll.check();
-        if (t.result_dump) |dir| {
-            var name: [512]u8 = undefined;
-            const path = try std.fmt.bufPrint(&name, "{s}/{d}.res", .{ dir, start });
-            try std.Io.Dir.cwd().writeFile(m.io, .{ .sub_path = path, .data = t.result });
-        }
+        t.dumpResult(m.io, start);
+    }
+    // Only rank 0 dumps. A failed measurement must not split the ranks after install.
+    fn dumpResult(t: *const State, io: std.Io, start: usize) void {
+        const dir = t.result_dump orelse return;
+        t.writeResult(io, dir, start) catch |err| {
+            std.log.warn("tail result dump at {d}: {s}", .{ start, @errorName(err) });
+        };
+    }
+    fn writeResult(t: *const State, io: std.Io, dir: []const u8, start: usize) !void {
+        var name: [512]u8 = undefined;
+        const path = try std.fmt.bufPrint(&name, "{s}/{d}.res", .{ dir, start });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = t.result });
     }
 
     const Device = struct {
@@ -284,6 +292,17 @@ test "tail live production cache scatter respects nonzero extents, both cuts and
 test "tail live from L15 installs the rings of L15..L19 and leaves L14 alone" {
     try placeCase(min_from);
     try placeCase(16);
+}
+test "tail live a missing result dump directory leaves the installed reply intact" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, "{s}/{s}/missing", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    var reply = [_]u8{ 1, 2, 3 };
+    const t = State{ .result_dump = dir, .result = &reply };
+    try std.testing.expectError(error.FileNotFound, t.writeResult(std.testing.io, dir, batch));
+    t.dumpResult(std.testing.io, batch);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, t.result);
 }
 test "tail live rank 1 takes the forwarded reply of its own cut only" {
     const a = std.testing.allocator;
