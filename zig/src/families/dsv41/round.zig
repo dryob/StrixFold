@@ -1245,13 +1245,18 @@ pub const Graphs = struct {
         };
         var graph = try gpu.graph.endCapture(e.s);
         defer graph.deinit();
-        var exec = try graph.instantiate();
+        try g.launchNew(key, e.s, try graph.instantiate(), start, cy.*);
+    }
+
+    fn launchNew(g: *Graphs, key: Key, s: gpu.Stream, fresh: gpu.graph.Exec, start: Carry, end: Carry) !void {
+        var exec = fresh;
         errdefer exec.deinit();
+        try g.map.ensureUnusedCapacity(g.gpa, 1);
+        try exec.launchOn(s);
         g.tick += 1;
-        try g.map.put(g.gpa, key, .{ .exec = exec, .start = start, .end = cy.*, .used = g.tick });
+        g.map.putAssumeCapacityNoClobber(key, .{ .exec = exec, .start = start, .end = end, .used = g.tick });
         g.captured += 1;
         if (g.captured % 32 == 0) std.log.info("dsv41: graphs: {d} captured, {d} kept, {d} dropped (TF_DS_GRAPHS_MAX {d})", .{ g.captured, g.map.count(), g.dropped, g.cap });
-        try exec.launchOn(e.s);
     }
 
     /// The offload's grace period ended: the stretches captured under it go (their awaits hold the grace deadline; the
@@ -1756,6 +1761,87 @@ test "context buckets as graph.py makes them" {
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(4096, 1 << 20));
     try std.testing.expectEqual(@as(usize, 8192), bucketFor(4097, 1 << 20));
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(5000, 4096));
+}
+
+/// A graph handle backed by host counters for the round and draft cache tests.
+pub const FakeGraphExec = struct {
+    fail: bool = false,
+    launches: usize = 0,
+    releases: usize = 0,
+
+    pub fn exec(f: *FakeGraphExec, d: *gpu.Driver) gpu.graph.Exec {
+        if (gpu.backend == .hip) {
+            d.api.hipGraphLaunch = launch;
+            d.api.hipGraphExecDestroy = destroy;
+        } else {
+            d.api.cuGraphLaunch = launch;
+            d.api.cuGraphExecDestroy = destroy;
+        }
+        return .{ .d = d, .handle = @ptrCast(f) };
+    }
+
+    fn launch(handle: gpu.abi.GraphExec, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+        const f: *FakeGraphExec = @ptrCast(@alignCast(handle.?));
+        f.launches += 1;
+        return if (f.fail) gpu.abi.error_not_ready else gpu.abi.success;
+    }
+
+    fn destroy(handle: gpu.abi.GraphExec) callconv(.c) gpu.abi.Result {
+        const f: *FakeGraphExec = @ptrCast(@alignCast(handle.?));
+        f.releases += 1;
+        return gpu.abi.success;
+    }
+};
+
+test "round graph cache owns the exec only after a successful first launch" {
+    const t = std.testing;
+    const key: Graphs.Key = .{ .rows = 1, .bucket = 1024, .stretch = 0 };
+    const start: Carry = .{ .h = 1, .spare = 2, .pre = 3, .pre_f = 4 };
+    var end = start;
+    end.kk = 7;
+    end.has_cand = true;
+    var d: gpu.Driver = undefined;
+    var e: Engine = undefined;
+    e.s = .{ .d = &d, .handle = null };
+    var oom: FakeGraphExec = .{};
+    var failed: FakeGraphExec = .{ .fail = true };
+    var good: FakeGraphExec = .{};
+    {
+        var g = Graphs.init(t.failing_allocator);
+        defer g.deinit();
+        try t.expectError(error.OutOfMemory, g.launchNew(key, e.s, oom.exec(&d), start, end));
+        try t.expectEqual(0, g.count());
+        try t.expectEqual(0, oom.launches);
+        try t.expectEqual(1, oom.releases);
+        g.gpa = t.allocator;
+        try t.expectError(error.NotReady, g.launchNew(key, e.s, failed.exec(&d), start, end));
+        try t.expectEqual(0, g.count());
+        try t.expectEqual(1, failed.launches);
+        try t.expectEqual(1, failed.releases);
+        try t.expectEqual(0, g.tick);
+        try t.expectEqual(0, g.captured);
+        try t.expectEqual(0, g.replayed);
+        try t.expectEqual(0, g.dropped);
+
+        try g.launchNew(key, e.s, good.exec(&d), start, end);
+        try t.expectEqual(1, g.map.get(key).?.used);
+        var cy = start;
+        var rd: Round = undefined;
+        try g.run(key, &e, &rd, undefined, undefined, &.{}, &cy, 0, 1);
+        try t.expectEqualDeep(end, cy);
+        try t.expectEqual(end.kk, rd.kk);
+        try t.expect(rd.has_cand);
+        try t.expectEqual(1, g.count());
+        try t.expectEqual(1, g.captured);
+        try t.expectEqual(1, g.replayed);
+        try t.expectEqual(2, g.tick);
+        try t.expectEqual(g.tick, g.map.get(key).?.used);
+        try t.expectEqual(2, good.launches);
+        try t.expectEqual(0, good.releases);
+    }
+    try t.expectEqual(1, oom.releases);
+    try t.expectEqual(1, failed.releases);
+    try t.expectEqual(1, good.releases);
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

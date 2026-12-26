@@ -187,10 +187,15 @@ pub const PassGraphs = struct {
         };
         var graph = try gpu.graph.endCapture(e.s);
         defer graph.deinit();
-        var exec = try graph.instantiate();
+        try g.launchNew(key, e.s, try graph.instantiate());
+    }
+
+    fn launchNew(g: *PassGraphs, key: Key, s: gpu.Stream, fresh: gpu.graph.Exec) !void {
+        var exec = fresh;
         errdefer exec.deinit();
-        try g.map.put(g.gpa, key, exec);
-        try exec.launchOn(e.s);
+        try g.map.ensureUnusedCapacity(g.gpa, 1);
+        try exec.launchOn(s);
+        g.map.putAssumeCapacityNoClobber(key, exec);
     }
 };
 
@@ -849,6 +854,42 @@ pub fn chooseK(conf: []const f32, kmax: usize, live: usize, drafts: usize, round
     if (live == 0 or live > max_streams or round_rows == 0 or round_rows > max_absorb) return error.BadDraftSelection;
     const others = (live - 1) * (depth(live, drafts, round_rows) + 1);
     return profile.choose(conf, kmax, live, others);
+}
+
+test "draft graph cache owns the exec only after a successful first launch" {
+    const t = std.testing;
+    const FakeGraphExec = @import("round.zig").FakeGraphExec;
+    const key: PassGraphs.Key = .{ .streams = 1, .steps = 2 };
+    var d: gpu.Driver = undefined;
+    var e: Engine = undefined;
+    e.s = .{ .d = &d, .handle = null };
+    var oom: FakeGraphExec = .{};
+    var failed: FakeGraphExec = .{ .fail = true };
+    var good: FakeGraphExec = .{};
+    {
+        var g = PassGraphs.init(t.failing_allocator);
+        defer g.deinit();
+        try t.expectError(error.OutOfMemory, g.launchNew(key, e.s, oom.exec(&d)));
+        try t.expectEqual(0, g.count());
+        try t.expectEqual(0, oom.launches);
+        try t.expectEqual(1, oom.releases);
+        g.gpa = t.allocator;
+        try t.expectError(error.NotReady, g.launchNew(key, e.s, failed.exec(&d)));
+        try t.expectEqual(0, g.count());
+        try t.expectEqual(1, failed.launches);
+        try t.expectEqual(1, failed.releases);
+
+        try g.launchNew(key, e.s, good.exec(&d));
+        var dr: Drafter = undefined;
+        dr.ds.blocks = &.{};
+        try g.run(&dr, &e, undefined, undefined, key.streams, key.steps, key.race);
+        try t.expectEqual(1, g.count());
+        try t.expectEqual(2, good.launches);
+        try t.expectEqual(0, good.releases);
+    }
+    try t.expectEqual(1, oom.releases);
+    try t.expectEqual(1, failed.releases);
+    try t.expectEqual(1, good.releases);
 }
 
 test "chooseK on the GB10 profile is the served _choose_k it replaced" {
