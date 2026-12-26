@@ -382,7 +382,7 @@ test "a paused prompt pass cancelled between slices frees its lane; the decoding
     var clock: lanes.fake.FixedClock = .{};
     var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
     defer core.deinit();
-    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2, .fill_slice_ns = std.time.ns_per_s, .fill_rounds = 2 });
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2, .fill_slice_ns = std.time.ns_per_s, .fill_rounds_stream = 2 });
     q.host = &host;
     q.pause = .cancel;
     try host.start();
@@ -415,7 +415,7 @@ test "stopping the host while a prompt pass is paused frees every lane" {
     var clock: lanes.fake.FixedClock = .{};
     var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
     defer core.deinit();
-    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2, .fill_slice_ns = std.time.ns_per_s, .fill_rounds = 2 });
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2, .fill_slice_ns = std.time.ns_per_s, .fill_rounds_stream = 2 });
     q.host = &host;
     q.pause = .closing;
     try host.start();
