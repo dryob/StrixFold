@@ -50,6 +50,13 @@ L15 includes three more layers than L18; check the staged pack size and availabl
 
 ## Run and compare
 
+On rank 0, include `TF_DS_TAIL_LIMIT=163840` in the final `env -i` for the pack above. Match the pack header's
+`limit` (`stage_p14.py --max-tokens`, logged by the helper as `capacity`). With live P14 enabled, rank 0 sends
+only complete 4,096-row batches with `start + 4096 <= limit`. The remaining prompt runs on TP2. A closed client
+also prevents further offloads. This leaves the model context limit unchanged. Unset means no rank-side bound,
+so an overrun can close the helper connection. The stock `tail-live` marker supplies the live and socket settings
+below but does not forward `TF_DS_TAIL_LIMIT` from the parent environment.
+
 1. Within W61 isolation, use `$PKG/helper/helper` with `$PKG/helper` as `KIT_DIR`, unchanged shared weights and drafter pack. Replace, never overlap, A's helper. Mount `PACK` read-only in this single existing helper. Share one fresh owner-only 0700 directory with rank0 (same uid, private bind mount). Set `TF_P5_PREFILL_PACK` to the in-container pack path and `TF_P5_PREFILL_SOCKET` to `<shared-dir>/tail.sock` on the helper. Record `P14 same-owner` and READY, startup time and the original decode counters. A and B can use different container paths to the same socket.
 2. Both ranks' final `env -i`: `TF_DS_TAIL_LIVE=1`. Rank0 only: `TF_DS_TAIL_SOCKET=<shared-dir>/tail.sock`. Alternatively use `tail-live` on both private launchers with the shared directory at `$HOME/tier-s/p14` in rank0. Keep experimental disk prefixes private. Rank0's two CPU staging buffers alternate; a network thread sends the previous 176,816,128-byte batch while the next L0–17 runs. Synchronous APU D2H into these buffers and final rank1 publication still cost time. No cross-device pointer is shared. This is not zero-copy.
 3. Three interleaved boots each, cold synthetic 20K/75K/160K text, code/prose decode, 1,818 restart/warm prefix and disk resume. Report wall TTFT, exact outputs, reuse, tail committed rows and fallback messages alongside A. Normal final partial and bounded replay remain TP2. Stale/short responses restore the previous committed snapshot on both ranks, then replay only the suffix locally. A damaged TP pair follows its existing error handling. A fallback is not proof of acceleration. Compare against A, not diagnostic replay: run-672e1cda's last A/B images differed by 61,149 bytes; native precision has not been established on-device.

@@ -108,6 +108,24 @@ helper cannot attest to the matching edit. For live P14 prefill (`TF_DS_TAIL_LIV
 [P14 pack](../tools/dsv41-hip/tier-s/tail/README.md#prepare-s1-only-cpu-outside-scoring) with the same edit and use a
 matching helper build. Rank 0 checks the P14 pack's edit ID before enabling tail replay.
 
+### Serving the base and edited models together
+
+On HIP TP2, `TF_DS_BASE_MODEL` names the unedited model alongside the usual edited model. Give both ranks the
+same nonempty ID without whitespace, distinct from the served name and aliases, and the same `TF_DS_EDIT`.
+If supplied, `TF_DS_EDIT_SHA256` must match the edit file.
+Only an exact match on the base ID selects the base in OpenAI chat and completions. The usual name, aliases
+and omitted model keep the edit. The two views have separate prompt-cache keys.
+
+With `TF_DS_BASE_MODEL` set, both views run on the pair with drafts and helpers disabled by default
+(`edit=dual2-<hash>`). Setting `TF_DS_OU_ACCEL=1` on both ranks (`edit=dual3-<hash>`) lets **edited requests only** use
+configured drafts, Tier S shared and draft experts, Loop and live P14 prefill. Their usual prerequisites still
+apply. Base requests stay on TP2 without drafts. With `TF_DS_BASE_MODEL` absent, ordinary single-model settings
+apply and `TF_DS_OU_ACCEL` has no effect.
+
+The stock launchers pass `EDIT` as `TF_DS_EDIT` and use `EDIT_SHA256` in `serve_check`. They do not forward
+`TF_DS_BASE_MODEL`, `TF_DS_OU_ACCEL` or `TF_DS_EDIT_SHA256` through `env -i`. A custom launcher must put
+the chosen engine variables in both final rank environments.
+
 ## How the engine does it
 
 - `dense.hip`'s `edit` kernel runs after `wo_b` and after the shared expert's down projection in the edited blocks:

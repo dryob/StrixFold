@@ -93,10 +93,20 @@ You also need the attach primitive (`TIER_S_ATTACH`, default `/usr/local/sbin/r9
 | `engram-readers` (a number), `engram-early` | each its own | `TF_DS_ENGRAM_READERS`, `TF_DS_ENGRAM_EARLY=1` (measured: no gain on never-seen 11K / 22K / 50K-token prompts, bytes identical; off) |
 | `draft-experts` | both, the same | `TF_DS_DRAFT_EXPERTS=r9700`: no rank loads the DSpark drafter's expert tables; the helper computes each drafter stage's whole MoE (needs the helper started with `TF_P5_DRAFTER_PACK`, a file made by `helper/stage_draft.py`, and `helper/build.sh`'s `drx-*.hsaco`). Measured: 3.2 GiB less GPU memory on each rank, replies byte-identical, prompt cache kept, prefill not slower. Drafted single-stream decode cost: 2–3 % (about 1.3 ms a round) with the first helper; 1.3–1.5 % after the drafter stage went from 7 launches to 5; −0.65 % (code) / −0.81 % (prose), within run-to-run noise, with the stage's own work moved into the wait and the helper's armed head (`TF_P5_DRX_ARM=1` in the helper's environment, see `helper/README.md`). Without a usable helper or while the breaker is tripped, the pair drafts nothing (single-stream decode about 30 instead of 74 tok/s). Off by default |
 | `head-argmax` | both, the same | First line overrides `HEAD_ARGMAX` in the serve config (`0`, `1`, `check`, or empty for OFF). See [greedy head parity](../../../docs/TUNING.md#greedy-decode-head-exchange). |
+| `sampled-head` | both, the same | First line overrides `SAMPLED_HEAD`. Empty omits `TF_DS_SAMPLED_HEAD`, `0` logs the full-logit baseline for sampling, `1` enables [sampled candidate exchange](../../../docs/TUNING.md#sampled-decode-head-exchange). |
+| `tail-live` | both, the same | Requests experimental [P14 prefill](tail/README.md#run-and-compare) with `TF_DS_TAIL_LIVE=1`. Only rank 0 gets `TF_DS_TAIL_SOCKET`. The marker leaves `TF_DS_TAIL_LIMIT` unset. |
 | `logits-sha`, `coll-time` | rank 0 | test gates (`TF_DS_LOGITS_SHA=1`; `TF_DS_COLL_TIME=1`, see rule 7) |
 | `engine-cpus` (a CPU list, `taskset -c` syntax) | each its own | replaces the conf's `ENGINE_CPUS` for this rank. On the helper's machine, leave out the helper's CPU: an engine thread on it delays the helper's poll, and a late reply trips the offload's deadline. Pin the machine's other busy services off that CPU as well (e.g. `systemctl set-property <unit> AllowedCPUs=...`) |
-| `load-ring`, `link-threads`, `prompt-wait` (`spin`, `mwaitx` or `block`) | each its own | for builds that have them: `TF_DS_LOAD_RING=1`, `TF_COLL_LINK_THREADS=1`, `TF_COLL_PROMPT_WAIT`; other builds ignore the variables |
-| `copy-corpus` (a number of tokens), `copy-no-head`, `fill-rounds` (a number), `tokenizer-thread`, `models-capabilities` | rank 0 | for builds that have them: `TENSORFOLD_COPY_CORPUS`, `TF_LANES_COPY_NO_HEAD=1`, `TF_FILL_ROUNDS`, `TF_TOKENIZER_THREAD=1`, `TENSORFOLD_MODELS_CAPABILITIES=1` |
+| `link-threads`, `prompt-wait` (`spin`, `mwaitx` or `block`) | each its own | for builds that have them: `TF_COLL_LINK_THREADS=1`, `TF_COLL_PROMPT_WAIT`; other builds ignore the variables |
+| `copy-corpus` (a number of tokens), `copy-no-head`, `tokenizer-thread`, `models-capabilities` | rank 0 | for builds that have them: `TENSORFOLD_COPY_CORPUS`, `TF_LANES_COPY_NO_HEAD=1`, `TF_TOKENIZER_THREAD=1`, `TENSORFOLD_MODELS_CAPABILITIES=1` |
+
+For decode rounds between prompt slices, set `FILL_ROUNDS_AUTO=1` in the serve config. Rank 0 then gets
+`TF_FILL_ROUNDS_AUTO=1` and, if set, `FILL_ROUNDS_STREAM` as `TF_FILL_ROUNDS_STREAM` (1–8 rounds per decoding
+stream, default 3, capped at 8 rounds total). With AUTO off it runs one round.
+
+In [dual-model mode](../../../docs/UNCENSORED.md#serving-the-base-and-edited-models-together) (`TF_DS_BASE_MODEL`),
+the engine disables helpers unless `TF_DS_OU_ACCEL=1` allows them for edited requests only. The stock
+`rank.sh` passes neither of those two variables through `env -i`.
 
 The unit's environment may also set `TF_DS_R9700_ROWS`, `_REARM_S`, `_REARM_MAX`, `_STALE_MS`, `_GRACE_S`, `_GRACE_US` and `_WARMUP_US` for rank 0; `rank.sh` passes the ones that are set (builds without a setting ignore it).
 
