@@ -154,12 +154,17 @@ pub const Markov = struct {
 
     /// Markov.local_best: step i of out [N, steps + 1] int64 (row stride ts) on this rank's columns: out[:, i + 1], or the returned send [N, 4] (split).
     pub fn localBest(m: Markov, t: Tri, lg: u64, out: u64, ts: usize, n: usize, block: usize, i: usize, sc: Scratch) !?u64 {
+        return m.localBestFrom(t, lg, out, ts, n, block, i, sc, false);
+    }
+
+    /// localBest; `staged`: the step's bias rows are in sc.stage already (biasFirst), so the score and the finish alone.
+    fn localBestFrom(m: Markov, t: Tri, lg: u64, out: u64, ts: usize, n: usize, block: usize, i: usize, sc: Scratch, staged: bool) !?u64 {
         if (n > np) return error.TooManyRows;
         const nc = m.n_cols;
         const lw = if (m.lg_w != 0) m.lg_w else nc; // the logits' row width
         const l_seg = if (m.lg_w != 0) nc else n * block * nc; // a segment's offset in them
         const tok = out + 8 * i;
-        try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
+        if (!staged) try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
         try t.run("_score", .{ u(m.s_tiles), u(m.segs), 1 }, &.{
             p("LG", "*fp32", lg + 4 * i * lw), int("l_seg", l_seg),       int("l_row", block * lw),     p("TOK", "*i64", tok),
             int("t_stride", ts),               p("SLOT", "*i32", m.slot), p("CACHE", "*fp16", m.cache), int("c_row", m.cols),
@@ -180,11 +185,16 @@ pub const Markov = struct {
 
     /// localBest for a pass with sampled streams: a sampled row's best by score / its draft temperature plus its draw.
     pub fn raceBest(m: Markov, t: Tri, rc: Race, lg: u64, out: u64, ts: usize, n: usize, block: usize, i: usize, sc: Scratch) !u64 {
+        return m.raceBestFrom(t, rc, lg, out, ts, n, block, i, sc, false);
+    }
+
+    /// raceBest; `staged` as localBestFrom's.
+    fn raceBestFrom(m: Markov, t: Tri, rc: Race, lg: u64, out: u64, ts: usize, n: usize, block: usize, i: usize, sc: Scratch, staged: bool) !u64 {
         if (n > np) return error.TooManyRows;
         if (!m.races()) return error.BadDraftPass;
         const nc = m.n_cols;
         const tok = out + 8 * i;
-        try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
+        if (!staged) try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
         try race(t, rc.f, .{
             .lg = lg + 4 * i * nc,          .tok = tok,                  .slot = m.slot,              .cache = m.cache,
             .stage = sc.stage,              .keys = rc.keys,             .send = sc.send,             .l_row = @intCast(block * nc),
@@ -201,10 +211,24 @@ pub const Markov = struct {
 
     /// Markov.steps: out [N, count + 1] int64 (out[:, 0] the last tokens) -> out[:, 1:] the drafts, each step's bests gathered over the ranks before its pick; `rc`: raceBest's.
     pub fn steps(m: Markov, t: Tri, lg: u64, out: u64, ts: usize, n: usize, block: usize, count: usize, sc: Scratch, gather: Gather, rc: ?Race) !void {
+        return m.stepsFrom(t, lg, out, ts, n, block, count, sc, gather, rc, false);
+    }
+
+    /// steps; `first_staged`: step 0's bias rows were launched ahead of it (biasFirst), so it does not launch them.
+    pub fn stepsFrom(m: Markov, t: Tri, lg: u64, out: u64, ts: usize, n: usize, block: usize, count: usize, sc: Scratch, gather: Gather, rc: ?Race, first_staged: bool) !void {
         for (0..count) |i| {
-            const send = if (rc) |r| try m.raceBest(t, r, lg, out, ts, n, block, i, sc) else (try m.localBest(t, lg, out, ts, n, block, i, sc) orelse continue);
+            const staged = first_staged and i == 0;
+            const send = if (rc) |r| try m.raceBestFrom(t, r, lg, out, ts, n, block, i, sc, staged) else (try m.localBestFrom(t, lg, out, ts, n, block, i, sc, staged) orelse continue);
             try m.pick(t, try gather.run(gather.ctx, send, n, i), m.world, out, ts, n, i);
         }
+    }
+
+    /// Step 0's bias rows alone, into sc.stage, as its localBest or raceBest launches them. They read the streams' last
+    /// tokens only (out[:, 0], uploaded before a pass's device work) and nothing writes sc.stage before step 0 reads it,
+    /// so a pass may launch them while it waits elsewhere and hand stepsFrom `first_staged`.
+    pub fn biasFirst(m: Markov, t: Tri, out: u64, ts: usize, n: usize, sc: Scratch) !void {
+        if (n > np) return error.TooManyRows;
+        try m.bias(t, out, ts, m.slot, sc.stage, m.cols, n);
     }
 };
 
@@ -348,6 +372,44 @@ test "steps: each step's bias, score and finish, then the pick of the ranks' gat
         if (j % 4 != 3) continue;
         try std.testing.expectEqual(0x7d00_0000_0000 + 0x1000 * @as(u64, j / 4 + 1), k.args[0].value.ptr.addr);
         try std.testing.expectEqual(out + 8 * @as(u64, j / 4 + 1), k.args[2].value.ptr.addr);
+    }
+}
+
+test "step 0's bias rows ahead of the steps (biasFirst, stepsFrom): the same launches, the first bias moved to the front" {
+    const cfg = try modelConfig();
+    const m = try Markov.init(cfg, .{ .rank = 1, .world = tp }, elsewhere, elsewhere, elsewhere);
+    const Ranks = struct {
+        gathered: u64 = 0,
+        fn run(ctx: *anyopaque, _: u64, _: usize, _: usize) anyerror!u64 {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.gathered += 1;
+            return 0x7d00_0000_0000 + 0x1000 * r.gathered;
+        }
+    };
+    const out: u64 = 0x7b00_0000_0000;
+    const sc: Scratch = .{ .pv = 0x7c00_0000_0000, .pi = 0x7c00_0000_0100, .send = 0x7c00_0000_0200, .stage = 0x7c00_0000_0300 };
+    // as steps launches them
+    var plain: tri.Log = .{ .gpa = std.testing.allocator };
+    defer plain.deinit();
+    var r0: Ranks = .{};
+    try m.steps(.{ .log = &plain }, elsewhere, out, 4, 3, cfg.dspark_block, 3, sc, .{ .ctx = &r0, .run = Ranks.run }, null);
+    // the first bias ahead, then the steps without it
+    var early: tri.Log = .{ .gpa = std.testing.allocator };
+    defer early.deinit();
+    var r1: Ranks = .{};
+    try m.biasFirst(.{ .log = &early }, out, 4, 3, sc);
+    try std.testing.expectEqual(@as(usize, 1), early.items.items.len);
+    try m.stepsFrom(.{ .log = &early }, elsewhere, out, 4, 3, cfg.dspark_block, 3, sc, .{ .ctx = &r1, .run = Ranks.run }, null, true);
+    try std.testing.expectEqual(@as(u64, 3), r1.gathered);
+    try std.testing.expectEqual(plain.items.items.len, early.items.items.len);
+    for (plain.items.items, early.items.items) |a, b| {
+        try std.testing.expectEqualStrings(a.name, b.name);
+        try std.testing.expectEqual(a.grid, b.grid);
+        try std.testing.expectEqual(a.args.len, b.args.len);
+        for (a.args, b.args) |x, y| {
+            try std.testing.expectEqualStrings(x.name, y.name);
+            if (x.value == .ptr) try std.testing.expectEqual(x.value.ptr.addr, y.value.ptr.addr);
+        }
     }
 }
 
