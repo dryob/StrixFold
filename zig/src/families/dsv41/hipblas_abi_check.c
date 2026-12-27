@@ -37,5 +37,10 @@ SAME_FN(hipblasGemmEx, hipblasStatus_t (*)(hipblasHandle_t, hipblasOperation_t, 
                                            const void *, void *, hipDataType, int, hipblasComputeType_t,
                                            hipblasGemmAlgo_t));
 
+_Static_assert(sizeof(hipblasStride) == 8, "hipblasStride");
+SAME_FN(hipblasGemmStridedBatchedEx, hipblasStatus_t (*)(hipblasHandle_t, hipblasOperation_t, hipblasOperation_t,
+    int, int, int, const void *, const void *, hipDataType, int, hipblasStride, const void *, hipDataType, int,
+    hipblasStride, const void *, void *, hipDataType, int, hipblasStride, int, hipblasComputeType_t, hipblasGemmAlgo_t));
+
 /* Linked so the object is not dropped; the number of checked prototypes. */
-int tf_hipblas_abi_checked(void) { return 8; }
+int tf_hipblas_abi_checked(void) { return 9; }
