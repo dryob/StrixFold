@@ -180,3 +180,39 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_edit(const float* 
         orow[j] = accumulate ? orow[j] + v : v;
     }
 }
+
+// Same row/stride contract as the legacy kernel. r is [rank, n]. Compute all dots from the original row
+// before touching out (which may alias y). Dynamic LDS holds alpha times each dot.
+extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_edit_k(const float* r, const float* g, float alpha,
+                                                                     const float* y, int64_t ldy, float* out, int64_t ldo,
+                                                                     int32_t n, int32_t accumulate, uint32_t rank) {
+    __shared__ float part[8];
+    extern __shared__ float scale[];
+    const float* yr = y + int64_t(blockIdx.x) * ldy;
+    float* orow = out + int64_t(blockIdx.x) * ldo;
+    for (uint32_t t = 0; t < rank; ++t) {
+        const float* rt = r + int64_t(t) * n;
+        float acc = 0.0f;
+        for (int j = threadIdx.x; j < n; j += 256) acc = fmaf(rt[j], yr[j], acc);
+        acc += __shfl_xor(acc, 16);
+        acc += __shfl_xor(acc, 8);
+        acc += __shfl_xor(acc, 4);
+        acc += __shfl_xor(acc, 2);
+        acc += __shfl_xor(acc, 1);
+        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = acc;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float dot = part[0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) dot += part[w];
+            scale[t] = alpha * dot;
+        }
+        __syncthreads(); // publish scale and protect part from reuse
+    }
+    for (int j = threadIdx.x; j < n; j += 256) {
+        float v = yr[j];
+        for (uint32_t t = 0; t < rank; ++t) v = fmaf(-scale[t], r[int64_t(t) * n + j], v);
+        v *= g[j];
+        orow[j] = accumulate ? orow[j] + v : v;
+    }
+}

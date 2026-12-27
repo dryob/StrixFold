@@ -8,6 +8,7 @@ const plan = @import("plan.zig");
 const rank_cache = @import("rank_cache.zig");
 const checkpoint = @import("checkpoint.zig");
 const edit_mod = @import("edit.zig");
+const prefetch = @import("prefetch.zig");
 const dio = @import("core").direct_io;
 const load_ring = @import("load_ring.zig");
 
@@ -28,7 +29,7 @@ pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: 
 pub const SharedFfn = struct { w1: Linear, w3: Linear, w2: Linear, edit: ?Edit = null };
 
 /// edit.zig's edit of one projection's output rows, on the device: r and g fp32 [D] (dense.zig's edit).
-pub const Edit = struct { r: u64, g: u64, alpha: f32 };
+pub const Edit = struct { r: u64, g: u64, alpha: f32, rank: u32 };
 
 /// A layer's routed experts and its shared expert (the last entry), as exl3_experts.prepare lays them out. On a 2D node
 /// (exl3/experts2d.py prepare) gate / up hold its intermediate blocks (width of the half's down_k) and down its
@@ -94,9 +95,39 @@ pub const Layer = struct {
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
     experts: Experts = undefined, // the routed experts and, unless `shared` is set, the shared one last
     shared: ?SharedFfn = null, // the shared expert alone (w2 dense or edited): experts.count is the routed experts'
+    // fuse_shared on an edited block: the table holds the shared expert too (experts.count is the routed experts' + 1,
+    // as in a block that is not edited) and a decode round runs it there, its edit after; `shared` stays for the
+    // prompt chunks
+    shared_fused: bool = false,
+    // Loop-only EXL3 strips for a shared expert that remains in the stock expert table.
+    loop_shared: ?SharedFfn = null,
+    // TF_DS_DRAFT_EXPERTS=r9700 (a drafter block): its expert tables are not on this rank (`experts` holds their shape
+    // alone, every pointer 0, `shared` null): the R9700 helper runs the block's MoE (draft.zig moeRemote)
+    no_experts: bool = false,
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
+
+    pub fn sharedForLoop(lay: Layer) ?SharedFfn {
+        return lay.shared orelse lay.loop_shared;
+    }
 };
+
+/// TF_DS_SHARED_FUSE=1 (every rank alike; model.zig sets it before the weights load): an edited block's shared expert
+/// is loaded into the routed experts' table as well (Layer.shared_fused).
+pub var fuse_shared: bool = false;
+/// Target layers that need separate shared-expert strips when Loop LoRA is active.
+/// Set before weights.load; does not change the stock experts table or drafter.
+pub var loop_shared_layers: u64 = 0;
+
+/// TF_DS_EMBED_LINK=1 (every rank alike; model.zig sets it before the weights load): only rank 0 loads the token
+/// embedding table (embed.weight, [V, d] bf16); the other rank's `embed` stays 0 and each launch's rows reach it over
+/// the collective (prompt.Engine.embed).
+pub var embed_link: bool = false;
+
+/// TF_DS_DRAFT_EXPERTS=r9700 (every rank alike; model.zig sets it before the weights load, after checking that the
+/// drafter, TF_DS_R9700=shared, HIP and two ranks are there): no rank loads the drafter blocks' expert tables
+/// (mtp.N.ffn.experts.* and mtp.N.ffn.shared_experts.*; Layer.no_experts); the rest of the drafter loads as before.
+pub var draft_experts_r9700: bool = false;
 
 pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64 };
 
@@ -115,6 +146,7 @@ pub const Weights = struct {
     buffers: std.ArrayList(gpu.DeviceBuffer) = .empty,
     named: std.ArrayList(Named) = .empty,
     bytes: u64 = 0,
+    left_out: u64 = 0, // draft_experts_r9700: the bytes of the rank cache's entries this load left out
 
     pub fn deinit(w: *Weights) void {
         for (w.buffers.items) |*b| b.free();
@@ -226,12 +258,59 @@ fn loadRingFrom(v: ?[]const u8) error{BadSetting}!bool {
     return error.BadSetting;
 }
 
+const head_row_scale_env = "TF_DS_HEAD_ROW_SCALE";
+const HeadRowScale = struct { token: usize, factor: f64 };
+const HeadRowScaleSpec = struct { text: []const u8, vocab: usize, rank: usize };
+
+fn parseHeadRowScale(pair: []const u8, vocab: usize) ?HeadRowScale {
+    const sep = std.mem.indexOfScalar(u8, pair, ':') orelse return null;
+    const id = std.mem.trim(u8, pair[0..sep], &std.ascii.whitespace);
+    for (id) |ch| if (!std.ascii.isDigit(ch)) return null;
+    const token = std.fmt.parseInt(usize, id, 10) catch return null;
+    if (token >= vocab) return null;
+    const text = std.mem.trim(u8, pair[sep + 1 ..], &std.ascii.whitespace);
+    const factor = std.fmt.parseFloat(f64, text) catch return null;
+    if (!(factor > 0 and factor <= 4)) return null; // also rejects NaN and infinities
+    return .{ .token = token, .factor = factor };
+}
+
+/// Patch the staged, little-endian F16 output scales, never the cache file or checkpoint.
+/// The first valid pair for a token wins so repeated IDs cannot compound at load.
+fn scaleHeadRows(gpa: std.mem.Allocator, svh: []u8, spec: []const u8, vocab: usize, rank: usize, cols: [2]usize) !void {
+    var seen: std.DynamicBitSetUnmanaged = .{};
+    defer seen.deinit(gpa);
+    var pairs = std.mem.splitScalar(u8, spec, ',');
+    while (pairs.next()) |pair| {
+        const scale = parseHeadRowScale(pair, vocab) orelse {
+            std.log.warn("dsv41: " ++ head_row_scale_env ++ ": ignoring invalid pair '{s}'", .{pair});
+            continue;
+        };
+        if (scale.token < cols[0] or scale.token >= cols[1]) continue;
+        const col = scale.token - cols[0];
+        if (seen.bit_length == 0) {
+            if (svh.len != (cols[1] - cols[0]) * @sizeOf(f16)) return error.UnexpectedTensor;
+            seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, cols[1] - cols[0]);
+        }
+        if (seen.isSet(col)) {
+            std.log.warn("dsv41: " ++ head_row_scale_env ++ ": ignoring duplicate token {d}", .{scale.token});
+            continue;
+        }
+        seen.set(col);
+        const entry = svh[col * @sizeOf(f16) ..][0..@sizeOf(f16)];
+        const before: f16 = @bitCast(std.mem.readInt(u16, entry, .little));
+        const after: f16 = @floatCast(@as(f64, before) * scale.factor);
+        std.mem.writeInt(u16, entry, @bitCast(after), .little);
+        std.log.info("dsv41: " ++ head_row_scale_env ++ " token={d} factor={d} rank={d} local_col={d} svh={d}->{d}", .{ scale.token, scale.factor, rank, col, before, after });
+    }
+}
+
 const Loader = struct {
     gpa: std.mem.Allocator,
     d: *const gpu.Driver,
     src: Source,
     w: *Weights,
     edits: ?*const edit_mod.File = null, // the blocks' edits (load's `edits`)
+    dual: bool = false,
     host: std.ArrayList(u8) = .empty,
     aux: std.ArrayList(u8) = .empty,
     // A layer's expert entries read whole: experts() visits them out of file order, which defeats kernel readahead.
@@ -262,8 +341,11 @@ const Loader = struct {
     entry_bytes: u64 = 0,
     entry_ns: u64 = 0,
     trace: bool = false, // TF_DS_LOAD_TRACE: a line for every layer's experts
+    skip_experts: bool = false, // the blocks loaded from here on keep no expert tables (draft_experts_r9700)
+    pf: ?*prefetch.Prefetch = null,
 
     fn deinit(L: *Loader) void {
+        if (L.pf) |p| p.stop(); // join before load returns the borrowed cache file to its caller
         if (L.stream) |s| s.synchronize() catch {};
         if (L.ring) |*r| r.deinit();
         if (L.stream) |*s| s.deinit();
@@ -283,7 +365,7 @@ const Loader = struct {
         var nb: [96]u8 = undefined;
         const r = try L.upload(try std.fmt.bufPrint(&nb, "layers.{d}.{s}.edit.r", .{ i, @tagName(which) }), v.r);
         const g = try L.upload(try std.fmt.bufPrint(&nb, "layers.{d}.{s}.edit.g", .{ i, @tagName(which) }), v.g);
-        return .{ .r = r, .g = g, .alpha = v.alpha };
+        return .{ .r = r, .g = g, .alpha = v.alpha, .rank = v.rank };
     }
 
     fn upload(L: *Loader, name: []const u8, bytes: []const u8) !u64 {
@@ -381,6 +463,10 @@ const Loader = struct {
         }
         const t0 = nowNs();
         try L.host.resize(L.gpa, try L.src.size(key));
+        if (L.pf) |p| {
+            const e = L.src.cache.index.get(key).?; // a pool is only started for a cache source
+            p.reach(e.offset + e.bytes);
+        }
         try L.src.read(key, L.host.items);
         L.entry_ns += nowNs() - t0;
         L.entry_reads += 1;
@@ -431,6 +517,7 @@ const Loader = struct {
             .shards => return,
         };
         if (hi <= lo or hi - lo > max_span) return;
+        if (L.pf) |p| p.reach(hi); // direct span reads also move the read-ahead window
         const direct = try L.directCache();
         const base = std.mem.alignBackward(u64, lo, dio.alignment);
         const need = dio.span(lo, @intCast(hi - lo));
@@ -457,8 +544,12 @@ const Loader = struct {
         return L.upload(tensor, try L.entry(try plan.plainKey(&kb, tensor, dtype)));
     }
 
-    /// linear(prefix, cols, rows): Exl3Linear.from_tensors in strips.
     fn linear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
+        return L.linearWithHeadScale(prefix, cols, rows, null);
+    }
+
+    /// linear(prefix, cols, rows): Exl3Linear.from_tensors in strips.
+    fn linearWithHeadScale(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, head_scale: ?HeadRowScaleSpec) !Linear {
         var kb: [256]u8 = undefined;
         var nb: [256]u8 = undefined;
         const tr = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "tr"));
@@ -471,7 +562,9 @@ const Loader = struct {
         strips(tr, L.aux.items, kt, nt, w16 * 2);
         const words = try L.upload(try std.fmt.bufPrint(&nb, "{s}.words", .{prefix}), L.aux.items);
         const suh = try L.upload(try std.fmt.bufPrint(&nb, "{s}.suh", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "suh")));
-        const svh = try L.upload(try std.fmt.bufPrint(&nb, "{s}.svh", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "svh")));
+        const svh_bytes = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "svh"));
+        if (head_scale) |scale| try scaleHeadRows(L.gpa, svh_bytes, scale.text, scale.vocab, scale.rank, cols.?);
+        const svh = try L.upload(try std.fmt.bufPrint(&nb, "{s}.svh", .{prefix}), svh_bytes);
         return .{ .words = words, .suh = suh, .svh = svh, .k = @intCast(kt * 16), .n = @intCast(nt * 16), .k2 = @intCast(w16 / 8) };
     }
 
@@ -724,6 +817,49 @@ const Loader = struct {
         return x;
     }
 
+    /// A block whose expert tables stay off this rank (draft_experts_r9700): the table's shape as experts() would give
+    /// it (the routed experts and the shared one counted, no device pointer), and, from a rank cache, the bytes of the
+    /// entries left out (Weights.left_out; an entry the cache does not hold counts nothing).
+    fn expertsLeftOut(L: *Loader, p: []const u8, n: usize, xp: plan.ExpertParts, d: usize) !Experts {
+        switch (L.src) {
+            .cache => |c| {
+                var kb: [256]u8 = undefined;
+                var pb: [256]u8 = undefined;
+                for (0..n + 1) |e| for ([_][]const u8{ "w1", "w3", "w2" }, 0..) |proj, j| {
+                    const prefix = if (e < n) try std.fmt.bufPrint(&pb, "{s}.ffn.experts.{d}.{s}", .{ p, e, proj }) else try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.{s}", .{ p, proj });
+                    const cols: ?[2]usize = if (j < 2) xp.gu else xp.dcols;
+                    const rows: ?[2]usize = if (j == 2) xp.half else null;
+                    for ([_][]const u8{ "tr", "suh", "svh" }) |part| {
+                        if (c.index.get(try plan.partKey(&kb, prefix, cols, rows, part))) |hit| L.w.left_out += hit.bytes;
+                    }
+                };
+            },
+            .shards => {},
+        }
+        return .{
+            .trellis = 0,
+            .gate_ptr = 0,
+            .up_ptr = 0,
+            .down_ptr = 0,
+            .gate_k2 = 0,
+            .up_k2 = 0,
+            .down_k2 = 0,
+            .suh_g = 0,
+            .suh_u = 0,
+            .svh_g = 0,
+            .svh_u = 0,
+            .suh_d = 0,
+            .svh_d = 0,
+            .count = @intCast(n + 1),
+            .dims = @intCast(d),
+            .width = @intCast(xp.gu[1] - xp.gu[0]),
+            .k2_gu = .{ 0, 0 },
+            .k2_d = .{ 0, 0 },
+            .down_k = @intCast(xp.half[1] - xp.half[0]),
+            .down_n = @intCast(if (xp.dcols) |dc| dc[1] - dc[0] else d),
+        };
+    }
+
     fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: usize) !Layer {
         var nb: [256]u8 = undefined;
         const gl = s.groups(c);
@@ -805,18 +941,25 @@ const Loader = struct {
         // an edited down runs apart from the table too, as its EXL3 linear, its output edited before it is added
         const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
         if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
-        const shared_alone = dense_w2 or w2_edit != null;
-        {
-            const before = L.w.bytes;
-            const t0 = nowNs();
-            lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone);
-            const ns = nowNs() - t0;
-            L.expert_ns += ns;
-            if (L.trace) std.log.info("startup: {s} experts: {d:.1} GiB in {d:.2} s", .{ p, @as(f64, @floatFromInt(L.w.bytes - before)) / (1 << 30), @as(f64, @floatFromInt(ns)) / 1e9 });
-        }
-        if (shared_alone) {
+        const shared_alone = !L.skip_experts and (dense_w2 or w2_edit != null);
+        lay.shared_fused = fuse_shared and w2_edit != null;
+        // The final table entry is the unmodified shared expert. Keep the strips for OU.
+        const dual_shared = L.dual and w2_edit != null;
+        lay.no_experts = L.skip_experts;
+        const before = L.w.bytes;
+        const t0 = nowNs();
+        lay.experts = if (L.skip_experts)
+            try L.expertsLeftOut(p, n_experts, xp, c.hidden)
+        else
+            try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone and !lay.shared_fused and !dual_shared);
+        const ns = nowNs() - t0;
+        L.expert_ns += ns;
+        if (L.trace) std.log.info("startup: {s} experts: {d:.1} GiB in {d:.2} s", .{ p, @as(f64, @floatFromInt(L.w.bytes - before)) / (1 << 30), @as(f64, @floatFromInt(ns)) / 1e9 });
+        if (dual_shared and !lay.shared_fused) lay.experts.count -= 1;
+        const loop_shared = !L.skip_experts and i < c.layers and plan.Dense.has(loop_shared_layers, i);
+        if (shared_alone or loop_shared) {
             var pb: [256]u8 = undefined;
-            lay.shared = .{
+            const sh: SharedFfn = .{
                 .w1 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w1", .{p}), xp.gu, null),
                 .w3 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w3", .{p}), xp.gu, null),
                 .w2 = if (dense_w2)
@@ -825,6 +968,7 @@ const Loader = struct {
                     try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half),
                 .edit = w2_edit,
             };
+            if (shared_alone) lay.shared = sh else lay.loop_shared = sh;
         }
         if (c.engram_layers.has(i)) {
             const ep = try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p});
@@ -851,6 +995,29 @@ const Loader = struct {
 
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order); `edits`: edit.zig's file.
 pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File) !Weights {
+    return loadVariants(gpa, d, src, c, s, dspark, edits, false);
+}
+
+/// The standard layer descriptors borrow every device allocation from the owning OU weights.
+pub fn baseView(a: std.mem.Allocator, edited: *const Weights) !Weights {
+    var base = edited.*;
+    base.layers = try a.dupe(Layer, edited.layers);
+    for (base.layers) |*lay| {
+        lay.wo_b_edit = null;
+        if (lay.shared) |sh| if (sh.edit != null) {
+            if (!lay.shared_fused) lay.experts.count += 1;
+            lay.shared_fused = false;
+            if (plan.Dense.has(loop_shared_layers, lay.idx)) {
+                lay.loop_shared = sh;
+                lay.loop_shared.?.edit = null;
+            }
+            lay.shared = null;
+        };
+    }
+    return base;
+}
+
+pub fn loadVariants(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File, dual: bool) !Weights {
     const t_all = nowNs();
     const ring_on = if (comptime gpu.backend == .hip) loadRingFrom(getenv("TF_DS_LOAD_RING")) catch {
         std.log.err("TF_DS_LOAD_RING must be empty, 0 or 1", .{});
@@ -859,12 +1026,18 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     const trace = if (getenv("TF_DS_LOAD_TRACE")) |v| !std.mem.eql(u8, v, "0") else false;
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits, .ring_on = ring_on, .trace = trace };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits, .dual = dual, .ring_on = ring_on, .trace = trace };
     defer L.deinit();
-    w.embed = try L.plain("embed.weight", null);
+    if (src == .cache) L.pf = prefetch.start(gpa, src.cache.file.handle, src.cache.index);
+    if (!(embed_link and s.rank != 0)) w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);
-    w.head = try L.linear("head", vr, null);
+    // The target and DSpark share this head. Scale its staged svh once, before uploading either path's weights.
+    const head_scale: ?HeadRowScaleSpec = if (std.c.getenv(head_row_scale_env)) |text|
+        .{ .text = std.mem.span(text), .vocab = c.vocab, .rank = s.rank }
+    else
+        null;
+    w.head = try L.linearWithHeadScale("head", vr, null, head_scale);
     if (s.pair != null) w.head.plan_n = @intCast(s.vocab(c)); // the vocabulary half's plan
     w.vocab_lo = vr[0];
     w.vocab_hi = vr[1];
@@ -876,6 +1049,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
         errdefer gpa.free(blocks);
         // DSpark stays TP2 inside the pair on a 2D node (weights.py _load_2d)
         const tp2: plan.Split = .{ .rank = s.rank, .world = s.world };
+        L.skip_experts = draft_experts_r9700; // (the drafter's blocks are the last ones loaded)
         for (0..c.draft_layers) |j| blocks[j] = try L.block(c, tp2, try std.fmt.bufPrint(&nb, "mtp.{d}", .{j}), c.layers + j, c.draft_experts);
         var lb: [64]u8 = undefined;
         const last = try std.fmt.bufPrint(&lb, "mtp.{d}", .{c.draft_layers - 1});
@@ -922,6 +1096,31 @@ test "TF_DS_LOAD_RING is on by default, 0 turns it off" {
     for ([_]?[]const u8{ null, "", "1" }) |v| try std.testing.expect(try loadRingFrom(v));
     try std.testing.expect(!try loadRingFrom("0"));
     try std.testing.expectError(error.BadSetting, loadRingFrom("yes"));
+}
+
+test "head row scale parses token and factor and rejects malformed or out-of-range pairs" {
+    const eq = std.testing.expectEqual;
+    try eq(@as(?HeadRowScale, .{ .token = 128822, .factor = 1.05 }), parseHeadRowScale("128822:1.05", 129280));
+    try eq(@as(?HeadRowScale, .{ .token = 0, .factor = 4 }), parseHeadRowScale(" 0 : 4 ", 129280));
+    for ([_][]const u8{ "", "2", "2:", ":2", "2:1:1", "-1:1", "1_2:1", "129280:1", "999999999999999999999:1", "2:0", "2:-0.1", "2:4.00000001", "2:nan", "2:inf", "2:x" }) |pair| {
+        try eq(@as(?HeadRowScale, null), parseHeadRowScale(pair, 129280));
+    }
+}
+
+test "head row scale updates only the owning rank's F16 columns, once per token" {
+    const a = std.testing.allocator;
+    var c: Config = undefined;
+    c.vocab = 4;
+    const s0: plan.Split = .{ .rank = 0, .world = 2 };
+    const s1: plan.Split = .{ .rank = 1, .world = 2 };
+    const before = [_]u8{ 0x00, 0x3c, 0x00, 0x40 }; // little-endian F16: 1, 2
+    var r0 = before;
+    var r1 = before;
+    const spec = "2:1.05,3:0,2:2,3:0.25,4:3";
+    try scaleHeadRows(a, &r0, spec, c.vocab, s0.rank, s0.headCols(c));
+    try scaleHeadRows(a, &r1, spec, c.vocab, s1.rank, s1.headCols(c));
+    try std.testing.expectEqualSlices(u8, &before, &r0);
+    try std.testing.expectEqualSlices(u8, &.{ 0x33, 0x3c, 0x00, 0x38 }, &r1); // 1.05 rounded to F16, 0.5
 }
 
 test "strips: each 128-column block's tiles in k order" {

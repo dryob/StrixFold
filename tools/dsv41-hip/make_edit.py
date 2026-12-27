@@ -185,14 +185,14 @@ def edited_blocks(ft, base):
     return sorted(by_block)
 
 
-def write(path, tensors, finetune, base):
+def write(path, tensors, finetune, base, *, format_version=1):
     hdr, off, blobs = {}, 0, []
     for name, arr in tensors:
         raw = np.ascontiguousarray(arr, dtype="<f4").tobytes()
         hdr[name] = {"dtype": "F32", "shape": list(arr.shape), "data_offsets": [off, off + len(raw)]}
         off += len(raw)
         blobs.append(raw)
-    hdr["__metadata__"] = {"format": "strixfold-edit/1", "finetune": finetune, "base": base}
+    hdr["__metadata__"] = {"format": f"strixfold-edit/{format_version}", "finetune": finetune, "base": base}
     h = json.dumps(hdr, separators=(",", ":")).encode()
     h += b" " * (-len(h) % 8)
     with open(path + ".tmp", "wb") as f:

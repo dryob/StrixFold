@@ -80,6 +80,52 @@ That is one dot product and one scaled subtraction over 5,120 floats a token, in
 
 You don't need the published pack's own rank caches anymore, which frees about 200 GB across the two boxes.
 
+## OpenUncensored's 1214 edit
+
+[OpenUncensored's MIT-licensed 1214 donor](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored/tree/bdef624f9ddf196a50fbd6c9dd8653d01c84a932)
+provides a rank-2 basis per layer and separate strengths for `attn.wo_b` (layers 0–31) and
+`ffn.shared_experts.w2` (layers 10–39). To convert its `edit.safetensors` with NumPy:
+
+```sh
+python3 -I tools/dsv41-hip/make_edit_ou.py ou-1214.safetensors \
+  --donor /path/to/edit.safetensors --base /path/to/exl3-checkpoint --base-id 'REPO@REV'
+```
+
+The base must store the targeted projections as EXL3 mul1. To read only their tensor ranges from Hugging Face, use
+`--base 'REPO@REV'` instead of a local path and omit `--base-id`. The converter computes each gain from the decoded
+base weight (`g_i = ||W_i|| / ||(W − s B Bᵀ W)_i||`), not from the donor's original FP8 checkpoint. Set `EDIT` and
+`EDIT_SHA256` as above using the printed hash; no edit is applied when `EDIT` is unset.
+
+In the engine's file, each projection is optional and any layer 0–39 can carry either projection independently.
+The F32 `layers.{i}.{projection}.edit.r` is `[k, D]` (the rows are the donor's basis columns); `g` is `[D]` and
+`alpha` is `[1]`, one strength shared across directions. The kernel computes every dot from the original output
+before applying `g ⊙ (y − α Rᵀ(Ry))`. Legacy `[D]` files still use the original rank-one kernel; rank-k edits with
+`k > 1` need a kit with `dense.edit_k`.
+
+For Tier S decode offload, stage its shared-expert `weights.bin` from the same base and edit using
+[`stage_shared.py`](../tools/dsv41-hip/tier-s/helper/stage_shared.py). A rank-k run falls back to the ranks if the
+helper cannot attest to the matching edit. For live P14 prefill (`TF_DS_TAIL_LIVE=1`), also stage the separate
+[P14 pack](../tools/dsv41-hip/tier-s/tail/README.md#prepare-s1-only-cpu-outside-scoring) with the same edit and use a
+matching helper build. Rank 0 checks the P14 pack's edit ID before enabling tail replay.
+
+### Serving the base and edited models together
+
+On HIP TP2, `TF_DS_BASE_MODEL` names the unedited model alongside the usual edited model. Give both ranks the
+same nonempty ID without whitespace, distinct from the served name and aliases, and the same `TF_DS_EDIT`.
+If supplied, `TF_DS_EDIT_SHA256` must match the edit file.
+Only an exact match on the base ID selects the base in OpenAI chat and completions. The usual name, aliases
+and omitted model keep the edit. The two views have separate prompt-cache keys.
+
+With `TF_DS_BASE_MODEL` set, both views run on the pair with drafts and helpers disabled by default
+(`edit=dual2-<hash>`). Setting `TF_DS_OU_ACCEL=1` on both ranks (`edit=dual3-<hash>`) lets **edited requests only** use
+configured drafts, Tier S shared and draft experts, Loop and live P14 prefill. Their usual prerequisites still
+apply. Base requests stay on TP2 without drafts. With `TF_DS_BASE_MODEL` absent, ordinary single-model settings
+apply and `TF_DS_OU_ACCEL` has no effect.
+
+The stock launchers pass `EDIT` as `TF_DS_EDIT` and use `EDIT_SHA256` in `serve_check`. They do not forward
+`TF_DS_BASE_MODEL`, `TF_DS_OU_ACCEL` or `TF_DS_EDIT_SHA256` through `env -i`. A custom launcher must put
+the chosen engine variables in both final rank environments.
+
 ## How the engine does it
 
 - `dense.hip`'s `edit` kernel runs after `wo_b` and after the shared expert's down projection in the edited blocks:
