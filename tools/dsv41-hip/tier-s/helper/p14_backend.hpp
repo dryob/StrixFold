@@ -20,6 +20,10 @@
 #include <string>
 #include <vector>
 
+#ifdef __CUDACC__
+#include "cuda/runtime.cuh"
+#endif
+
 namespace p14 {
 using Address = uint64_t;
 using std::string;
@@ -36,6 +40,7 @@ static_assert(in_half==88408064 && out_half==1024000);
 inline void check(bool ok,const string& what) { if (!ok) throw std::runtime_error("P14: "+what); }
 inline void* ptr(Address p) { return reinterpret_cast<void*>(p); }
 
+#ifndef __CUDACC__
 inline string gpu_bdf(unsigned domain,unsigned bus,unsigned device) {
     char bdf[32];
     std::snprintf(bdf,sizeof(bdf),"%04x:%02x:%02x.0",domain,bus,device);
@@ -93,6 +98,8 @@ struct Modules {
         load(kit,"p14_math",math);
     }
 };
+
+#endif
 
 struct Resources {
     hipStream_t copy{}, compute{};
@@ -236,6 +243,12 @@ struct ExpertSet {
     }
 };
 
+#ifdef __CUDACC__
+} // namespace p14
+#include "cuda/kernels.cuh"
+namespace p14 {
+#endif
+
 // Only one compute stream accesses the reusable workspace. A and B have separate
 // pinned inputs, device destinations and copy events, never a borrowed rank buffer.
 struct Backend {
@@ -245,7 +258,14 @@ struct Backend {
     ExpertSet routed[max_layers][2];
     Edit oe[max_layers][2],se[max_layers][2];
     int first=default_first;
+#ifdef __CUDACC__
+    // Offline replay may stop at a new cut, emitting h/pre for the next pass.
+    int stop=last_layer;
+    int layers() const { return stop-first; }
+    cudaEvent_t* layer_events=nullptr;
+#else
     int layers() const { return last_layer-first; }
+#endif
     size_t reply_half() const { return out_half_for(layers()); }
     size_t output_bytes() const { return 2*reply_half(); }
     int first_layer() const { return first; }
@@ -284,7 +304,11 @@ struct Backend {
 
     template<class... A> void launchLds(const string& name,int gx,int gy,int threads,unsigned lds,A... args) {
         void* argv[]={static_cast<void*>(&args)...};
+#ifdef __CUDACC__
+        HIP(cudaLaunchKernel(modules.functions.at(name),dim3(gx,gy),threads,argv,lds,mem.compute));
+#else
         HIP(hipModuleLaunchKernel(modules.functions.at(name),gx,gy,1,threads,1,1,lds,mem.compute,argv,nullptr));
+#endif
     }
     template<class... A> void launch(const string& name,int gx,int gy,int threads,A... args) {
         launchLds(name,gx,gy,threads,0,args...);
@@ -294,10 +318,14 @@ struct Backend {
         const auto& tr=pack.items.at(name+".tr");
         const int k2=int(tr.k2);
         check((tr.k2==8||tr.k2==10||tr.k2==12||tr.k2==16) && tr.size==uint64_t(k)*n*k2/16,"linear "+name);
+#ifdef __CUDACC__
+        modules.dense(k,n,k2,tr.addr,pack.get(name+".suh",k*2),pack.get(name+".svh",n*2),in,out,rot,z,fp32);
+#else
         const int64_t stride=32*k2;
         launch("tf_ds_exl3_rot_in",(k+511)/512,nrow,128,in,1,int64_t(k),pack.get(name+".suh",k*2),rot,k);
         launch("tf_ds_exl3_gemm_k"+to_string(k2)+"_m256",n/128*(nrow/256),1,256,
                rot,tr.addr,stride,(k/16)*stride,pack.get(name+".svh",n*2),out,int64_t(n),nrow,k,n,int(fp32));
+#endif
     }
     void edit(const Edit& e,Address dst) {
         if(e.rank==1) math("edit",nrow,dst,e.r,e.g,e.alpha);
@@ -309,15 +337,23 @@ struct Backend {
         Address pre_out=carry[step&1];
         tf_ds_aux_hc_mix_args hot{h,dst,gathered,post,comb,pack.get(name+".fn",24*4*hidden*4),part,
             nrow*hidden,nrow,posted?2:1,posted?3:2,0,pre,x};
-        launch("tf_ds_aux_hc_mix_pf_d5120",10*(nrow/32),1,256,hot);
         tf_ds_aux_hc_finish_args finish{dst,part,pack.get(name+".base",24*4),pack.get(name+".scale",3*4),pre,
             pack.get(name+".norm",hidden*2),x,pre_out,post,comb,1e-20f,1e-6f,nrow,20,1,0};
+#ifdef __CUDACC__
+        modules.hc(hot,finish,z);
+#else
+        launch("tf_ds_aux_hc_mix_pf_d5120",10*(nrow/32),1,256,hot);
         launch("tf_ds_aux_hc_finish_d5120",nrow,1,256,finish);
+#endif
         h=dst;pre=pre_out;
     }
     void moe(const string& layer,int li) {
         tf_ds_aux_gate_args ga{x,pack.get(layer+".gate.weight",experts*hidden*2),logits,nrow,experts,0,0};
+#ifdef __CUDACC__
+        modules.gate(ga,z);
+#else
         launch("tf_ds_aux_gate_logits_d5120",nrow/128,experts/64,256,ga);
+#endif
         math("route",nrow,logits,pack.get(layer+".gate.bias",experts*4),ids,wts);
         for(int r=0;r<2;r++) {
             const string name=layer+".ranks."+to_string(r);
@@ -326,11 +362,15 @@ struct Backend {
             a.x=x;a.ids=ids;a.wts=wts;a.xg=xg;a.xu=xu;a.xd=xd;a.z=z;a.order=order;a.jobs=jobs_buf;a.meta=meta;
             a.out=gathered+r*nrow*hidden*4;a.r=nrow;a.slots=picks;a.e=experts;a.d=hidden;a.i=width;
             a.ldx=hidden;a.ldo=hidden;a.maxjobs=jobs;a.nmax=64;a.accumulate=0;a.limit=10.f;a.x_fmt=1;
+#ifdef __CUDACC__
+            modules.routed(a,set);
+#else
             auto pf=[&](const string& sym,int grid,int threads=256){launch("tf_ds_exl3_pf_experts_"+sym,grid,1,threads,a);};
             pf("count",1,1024);pf("place",(experts+7)/8);pf("rot_jobs",jobs*((hidden/128+7)/8));
             for(int k:set.gu) pf(string(k==12?"":"jm_")+"gu64_k"+to_string(k),jobs*(width/128));
             for(int k:set.down) pf(string(k==12?"":"jm_")+"down64_k"+to_string(k),jobs*(hidden/256));
             pf("jm_combine",std::min((nrow*(hidden/4)+255)/256,8192));
+#endif
             dense(name+".shared.w1",x,gate,hidden,width,true);
             dense(name+".shared.w3",x,up,hidden,width,true);
             math("swiglu",nrow*width/256,gate,up,act);
@@ -345,8 +385,13 @@ struct Backend {
         const Address selection=pre+nrow*16;
         const Address codes=selection+nrow*2048;
         auto copy=[&](Address dst,Address src,size_t bytes){HIP(hipMemcpyAsync(ptr(dst),ptr(src),bytes,hipMemcpyDeviceToDevice,mem.compute));};
+#ifdef __CUDACC__
+        gpu::expand<<<nrow/2,256,0,mem.compute>>>(gpu::at<uint8_t>(codes),gpu::at<uint8_t>(codes+nrow*128),
+            gpu::at<uint16_t>(modules.cache)+start*256);
+#else
         copy(history+start*128,codes,nrow*128);
         copy(scales+start*16,codes+nrow*128,nrow*16);
+#endif
         math("widen",nrow,selection,idx);
         const Address co=pack.get("cos",pack.limit*128)+start*128, si=pack.get("sin",pack.limit*128)+start*128;
         auto rope=[&](Address p,int heads,int dim,int inv=0,int exact=0){math("rope",nrow*heads,p,co,si,heads,dim,inv,exact);};
@@ -362,9 +407,15 @@ struct Backend {
             for(int r=0;r<2;r++) {
                 const string name=layer+".ranks."+to_string(r);
                 dense(name+".qb",qr,q,1280,16384);rope(q,32,512);
+#ifdef __CUDACC__
+                gpu::attention<<<nrow,256,0,mem.compute>>>(gpu::at<uint16_t>(q),gpu::at<uint16_t>(win),
+                    gpu::at<uint16_t>(modules.cache),gpu::at<int64_t>(idx),gpu::at<float>(pack.get(name+".sink",32*4)),
+                    gpu::at<uint16_t>(att),start);
+#else
                 tf_ds_aux_attn_args a{q,win,pos+8*std::max(0,start-127),history,scales,idx,pos+8*start,0,0,0,
                     pack.get(name+".sink",32*4),att,0,0,0,512,nrow,32,128,1,14,0,0.04419417382415922f,0};
                 launch("tf_ds_aux_sparse_attn_h32_d512",nrow,1,256,a);
+#endif
                 rope(att,32,512,1);
                 for(int g=0;g<4;g++) {
                     math("slice",nrow,att,slice,g);
@@ -376,7 +427,18 @@ struct Backend {
             }
             hc(layer+".fm",h,pre,li*2+1);
             moe(layer,li);
+#ifdef __CUDACC__
+            if(layer_events) HIP(cudaEventRecord(layer_events[li],mem.compute));
+#endif
         }
+#ifdef __CUDACC__
+        if(stop!=last_layer) {
+            gpu::postHC<<<nrow*hidden/256,256,0,mem.compute>>>(gpu::at<uint16_t>(h),gpu::at<uint16_t>(in),
+                gpu::at<float>(gathered),gpu::at<float>(post),gpu::at<float>(comb));
+            copy(in+nrow*40960,pre,nrow*16);
+            return;
+        }
+#endif
         hc("20.am",h,pre,2*layers());
         dense("20.comp",x,kv,hidden,512);rms(kv,512,"20.norm",1);
         dense("20.idx",kv,keys,512,128);rms(keys,128,"20.inorm",1);
@@ -440,7 +502,14 @@ struct Backend {
     Backend(const Backend&)=delete;
     Backend& operator=(const Backend&)=delete;
     Backend(const string& path,const string& kit) {
-        mem.init(); pack.load(mem,path); first=pack.first_layer(); modules.init(kit,bindEdits()); prepare();
+        mem.init(); pack.load(mem,path);
+#ifdef __CUDACC__
+        first=pack.first_layer();
+        bindEdits(); modules.init(mem,pack.limit);
+#else
+        first=pack.first_layer(); modules.init(kit,bindEdits());
+#endif
+        prepare();
     }
     bool bindEdits() {
         bool rank_k=false;
