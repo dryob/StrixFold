@@ -9,6 +9,8 @@
 //! vocabulary split over the ranks, the bias rows of 256 frequent tokens cached, each step's bests gathered) and the
 //! confidence head (one fp32 GEMV as torch issues it). The served L2 prefetch forks move no bytes and are left out; the
 //! RDMA gathers are NCCL all-gathers (the same bytes).
+//! TF_DS_DRAFT_EXPERTS=r9700 (off unless set): a stage's MoE runs on the R9700 helper and its ffn mix is launched in
+//! two halves around the request, so the rank's own work of the stage runs while the helper computes (ffnRemote).
 const std = @import("std");
 const gpu = @import("gpu");
 const prompt = @import("prompt.zig");
@@ -25,6 +27,8 @@ const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
+const r9700 = @import("r9700.zig");
+const ops_mod = @import("ops.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 
 const Engine = prompt.Engine;
@@ -132,7 +136,8 @@ pub const PassGraphs = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, gpu.graph.Exec) = .empty,
 
-    pub const Key = struct { streams: u32, steps: u32, race: bool = false };
+    /// grace: captured while the offload's grace deadline ran (its awaits hold that deadline; TF_DS_DRAFT_EXPERTS=r9700).
+    pub const Key = struct { streams: u32, steps: u32, race: bool = false, grace: bool = false };
 
     pub fn init(gpa: std.mem.Allocator) PassGraphs {
         return .{ .gpa = gpa };
@@ -149,8 +154,28 @@ pub const PassGraphs = struct {
         return g.map.count();
     }
 
+    /// The offload's grace period ended: the passes captured under it go (round.Graphs.dropGrace). How many went.
+    pub fn dropGrace(g: *PassGraphs, s: gpu.Stream) !usize {
+        var n: usize = 0;
+        while (true) {
+            var found: ?Key = null;
+            var it = g.map.keyIterator();
+            while (it.next()) |key| if (key.grace) {
+                found = key.*;
+                break;
+            };
+            const k = found orelse break;
+            if (n == 0) try s.synchronize();
+            var gone = g.map.fetchRemove(k).?;
+            gone.value.deinit();
+            n += 1;
+        }
+        return n;
+    }
+
     fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, race: bool) !void {
-        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps), .race = race };
+        const graced = if (dr.ds.blocks.len > 0 and dr.ds.blocks[0].no_experts) (if (e.r9) |r| r.grace.on else false) else false;
+        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps), .race = race, .grace = graced };
         if (g.map.getPtr(key)) |x| return x.launchOn(e.s);
         try gpu.graph.beginCapture(e.s, .thread_local);
         dr.body(e, ch, pool, N, steps, race, null) catch |err| {
@@ -162,10 +187,15 @@ pub const PassGraphs = struct {
         };
         var graph = try gpu.graph.endCapture(e.s);
         defer graph.deinit();
-        var exec = try graph.instantiate();
+        try g.launchNew(key, e.s, try graph.instantiate());
+    }
+
+    fn launchNew(g: *PassGraphs, key: Key, s: gpu.Stream, fresh: gpu.graph.Exec) !void {
+        var exec = fresh;
         errdefer exec.deinit();
-        try g.map.put(g.gpa, key, exec);
-        try exec.launchOn(e.s);
+        try g.map.ensureUnusedCapacity(g.gpa, 1);
+        try exec.launchOn(s);
+        g.map.putAssumeCapacityNoClobber(key, exec);
     }
 };
 
@@ -245,6 +275,9 @@ pub const Drafter = struct {
     arows: u64,
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
+    // TF_DS_DRAFT_PREFETCH=1 (a measurement; Model sets it): while a stage waits for the helper, the next stage's first
+    // weights are touched into the memory-side cache (prefetchNext)
+    prefetch: bool = false,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
     streams: usize = 0,
     steps: usize = 0,
@@ -273,6 +306,7 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.graphs = null;
+        dr.prefetch = false;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
@@ -301,20 +335,27 @@ pub const Drafter = struct {
         dr.pa = try a.take(R * d * 4);
         dr.ga = try a.take(e.world * R * d * 4);
         const ne: usize = b0.experts.count - 1;
-        dr.gl = try a.take(@max(16 * (d / 256), R) * ne * 4);
-        dr.xf = try a.take(R * d * 4);
+        // TF_DS_DRAFT_EXPERTS=r9700 (weights.Layer.no_experts, every block alike): the gate, the routing and the experts
+        // run on the R9700 helper (moeRemote), so the buffers only they use are not taken
+        const remote = b0.no_experts;
+        for (ds.blocks) |lay| if (lay.no_experts != remote) return error.DrafterTooLarge;
+        dr.gl = if (remote) 0 else try a.take(@max(16 * (d / 256), R) * ne * 4);
+        dr.xf = if (remote) 0 else try a.take(R * d * 4);
         dr.gate_f = @splat(0);
-        for (ds.blocks, 0..) |lay, j| {
+        if (!remote) for (ds.blocks, 0..) |lay, j| {
             dr.gate_f[j] = try a.take(ne * d * 4);
             try e.ops.f16ToF32(e.s, lay.gate_w, dr.gate_f[j], ne * d);
-        }
-        dr.pick = try a.take(R * dr.slots_moe * 4);
-        dr.mw = try a.take(R * dr.slots_moe * 4);
+        };
+        dr.pick = if (remote) 0 else try a.take(R * dr.slots_moe * 4);
+        dr.mw = if (remote) 0 else try a.take(R * dr.slots_moe * 4);
         dr.pm = try a.take(R * d * 4);
         dr.gm = try a.take(e.world * R * d * 4);
         // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
-        dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
-        {
+        if (remote) {
+            dr.xsd = std.mem.zeroes(exl3_experts.DecodeScratch);
+            dr.xs = std.mem.zeroes(exl3_experts.Scratch);
+        } else {
+            dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
             const ex = b0.experts;
             const sz = exl3_experts.Scratch.sizes(R, dr.slots_moe, ex.dims, ex.width, ex.count);
             dr.xs.rows = R;
@@ -517,13 +558,14 @@ pub const Drafter = struct {
         const R = N * n;
         const d = c.hidden;
         // the streams: every row's token embedding in each stream, pre (1, 0, 0, 0)
-        try tri_basic.embedInit(t, e.w.embed, dr.row(0), dr.h, dr.pre, R, d, c.hc);
+        try e.embed(dr.row(0), dr.h, dr.pre, R, ch.invalid, .at(.draft_embed, 0));
         // _stages_fused
         var h = dr.h;
         var spare = dr.h_alt;
         var pre = dr.pre;
         var pre_f = dr.pre_f;
         var pending: ?u64 = null;
+        var bias_staged = false; // the Markov loop's first bias rows were launched in a stage's wait (ffnRemote)
         for (dr.ds.blocks, 0..) |lay, j| {
             if (try Probe.reanchor(probe, j, h, pre)) pending = null;
             h = try dr.mix(e, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, dr.pre_a, R);
@@ -534,9 +576,16 @@ pub const Drafter = struct {
             if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else try e.gatherF32(e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
             try Probe.check(probe, .attn_gather, j, dr.ga);
             pending = dr.ga;
-            h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
-            try Probe.check(probe, .moe_in, j, dr.x);
-            try dr.moe(e, j, R);
+            if (lay.no_experts and tri_hc.hcDotsOn(d)) {
+                // TF_DS_DRAFT_EXPERTS=r9700: the mix in two halves around the request to the helper (ffnRemote)
+                h = try dr.ffnRemote(e, h, &spare, lay, pre_f, j, N, R, steps + 1, j == 0, probe);
+                pending = null;
+                if (j == 0) bias_staged = true;
+            } else {
+                h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
+                try Probe.check(probe, .moe_in, j, dr.x);
+                try dr.moe(e, j, R);
+            }
             try Probe.check(probe, .moe_out, j, e.sendOf(dr.pm, dr.gm, R * d * 4));
             if (two2d(e)) |tw| {
                 try tw.pairGather(e, dr.pm, dr.gm, R, d, 4);
@@ -570,7 +619,7 @@ pub const Drafter = struct {
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
         const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys } else null;
-        try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
+        try dr.mk.stepsFrom(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc, bias_staged);
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
         const rank = c.markov_rank;
@@ -661,12 +710,116 @@ pub const Drafter = struct {
         try prompt.groupedRotated(e, ch, R, &cb);
     }
 
+    /// TF_DS_DRAFT_EXPERTS=r9700: stage j's MoE on the R9700 helper. No rank runs the gate, the routing or an expert:
+    /// each writes zeros to its part of the MoE gather (the block moe() writes), and rank 0 (the rank with the offload,
+    /// Engine.r9) sends the stage's input rows x (bf16 [R, D], as moe() reads them) to the helper, at most
+    /// r9700.rows_max a request (rank 0's TF_DS_R9700_ROWS when lower), as layer layers + j, and adds each reply to
+    /// its part: the helper's rows are the whole MoE output (every slot, both ranks' halves; fp32 [n, D]), so the
+    /// gather's rank-ordered sum is the helper's rows + 0. The same two kernels as a round's shared-expert offload
+    /// (round.zig moe), on the pass's stream and in its graphs. A request the helper misses or refuses adds nothing
+    /// (its rows stay zeros) and sets the offload's sticky failure, after which the pass's later requests do nothing
+    /// either: the pass ends as any other on both ranks, its drafts are proposals whatever they are, and the caller
+    /// reads the failure after it (Model.draftOffloadFailure).
+    /// This is the stage without the mix's split (a width off the split finish's grain): the first request goes out
+    /// before the fill, so the helper works while this rank zeroes its part.
+    fn moeRemote(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
+        try dr.remoteSend(e, j, R);
+        try prompt.fill(e, e.sendOf(dr.pm, dr.gm, R * e.c.hidden * 4), 0, R * e.c.hidden * 4);
+        try dr.remoteFinish(e, j, R);
+    }
+
+    /// The rows of a stage's first request to the helper.
+    fn remoteFirst(R: usize) usize {
+        return @min(@min(r9700.rows_max, r9700.rows_cap), R);
+    }
+
+    /// Rank 0: the first request of stage j's R rows goes to the helper (the rows of x from row 0). Nothing on rank 1.
+    fn remoteSend(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
+        const r9 = e.r9 orelse return; // rank 1, or rank 0 without a helper at start (no pass is asked then: lanes.zig)
+        try r9.sendX(e.s, dr.x, remoteFirst(R), e.c.layers + j);
+    }
+
+    /// Rank 0: the first request's reply added to this rank's part (zeros by now), then the stage's other rows, a
+    /// request after the other (the slab holds one request of at most r9700.rows_max rows).
+    fn remoteFinish(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
+        const r9 = e.r9 orelse return;
+        const d = e.c.hidden;
+        const part = e.sendOf(dr.pm, dr.gm, R * d * 4);
+        const most = remoteFirst(R);
+        try r9.awaitAdd(e.s, part, most);
+        var r0: usize = most;
+        while (r0 < R) : (r0 += most) {
+            const n: usize = @min(most, R - r0);
+            try r9.sendX(e.s, dr.x + r0 * d * 2, n, e.c.layers + j);
+            try r9.awaitAdd(e.s, part + r0 * d * 4, n);
+        }
+    }
+
+    /// TF_DS_DRAFT_EXPERTS=r9700: stage j's ffn mix and its MoE on the helper, ordered so that the helper starts as
+    /// early as its input exists and this rank works while it computes. The mix is hc_pre2's with the post alone and
+    /// the split finish (hc_dots' four launches, the kernels a round's mixes run with a side stream), all on this
+    /// stream, the same on both ranks:
+    ///   1. the post of the attention gather into the streams, and their collapse + RMSNorm: x, the MoE's input rows;
+    ///   2. rank 0: x's first rows to the helper (remoteSend);
+    ///   3. while the helper computes: this rank's part of the MoE gather zeroed, the mixes' dots of the posted streams
+    ///      and the Sinkhorn (pre_out, post and comb: the next mix reads them, the MoE reads none), in the first
+    ///      stage the Markov loop's first bias rows (they read the streams' last tokens alone), and with `prefetch`
+    ///      the next stage's first weights touched into the memory-side cache;
+    ///   4. rank 0: the reply added, then any rows past the first request (remoteFinish).
+    /// Rank 1 issues 1 and 3 (the same streams and mix state on both ranks; its part stays zeros). Returns the streams.
+    fn ffnRemote(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, lay: weights.Layer, pre_out: u64, j: usize, N: usize, R: usize, ts: usize, bias: bool, probe: ?Probe) !u64 {
+        const c = e.c;
+        const d = c.hidden;
+        const src = try tri_hc.hcPre2Out(e.t, h, lay.hc_ffn[1], lay.hc_ffn[2], dr.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = dr.ga, .world = e.world, .h_out = spare.* }, R, d);
+        spare.* = h;
+        try Probe.check(probe, .moe_in, j, dr.x);
+        try dr.remoteSend(e, j, R);
+        try prompt.fill(e, e.sendOf(dr.pm, dr.gm, R * d * 4), 0, R * d * 4);
+        try tri_hc.hcPre2Mixes(e.t, src, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], pre_out, dr.post, dr.comb, dr.part, c.eps, c.hc_eps, c.hc_iters, R, d);
+        if (bias) try dr.mk.biasFirst(e.t, dr.out, ts, N, dr.msc);
+        if (dr.prefetch) try dr.prefetchNext(e, j);
+        try dr.remoteFinish(e, j, R);
+        return src;
+    }
+
+    /// A paced L2 prefetch launch's most bytes (round.zig's prefetch_budget: the served launches move at most 16 MiB).
+    const prefetch_budget: u64 = 16 << 20;
+
+    /// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits).
+    fn wordsOf(l: weights.Linear) [2]u64 {
+        return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
+    }
+
+    /// The weights stage j + 1 reads first, touched into the memory-side cache on the pass's stream (ops.l2Prefetch:
+    /// plain loads, it writes nothing), in the order they are read and up to prefetch_budget bytes: its attention mix's
+    /// weights, then wq_a, wkv and wq_b. Launched last in stage j's wait for the helper, when this rank's memory is
+    /// idle, so the next stage's linears find them there (the rounds' paced prefetch does the same behind each
+    /// launch, on a stream of its own). Nothing after the last stage: the head's words are far more than the cache.
+    fn prefetchNext(dr: *const Drafter, e: *const Engine, j: usize) !void {
+        if (j + 1 >= dr.ds.blocks.len) return;
+        const nx = dr.ds.blocks[j + 1];
+        const ranges = [_][2]u64{ .{ nx.hc_attn[0], 24 * @as(u64, e.c.hc) * e.c.hidden * 4 }, wordsOf(nx.wq_a), wordsOf(nx.wkv), wordsOf(nx.wq_b) };
+        var a: ops_mod.Prefetch = .{};
+        var left: u64 = prefetch_budget;
+        for (ranges) |r| {
+            if (r[0] == 0 or r[1] == 0 or left == 0) continue;
+            const take = @min(r[1], left);
+            a.ptr[@intCast(a.n)] = r[0];
+            a.bytes[@intCast(a.n)] = take;
+            a.n += 1;
+            left -= take;
+        }
+        if (a.n == 0) return;
+        try e.ops.l2Prefetch(e.s, a);
+    }
+
     /// Model.moe(lay, x, topk) of a pass's rows: the gate's chunk sums (rowmm_gate; past decode_rows rows the gate's fp32
     /// matmul), the routing at the stages' top-k with the shared expert in every row's last slot, the routed experts'
     /// decode path on the stages' own scratch.
     fn moe(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
         const c = e.c;
         const lay = dr.ds.blocks[j];
+        if (lay.no_experts) return dr.moeRemote(e, j, R);
         const ne: usize = lay.experts.count - 1;
         var kc: usize = 0;
         if (R <= tri.decode_rows) {
@@ -715,6 +868,42 @@ pub fn chooseK(conf: []const f32, kmax: usize, live: usize, drafts: usize, round
     if (live == 0 or live > max_streams or round_rows == 0 or round_rows > max_absorb) return error.BadDraftSelection;
     const others = (live - 1) * (depth(live, drafts, round_rows) + 1);
     return profile.choose(conf, kmax, live, others);
+}
+
+test "draft graph cache owns the exec only after a successful first launch" {
+    const t = std.testing;
+    const FakeGraphExec = @import("round.zig").FakeGraphExec;
+    const key: PassGraphs.Key = .{ .streams = 1, .steps = 2 };
+    var d: gpu.Driver = undefined;
+    var e: Engine = undefined;
+    e.s = .{ .d = &d, .handle = null };
+    var oom: FakeGraphExec = .{};
+    var failed: FakeGraphExec = .{ .fail = true };
+    var good: FakeGraphExec = .{};
+    {
+        var g = PassGraphs.init(t.failing_allocator);
+        defer g.deinit();
+        try t.expectError(error.OutOfMemory, g.launchNew(key, e.s, oom.exec(&d)));
+        try t.expectEqual(0, g.count());
+        try t.expectEqual(0, oom.launches);
+        try t.expectEqual(1, oom.releases);
+        g.gpa = t.allocator;
+        try t.expectError(error.NotReady, g.launchNew(key, e.s, failed.exec(&d)));
+        try t.expectEqual(0, g.count());
+        try t.expectEqual(1, failed.launches);
+        try t.expectEqual(1, failed.releases);
+
+        try g.launchNew(key, e.s, good.exec(&d));
+        var dr: Drafter = undefined;
+        dr.ds.blocks = &.{};
+        try g.run(&dr, &e, undefined, undefined, key.streams, key.steps, key.race);
+        try t.expectEqual(1, g.count());
+        try t.expectEqual(2, good.launches);
+        try t.expectEqual(0, good.releases);
+    }
+    try t.expectEqual(1, oom.releases);
+    try t.expectEqual(1, failed.releases);
+    try t.expectEqual(1, good.releases);
 }
 
 test "chooseK on the GB10 profile is the served _choose_k it replaced" {

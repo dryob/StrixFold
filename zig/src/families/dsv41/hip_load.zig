@@ -246,10 +246,10 @@ test "the aux kernels' specs are registry.json's" {
     defer arena.deinit();
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), reg, .{});
     const want = [_]struct { []const u8, []const gpu.kit.SpecItem, i64 }{
-        .{ "aux.sparse_attn", &aux_specs.attn, 256 },                                     .{ "aux.index_rows", &aux_specs.index, 256 },                       .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
-        .{ "aux.hc_finish", &aux_specs.hc, 256 },                                         .{ "aux.hc_partial", &aux_specs.hc, 256 },                          .{ "aux.topk_i64_tiles", &aux_specs.rope, tri_aux.topk_tiles_block },
-        .{ "aux.gate_logits", &aux_specs.gate, 256 },                                     .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },    .{ "aux.rope_heads", &aux_specs.rope, 256 },
-        .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block },               .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
+        .{ "aux.sparse_attn", &aux_specs.attn, 256 },                       .{ "aux.index_rows", &aux_specs.index, 256 },                       .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
+        .{ "aux.hc_finish", &aux_specs.hc, 256 },                           .{ "aux.hc_partial", &aux_specs.hc, 256 },                          .{ "aux.topk_i64_tiles", &aux_specs.rope, tri_aux.topk_tiles_block },
+        .{ "aux.gate_logits", &aux_specs.gate, 256 },                       .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },    .{ "aux.rope_heads", &aux_specs.rope, 256 },
+        .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block }, .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -383,7 +383,13 @@ pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
     // TF_DS_PREFILL_GEMM_BATCH (opt-in, default off): exl3.gemm_batch for matmulBatch's 2..4 same-K2 layers in one
     // launch. Off, matmulBatch runs each layer's exl3.gemm, the same bits: on a USB4 TCP pair (1017 pack) the batch read
     // a 46,812-token prompt ~1.2% slower than per-layer launches.
-    const gemm_batch = if (std.c.getenv("TF_DS_PREFILL_GEMM_BATCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
+    // The fork's JM dense kernels are now the stock kernels. Only the same-K2 batch remains optional.
+    const gemm_batch = if (std.c.getenv("TF_DS_PREFILL_GEMM_BATCH")) |v|
+        !std.mem.eql(u8, std.mem.span(v), "0")
+    else if (std.c.getenv("TF_DS_JM_DENSE")) |v|
+        std.mem.eql(u8, std.mem.span(v), "1")
+    else
+        false;
     for (kit.entries, 0..) |*e, i| {
         if (std.mem.eql(u8, e.k.id, "exl3.unpack")) {
             k.unpack[try specValue(e, "k2", 16)][try specValue(e, "cb", 2)] = try bindAt(kit, i, "exl3.unpack", params.Exl3Unpack);
@@ -564,15 +570,41 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     fake_driver.api.hipModuleLaunchKernel = accept;
     var n: usize = 0x1000;
     const o: ops_mod.Ops = .{
-        .pointwise = undefined, .movement = undefined, .family = undefined, .kit_owned = true,
-        .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
-        .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = null, .block_max = fake(&n),
-        .pool_pick = fake(&n), .apply_pool = fake(&n), .to_bf16 = null, .strided = fake(&n), .gather = fake(&n),
-        .copy16 = fake(&n), .argmax_rows = fake(&n), .argmax_half = fake(&n), .head_merge = fake(&n), .head_topk = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
+        .pointwise = undefined,
+        .movement = undefined,
+        .family = undefined,
+        .kit_owned = true,
+        .to_f32 = fake(&n),
+        .f16_to_f32 = fake(&n),
+        .add2_bf16 = fake(&n),
+        .topk_i64 = fake(&n),
+        .topk_indices = fake(&n),
+        .scatter = fake(&n),
+        .cand_fast = fake(&n),
+        .iota_vis = fake(&n),
+        .l2_prefetch = null,
+        .block_max = fake(&n),
+        .pool_pick = fake(&n),
+        .apply_pool = fake(&n),
+        .to_bf16 = null,
+        .strided = fake(&n),
+        .gather = fake(&n),
+        .copy16 = fake(&n),
+        .argmax_rows = fake(&n),
+        .argmax_half = fake(&n),
+        .head_merge = fake(&n),
+        .head_topk = fake(&n),
+        .gpu_clock = fake(&n),
+        .clock_ns_q32 = 1,
     };
     const x: exact_mod.Exact = .{
-        .module = undefined, .kit_owned = true, .k_rms_norm = fake(&n), .k_compress2 = fake(&n), .k_rope = fake(&n),
-        .k_bf16_scale = fake(&n), .k_hc_mean4 = fake(&n),
+        .module = undefined,
+        .kit_owned = true,
+        .k_rms_norm = fake(&n),
+        .k_compress2 = fake(&n),
+        .k_rope = fake(&n),
+        .k_bf16_scale = fake(&n),
+        .k_hc_mean4 = fake(&n),
     };
     const s: gpu.Stream = .{ .d = &fake_driver, .handle = @ptrFromInt(0x20) };
     const p = params;
@@ -678,8 +710,16 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     seen.n = 0;
 
     var xk: exl3_experts.Kernels = .{
-        .base = undefined, .cb = undefined, .kit_owned = true, .group_count = fake(&n), .group_place = fake(&n), .work_list = fake(&n),
-        .rot_in = fake(&n), .gateup_epilogue = fake(&n), .down_combine = fake(&n), .decode_prep = fake(&n),
+        .base = undefined,
+        .cb = undefined,
+        .kit_owned = true,
+        .group_count = fake(&n),
+        .group_place = fake(&n),
+        .work_list = fake(&n),
+        .rot_in = fake(&n),
+        .gateup_epilogue = fake(&n),
+        .down_combine = fake(&n),
+        .decode_prep = fake(&n),
     };
     for (0..3) |r| {
         xk.mma[r] = fake(&n);
@@ -687,16 +727,33 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         xk.cp[r] = .{ fake(&n), fake(&n) };
     }
     const ex: @import("weights.zig").Experts = .{
-        .trellis = 0x100000, .gate_ptr = 0x110000, .up_ptr = 0x120000, .down_ptr = 0x130000, .gate_k2 = 0x140000, .up_k2 = 0x150000,
-        .down_k2 = 0x160000, .suh_g = 0x170000, .suh_u = 0x180000, .svh_g = 0x190000, .svh_u = 0x1a0000, .suh_d = 0x1b0000,
-        .svh_d = 0x1c0000, .count = 385, .dims = 5120, .width = 1152, .k2_gu = .{ 2, 3 }, .k2_d = .{ 2, 3 }, .down_k = 1152, .down_n = 5120,
+        .trellis = 0x100000,
+        .gate_ptr = 0x110000,
+        .up_ptr = 0x120000,
+        .down_ptr = 0x130000,
+        .gate_k2 = 0x140000,
+        .up_k2 = 0x150000,
+        .down_k2 = 0x160000,
+        .suh_g = 0x170000,
+        .suh_u = 0x180000,
+        .svh_g = 0x190000,
+        .svh_u = 0x1a0000,
+        .suh_d = 0x1b0000,
+        .svh_d = 0x1c0000,
+        .count = 385,
+        .dims = 5120,
+        .width = 1152,
+        .k2_gu = .{ 2, 3 },
+        .k2_d = .{ 2, 3 },
+        .down_k = 1152,
+        .down_n = 5120,
     };
     const sc: exl3_experts.Scratch = .{ .rows = 2048, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .no_y = 0x240000, .ids = 0x250000, .count = 0x260000, .counts = 0x270000, .members = 0x280000, .work_gu = 0x290000, .work_d = 0x2a0000, .order = 0x2b0000, .jobs = 0x2c0000, .meta = 0x2d0000 };
     const rg = exl3_experts.range(2, 3);
     try expectPacked(exl3_experts.prompt(&xk, s, ex, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
-        .{ xk.group_count, p.GroupCount },         .{ xk.group_place, p.GroupPlace }, .{ xk.work_list, p.WorkList },
-        .{ xk.rot_in, p.ExpertsRotIn },            .{ xk.mma[rg].?, p.GroupedMma },   .{ xk.gateup_epilogue, p.GateupEpilogue },
-        .{ xk.rows[rg].?, p.GroupedRows },         .{ xk.down_combine, p.DownCombine },
+        .{ xk.group_count, p.GroupCount }, .{ xk.group_place, p.GroupPlace },   .{ xk.work_list, p.WorkList },
+        .{ xk.rot_in, p.ExpertsRotIn },    .{ xk.mma[rg].?, p.GroupedMma },     .{ xk.gateup_epilogue, p.GateupEpilogue },
+        .{ xk.rows[rg].?, p.GroupedRows }, .{ xk.down_combine, p.DownCombine },
     });
     // with the kit's prompt experts (routed K2 4, the shared expert's 6): count, place, rot, gu and down for each K2, combine
     var pfk: exl3_experts.Pf = .{ .count = fake(&n), .place = fake(&n), .rot = fake(&n), .combine = fake(&n) };
@@ -709,8 +766,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     exs.k2_masks = .{ 1 << 4 | 1 << 6, 1 << 4 | 1 << 6 };
     const P = p.PfExperts;
     try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
-        .{ pfk.count, P },          .{ pfk.place, P },          .{ pfk.rot, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
-        .{ pfk.down[0][4].?, P },   .{ pfk.down[0][6].?, P },   .{ pfk.combine, P },
+        .{ pfk.count, P },        .{ pfk.place, P },        .{ pfk.rot, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
+        .{ pfk.down[0][4].?, P }, .{ pfk.down[0][6].?, P }, .{ pfk.combine, P },
     });
     var ranged = pfk;
     ranged.rot_jobs = fake(&n);
@@ -724,6 +781,19 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .{ ranged.down[0][6].?, P },
     });
     try expectPacked(exl3_experts.promptPfRange(&ranged, s, plan, 256, 512), .{.{ ranged.combine_range.?, p.PfExpertsRange }});
+    pfk.rot_jobs = fake(&n);
+    xk.pf = pfk;
+    try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
+        .{ pfk.count, P },        .{ pfk.place, P },        .{ pfk.rot_jobs.?, P }, .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
+        .{ pfk.down[0][4].?, P }, .{ pfk.down[0][6].?, P }, .{ pfk.combine, P },
+    });
+    // Real prompt dispatch: only the two GU launches bypass the stock kit hook.
+    var small: @import("gu_b2.zig").Plugin = .{ .module = undefined, .gu = .{ fake(&n), fake(&n), fake(&n) } };
+    xk.pf.?.b2 = &small;
+    try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 2048, 10.0), .{
+        .{ pfk.count, P }, .{ pfk.place, P }, .{ pfk.rot_jobs.?, P }, .{ pfk.down[0][4].?, P }, .{ pfk.down[0][6].?, P }, .{ pfk.combine, P },
+    });
+    try std.testing.expect(small.submitted);
     xk.pf = null;
     const dsc: exl3_experts.DecodeScratch = .{ .rows = 16, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .y = 0x240000, .cnt_gu = 0x250000, .cnt_d = 0x260000, .epoch = 0x270000, .ready = 0x280000, .ready_cnt = 0x290000, .ids = 0x2a0000, .count = 0x2b0000, .members = 0x2c0000 };
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
@@ -736,6 +806,10 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc_fused, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
         .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp_fused[rg].?, p.GroupedCpFused },
     });
+    try expectPacked(exl3_experts.decodeMarked(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0, null, true, .{ .ops = &o, .buf = 0x5000 }), .{
+        .{ xk.decode_prep, p.DecodePrep }, .{ o.gpu_clock.?, p.Clock },      .{ xk.cp[rg][0].?, p.GroupedCp },
+        .{ o.gpu_clock.?, p.Clock },       .{ xk.cp[rg][1].?, p.GroupedCp }, .{ o.gpu_clock.?, p.Clock },
+    });
 }
 
 test "coverage names each missing specialization the weights reach, once" {
@@ -744,8 +818,16 @@ test "coverage names each missing specialization the weights reach, once" {
     var pf: exl3_prefill.Kernels = .{ .module = undefined, .rot_in = fake(&n), .kit_owned = true };
     var lg: exl3_linear.Kernels = .{ .module = undefined, .rot_many = fake(&n), .kit_owned = true };
     var xk: exl3_experts.Kernels = .{
-        .base = undefined, .cb = undefined, .kit_owned = true, .group_count = fake(&n), .group_place = fake(&n), .work_list = fake(&n),
-        .rot_in = fake(&n), .gateup_epilogue = fake(&n), .down_combine = fake(&n), .decode_prep = fake(&n),
+        .base = undefined,
+        .cb = undefined,
+        .kit_owned = true,
+        .group_count = fake(&n),
+        .group_place = fake(&n),
+        .work_list = fake(&n),
+        .rot_in = fake(&n),
+        .gateup_epilogue = fake(&n),
+        .down_combine = fake(&n),
+        .decode_prep = fake(&n),
     };
     // the checkpoint's dense K2 {8, 10, 12, 16} at both warp counts, the experts' two ranges
     for ([_]usize{ 8, 10, 12, 16 }) |k2| {
@@ -763,8 +845,26 @@ test "coverage names each missing specialization the weights reach, once" {
         }
     }.f;
     const ex: weights.Experts = .{
-        .trellis = 1, .gate_ptr = 1, .up_ptr = 1, .down_ptr = 1, .gate_k2 = 1, .up_k2 = 1, .down_k2 = 1, .suh_g = 1, .suh_u = 1, .svh_g = 1,
-        .svh_u = 1, .suh_d = 1, .svh_d = 1, .count = 385, .dims = 5120, .width = 1152, .k2_gu = .{ 4, 6 }, .k2_d = .{ 4, 6 }, .down_k = 1152, .down_n = 5120,
+        .trellis = 1,
+        .gate_ptr = 1,
+        .up_ptr = 1,
+        .down_ptr = 1,
+        .gate_k2 = 1,
+        .up_k2 = 1,
+        .down_k2 = 1,
+        .suh_g = 1,
+        .suh_u = 1,
+        .svh_g = 1,
+        .svh_u = 1,
+        .suh_d = 1,
+        .svh_d = 1,
+        .count = 385,
+        .dims = 5120,
+        .width = 1152,
+        .k2_gu = .{ 4, 6 },
+        .k2_d = .{ 4, 6 },
+        .down_k = 1152,
+        .down_n = 5120,
     };
     var layers = [_]weights.Layer{.{ .idx = 0, .ratio = 4, .wq_a = lin(8), .wq_b = lin(10), .wkv = lin(12), .wo_a = .{ lin(16), lin(16), lin(16), lin(16) }, .wo_b = lin(8), .experts = ex }};
     var w: weights.Weights = .{ .gpa = std.testing.allocator, .head = lin(16), .layers = &layers };

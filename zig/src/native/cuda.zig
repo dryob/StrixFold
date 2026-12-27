@@ -157,10 +157,12 @@ const Host = struct {
     lone: ?LoneRun = null, // the family's driver for a lone drafted stream, called with `family`
     cache: ?api.prompt_cache.Store = null, // kept prompt states, when the family keeps them
     snap_vt: api.prompt_cache.Snapshots.VTable = undefined,
+    corpus: ?lanes.Corpus = null, // earlier requests' outputs for the copy drafter (TENSORFOLD_COPY_CORPUS)
 
     fn close(p: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(p));
         h.host.stop();
+        if (h.corpus) |*cp| cp.deinit();
         h.core.deinit();
         h.cfg.deinit(h.gpa);
         if (h.gpu) |g| g.ctx.makeCurrent() catch {};
@@ -192,6 +194,13 @@ const Host = struct {
         h.core = lanes.Engine.init(h.gpa, &h.cfg, h.backend(), h.clock.clock());
         errdefer h.core.deinit();
         h.host = api.LaneHost.init(h.gpa, io, &h.core, info);
+        // the copy drafter's cross-request corpus: the last TENSORFOLD_COPY_CORPUS generated tokens (unset, empty or 0:
+        // off, the default; 1048576: ~40 MB with its index). Drafts only: the target still decides every token
+        const corpus_tokens = (envNumber(getenv("TENSORFOLD_COPY_CORPUS")) catch null) orelse 0;
+        if (corpus_tokens > 0) {
+            h.corpus = lanes.Corpus.init(h.gpa, corpus_tokens);
+            h.host.corpus = &h.corpus.?;
+        }
         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
         h.host.explain = explain;
         if (h.cache) |*store| h.host.cache = store;
@@ -448,6 +457,7 @@ test "a cancel during a long prompt stops it, and the next request's reply is un
     try h.serve(std.testing.io, .{ .exact_width = 8, .mtp = true, .speculate = true, .drafts = 7, .hidden_rows = true }, 8, .{ .lanes = 2 }, null);
     defer {
         h.host.stop();
+        if (h.corpus) |*cp| cp.deinit();
         h.core.deinit();
         h.cfg.deinit(gpa);
     }

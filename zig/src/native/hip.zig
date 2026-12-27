@@ -158,10 +158,12 @@ const Host = struct {
     reply_rows: u32 = 0, // the row step at which the family keeps states inside replies (0: prompt states only)
     reply_grid: u32 = 0, // the step of those it keeps past the newest two (LaneHost.reply_grid)
     snap_vt: api.prompt_cache.Snapshots.VTable = undefined,
+    corpus: ?lanes.Corpus = null, // earlier requests' outputs for the copy drafter (TENSORFOLD_COPY_CORPUS)
 
     fn close(p: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(p));
         h.host.stop();
+        if (h.corpus) |*cp| cp.deinit();
         h.core.deinit();
         h.cfg.deinit(h.gpa);
         if (h.gpu) |g| g.ctx.makeCurrent() catch {};
@@ -186,35 +188,60 @@ const Host = struct {
     }
 
     /// The round loop and the lane host over the family's backend, its thread started.
-    fn serve(h: *Host, io: std.Io, facts: lanes.Model, rows: u32, info: api.Info, explain: ?api.Explain, failed: ?*const fn () bool, disk: ?*const fn (out: *api.DiskCounts) bool) !void {
+    fn serve(h: *Host, io: std.Io, facts: lanes.Model, rows: u32, info: api.Info, explain: ?api.Explain, failed: ?*const fn () bool, disk: ?*const fn (out: *api.DiskCounts) bool, disk_resume: ?api.LaneHost.DiskResume) !void {
         h.cfg = try lanes.Config.init(h.gpa, facts, rows, rows - 1);
         errdefer h.cfg.deinit(h.gpa);
         // TF_LANES_FROZEN_TIMING=1: widths from the tables only, never from measured round times (repeatable runs)
         if (getenv("TF_LANES_FROZEN_TIMING")) |v| h.cfg.frozen_timing = !std.mem.eql(u8, v, "0");
+        // TF_LANES_COPY_NO_HEAD=1: no head pass before a copy window (0 drafts, not 1; drafts only, the same text)
+        if (getenv("TF_LANES_COPY_NO_HEAD")) |v| h.cfg.copy_no_head = v.len > 0 and !std.mem.eql(u8, v, "0");
         if (getenv("TF_DS_DRAFT_BYPASS_AT")) |v| try h.cfg.setDraftBypassAt(try std.fmt.parseInt(u32, v, 10));
         h.clock = .{ .io = io };
         h.core = lanes.Engine.init(h.gpa, &h.cfg, h.backend(), h.clock.clock());
         errdefer h.core.deinit();
         // TF_FILL_SLICE_MS=N: a prompt pass reads N ms of chunks between the decoding streams' rounds (0: whole passes)
         var served = info;
+        served.prompt_batch = h.vtable.prefill_pair != null;
         if (getenv("TF_FILL_SLICE_MS")) |v| served.fill_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         // TF_FILL_CUT_IN=T: between such a pass's slices a waiting prompt of at most T tokens reads whole (0: none)
         if (getenv("TF_FILL_CUT_IN")) |v| served.fill_cut_in = try std.fmt.parseInt(u32, v, 10);
         // TF_FILL_ROUNDS=N: the other streams decode N rounds between two slices of a prompt pass (1: a round a slice)
         if (getenv("TF_FILL_ROUNDS")) |v| served.fill_rounds = try std.fmt.parseInt(u32, v, 10);
-        // TF_FILL_ROUNDS_AUTO=1: at least one round a decoding stream between two slices (up to 8)
-        if (getenv("TF_FILL_ROUNDS_AUTO")) |v| served.fill_rounds_auto = !std.mem.eql(u8, v, "0");
-        // TF_FILL_ROUNDS_STREAM=N: with auto, N rounds a decoding stream between two slices (up to 8)
-        if (getenv("TF_FILL_ROUNDS_STREAM")) |v| served.fill_rounds_stream = std.fmt.parseInt(u32, v, 10) catch served.fill_rounds_stream;
+        // The HTTP host is rank 0; the follower does not read these scheduling settings.
+        if (getenv("TF_CUTIN_GROUP_MAX")) |v| if (v.len != 0) {
+            served.cutin_group_max = @max(1, try std.fmt.parseInt(u32, v, 10));
+        };
+        if (std.mem.eql(u8, getenv("TF_FILL_ROUNDS_AUTO") orelse "", "1")) {
+            served.fill_rounds_auto = true;
+            served.fill_rounds_stream = 3;
+            if (getenv("TF_FILL_ROUNDS_STREAM")) |v| if (v.len != 0) {
+                const n = try std.fmt.parseInt(u32, v, 10);
+                if (n < 1 or n > 8) return error.InvalidFillRoundsStream;
+                served.fill_rounds_stream = n;
+            };
+        }
         // TF_DS_TOWER_SLICE_MS=N: while streams decode, the tower runs N ms between their rounds (empty, 0: free)
         if (getenv("TF_DS_TOWER_SLICE_MS")) |v| if (v.len > 0) {
             served.tower_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         };
         h.host = api.LaneHost.init(h.gpa, io, &h.core, served);
+        h.host.copy_proposer_fixes = if (getenv("TF_DS_COPY_PROPOSER_FIXES")) |v| std.mem.eql(u8, v, "1") else false;
+        // the copy drafter's cross-request corpus: the last TENSORFOLD_COPY_CORPUS generated tokens (unset, empty or 0:
+        // off, the default; 1048576: ~40 MB with its index). Drafts only: the target still decides every token
+        const corpus_tokens = (envNumber(getenv("TENSORFOLD_COPY_CORPUS")) catch return error.InvalidCopyCorpus) orelse 0;
+        if (corpus_tokens > 0) {
+            h.corpus = if (h.host.copy_proposer_fixes) lanes.Corpus.initRanked(h.gpa, corpus_tokens) else lanes.Corpus.init(h.gpa, corpus_tokens);
+            h.host.corpus = &h.corpus.?;
+        }
+        errdefer if (h.corpus) |*cp| {
+            cp.deinit();
+            h.corpus = null;
+        };
         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
         h.host.explain = explain;
         h.host.failed = failed;
         h.host.disk = disk;
+        h.host.disk_resume = disk_resume;
         if (h.cache) |*store| h.host.cache = store;
         h.host.cache_images = h.cache != null and h.cache_images;
         h.host.reply_rows = if (h.cache != null) h.reply_rows else 0;
@@ -243,6 +270,12 @@ const Host = struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, budget_ns: u64) anyerror!bool {
                     const x = bind(p);
                     return x.inner.vtable.prefill_slice.?(x.inner.ptr, s, budget_ns);
+                }
+            }.f else null,
+            .prefill_pair = if (v.prefill_pair != null) struct {
+                fn f(p: *anyopaque, a: *lanes.Stream, b: *lanes.Stream) anyerror!bool {
+                    const x = bind(p);
+                    return x.inner.vtable.prefill_pair.?(x.inner.ptr, a, b);
                 }
             }.f else null,
             .first = struct {
@@ -303,6 +336,12 @@ const Host = struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, out: []lanes.backend.Alternative) anyerror!usize {
                     const x = bind(p);
                     return x.inner.vtable.alternatives.?(x.inner.ptr, s, out);
+                }
+            }.f else null,
+            .no_drafts = if (v.no_drafts != null) struct {
+                fn f(p: *anyopaque) bool {
+                    const x = bind(p);
+                    return x.inner.vtable.no_drafts.?(x.inner.ptr);
                 }
             }.f else null,
             .release = struct {
@@ -417,7 +456,9 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     const structures = if (@hasField(@TypeOf(loaded), "structures")) loaded.structures else false;
     // the window the family can actually hold (a request's extent is rounded up past its tokens), else --context
     const served_window: i64 = if (@hasField(@TypeOf(loaded), "context_window")) (if (loaded.context_window) |w| @intCast(w) else window) else window;
-    try h.serve(io, loaded.facts, loaded.rows, .{ .lanes = streams, .context_window = @intCast(served_window), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .structures = structures, .top_k_max = if (@hasDecl(F, "top_k_max")) F.top_k_max else 0, .needs_top_k = @hasDecl(F, "needs_top_k") and F.needs_top_k }, .{ .ctx = loaded.ctx, .text = F.explain }, if (@hasDecl(F, "failed")) &F.failed else null, if (@hasDecl(F, "diskCounts")) &familyDisk(F).read else null);
+    const disk_resume: ?api.LaneHost.DiskResume = if (@hasDecl(F, "diskResume")) .{ .ctx = loaded.ctx, .peek = &F.diskResume } else null;
+    const base_model = if (@hasField(@TypeOf(loaded), "base_model")) loaded.base_model else null;
+    try h.serve(io, loaded.facts, loaded.rows, .{ .base_model = base_model, .ou_accel = if (@hasField(@TypeOf(loaded), "ou_accel")) loaded.ou_accel else false, .lanes = streams, .context_window = @intCast(served_window), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .structures = structures, .top_k_max = if (@hasDecl(F, "top_k_max")) F.top_k_max else 0, .needs_top_k = @hasDecl(F, "needs_top_k") and F.needs_top_k }, .{ .ctx = loaded.ctx, .text = F.explain }, if (@hasDecl(F, "failed")) &F.failed else null, if (@hasDecl(F, "diskCounts")) &familyDisk(F).read else null, disk_resume);
     opened = true;
     // raw_exit: the OpenMP runtime hipBLAS brought stays loaded after the close, and its fini faults in libc exit()
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h, .raw_exit = true };

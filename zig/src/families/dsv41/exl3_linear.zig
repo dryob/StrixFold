@@ -5,6 +5,7 @@ const std = @import("std");
 const gpu = @import("gpu");
 const weights = @import("weights.zig");
 const elf = @import("elf.zig");
+const dense_verify = @import("dense_verify.zig");
 
 /// The layers one launch takes (linear_grouped.cu GMAX).
 pub const gmax = 8;
@@ -177,6 +178,14 @@ pub fn rotMany(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: us
 /// The glinear launches of a group (Exl3Group.rotated, with each call's folds): each (bits, codebook, warps) set in
 /// first-seen order, its split layers' partials in z (fp32, SK * M * N floats each, in order).
 pub fn glinear(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: usize, z: u64, pdl: bool, discard: bool) !void {
+    return glinearImpl(k, stream, calls, m, z, pdl, discard, null);
+}
+
+pub fn glinearVerify(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: usize, z: u64, plugin: ?*dense_verify.Plugin) !void {
+    return glinearImpl(k, stream, calls, m, z, true, true, plugin);
+}
+
+fn glinearImpl(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: usize, z: u64, pdl: bool, discard: bool, plugin: ?*dense_verify.Plugin) !void {
     var done: [gmax]bool = @splat(false);
     for (calls, 0..) |first, i| {
         if (done[i]) continue;
@@ -218,8 +227,27 @@ pub fn glinear(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: us
         var args: gpu.Args = .{};
         args.add(a);
         const smem: u32 = @intCast(pf.wk * @min(m, 8) * 128 * 4);
-        try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = pf.wk * 32 }, .shared = smem, .pdl = pdl and gpu.features.pdl }, stream, &args);
+        const cfg: gpu.Config = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = pf.wk * 32 }, .shared = smem, .pdl = pdl and gpu.features.pdl };
+        if (gpu.backend == .hip) if (plugin) |p| {
+            if (p.select(stream, first.layer.k2, pf.wk, m)) |selected| {
+                if (supportsDenseVerify(&a, pf.wk)) {
+                    try p.submit(selected, cfg, stream, &args, m);
+                    continue;
+                }
+            }
+        };
+        try gpu.launch.launch(f, cfg, stream, &args);
     }
+}
+
+// The v1 pipeline consumes whole K tiles from each native (split, wave) range.
+// Admit or reject the whole already-packed group; never break it into extra launches.
+fn supportsDenseVerify(a: *const GArgs, wk: u32) bool {
+    for (a.l[0..@intCast(a.n)]) |l| {
+        const span = 16 * @as(i64, l.SK) * wk;
+        if (l.N < 128 or @rem(l.N, 128) != 0 or l.K < 8 * span or @rem(l.K, span) != 0) return false;
+    }
+    return true;
 }
 
 /// Floats of Z a group needs at m rows (every split layer's SK * M * N).

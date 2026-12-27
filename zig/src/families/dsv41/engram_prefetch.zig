@@ -3,6 +3,8 @@ const std = @import("std");
 const Config = @import("config.zig").Config;
 const coll = @import("coll.zig");
 
+const NextLen = *const fn (start: usize, len: usize, replay: usize) usize;
+
 pub const ring_slots: usize = 3;
 
 pub const ReadFn = *const fn (ctx: *anyopaque, c: *const Config, seq: []const i32, start: usize, n: usize, layer_idx: usize, out: []u16) anyerror!void;
@@ -31,6 +33,8 @@ pub const Ring = struct {
     err: ?anyerror = null,
     seq: []const i32 = &.{},
     chunk_step: usize = 0,
+    replay: usize = 0,
+    next_len: ?NextLen,
     next_start: usize = 0,
     ctx: ?*anyopaque = null,
     cfg: ?*const Config = null,
@@ -38,7 +42,7 @@ pub const Ring = struct {
     trace_io: bool = false,
     rank: u32 = 0,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, cap: usize, row_u16: usize, n_layers: usize, trace_io: bool, rank: u32) !*Ring {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, cap: usize, row_u16: usize, n_layers: usize, trace_io: bool, rank: u32, next_len: ?NextLen) !*Ring {
         const r = try gpa.create(Ring);
         errdefer gpa.destroy(r);
         r.* = .{
@@ -48,6 +52,7 @@ pub const Ring = struct {
             .row_u16 = row_u16,
             .n_layers = @min(2, n_layers),
             .trace_io = trace_io,
+            .next_len = next_len,
             .rank = rank,
         };
         var allocated: usize = 0;
@@ -104,7 +109,7 @@ pub const Ring = struct {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         for (r.slots) |sl| if (sl.active and sl.start == start and sl.n == n) return true;
-        return start >= r.next_start and n <= r.cap and (start - r.next_start) % r.chunk_step == 0 and n == @min(r.chunk_step, r.seq.len - start);
+        return false;
     }
 
     /// Deterministic check for preRead: true when [start, start + n) is covered by the ring's planned chunks.
@@ -114,7 +119,7 @@ pub const Ring = struct {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         for (r.slots) |sl| if (sl.active and sl.start == start and sl.n == n) return true;
-        return start >= r.next_start and (start - r.next_start) % r.chunk_step == 0 and n == @min(r.chunk_step, r.seq.len - start);
+        return false;
     }
 
     /// True if any currently active slot in the ring covers the sub-chunk [sub_start, sub_start + sub_n).
@@ -141,19 +146,20 @@ pub const Ring = struct {
     }
 
     /// Start (or continue) continuous prefetching for `full_seq` in chunks of `chunk_step` starting at `start`.
-    pub fn ensureStarted(r: *Ring, ctx: *anyopaque, cfg: *const Config, read_fn: ReadFn, full_seq: []const i32, start: usize, n: usize) !void {
+    pub fn ensureStarted(r: *Ring, ctx: *anyopaque, cfg: *const Config, read_fn: ReadFn, full_seq: []const i32, start: usize, n: usize, replay: usize) !void {
         if (r.n_layers == 0 or n == 0 or n > r.cap or start + n > full_seq.len) return error.BadPrefetch;
-        if (r.matches(full_seq, start, n)) return;
+        if (replay == r.replay and r.matches(full_seq, start, n)) return;
         r.stop();
         r.ctx = ctx;
         r.cfg = cfg;
         r.read_fn = read_fn;
         r.seq = full_seq;
         r.chunk_step = n;
+        r.replay = replay;
         r.next_start = start;
         r.stop_req = false;
         r.err = null;
-        r.assignFreeSlotsLocked();
+        r.assignFreeSlotsLocked(n);
         r.thread = try std.Thread.spawn(.{}, workerLoop, .{r});
     }
 
@@ -175,7 +181,7 @@ pub const Ring = struct {
                     }
                     break;
                 }
-            }
+            } else return error.BadPrefetch;
             if (r.stop_req) return error.Aborted;
             r.cond.waitUncancelable(r.io, &r.mutex);
         }
@@ -196,7 +202,7 @@ pub const Ring = struct {
                     sl.active = false;
                     sl.ready = .{ false, false };
                     sl.consumed = .{ false, false };
-                    r.assignFreeSlotsLocked();
+                    r.assignFreeSlotsLocked(null);
                     r.cond.broadcast(r.io);
                 }
                 return;
@@ -204,7 +210,9 @@ pub const Ring = struct {
         }
     }
 
-    fn assignFreeSlotsLocked(r: *Ring) void {
+    fn assignFreeSlotsLocked(r: *Ring, current: ?usize) void {
+        // The leader can shorten the current chunk at a reuse checkpoint.
+        var first = current;
         while (r.next_start < r.seq.len) {
             var free_idx: ?usize = null;
             for (r.slots, 0..) |sl, i| if (!sl.active) {
@@ -212,7 +220,8 @@ pub const Ring = struct {
                 break;
             };
             const idx = free_idx orelse break;
-            const nn = @min(r.chunk_step, r.seq.len - r.next_start);
+            const nn = first orelse if (r.next_len) |next| next(r.next_start, r.seq.len, r.replay) else @min(r.chunk_step, r.seq.len - r.next_start);
+            first = null;
             r.slots[idx].start = r.next_start;
             r.slots[idx].n = nn;
             r.slots[idx].active = true;
@@ -225,7 +234,7 @@ pub const Ring = struct {
     fn workerLoop(r: *Ring) void {
         while (true) {
             r.mutex.lockUncancelable(r.io);
-            r.assignFreeSlotsLocked();
+            r.assignFreeSlotsLocked(null);
             var pick_slot: ?usize = null;
             var pick_layer: usize = 0;
             while (!r.stop_req and r.err == null) {
@@ -247,7 +256,7 @@ pub const Ring = struct {
                 }
                 if (pick_slot != null) break;
                 r.cond.waitUncancelable(r.io, &r.mutex);
-                r.assignFreeSlotsLocked();
+                r.assignFreeSlotsLocked(null);
             }
             if (r.stop_req or r.err != null) {
                 r.mutex.unlock(r.io);
@@ -284,7 +293,7 @@ test "engram prefetch ring advances continuously across 5 chunks and stops clean
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const ring = try Ring.init(std.testing.allocator, io, 4, 2, 2, false, 0);
+    const ring = try Ring.init(std.testing.allocator, io, 4, 2, 2, false, 0, null);
     defer ring.deinit();
     const Ctx = struct {
         reads: std.atomic.Value(usize) = .init(0),
@@ -301,7 +310,7 @@ test "engram prefetch ring advances continuously across 5 chunks and stops clean
     var cfg: Config = undefined;
     var seq: [18]i32 = undefined;
     for (&seq, 0..) |*v, i| v.* = @intCast(i + 1);
-    try ring.ensureStarted(&ctx, &cfg, Ctx.read, &seq, 0, 4);
+    try ring.ensureStarted(&ctx, &cfg, Ctx.read, &seq, 0, 4, seq.len);
     var pos: usize = 0;
     while (pos < seq.len) {
         const n = @min(4, seq.len - pos);

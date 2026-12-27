@@ -39,6 +39,7 @@ const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
+const loop_mod = @import("loop.zig");
 
 /// The four-node 2D split (prompt2d.zig) and the verbs RDMA ring (rdma.zig) exist in CUDA builds only
 /// (gpu.features): on HIP their types are empty and two2d() is null at compile time, so none of their code is built.
@@ -59,6 +60,13 @@ const pruned_rows: usize = 512;
 
 /// model.py's RING_EXTRA: window ring slots beyond the window (a verify window never clobbers a key it reads).
 pub const ring_extra = 16;
+/// A pair contains two fresh text sequences, each at most this many rows.
+pub const batch_max_rows = 8;
+
+pub fn envBatch() bool {
+    const v = std.c.getenv("TF_DS_PROMPT_BATCH") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
 /// model.py's RAW: per-position compressor inputs kept (a ratio-2 group's earlier row for the next chunk).
 pub const raw_rows = 64;
 
@@ -134,6 +142,27 @@ pub const Arena = struct {
 /// A RoPE kind's tables on the device: cos, sin fp32 [rows, rope_dim / 2] (ops.RopeTables' rows).
 pub const Rope = struct { cos: u64, sin: u64 };
 
+/// A temporary slot image in Model.snapCopy order. Both ZIP halves update
+/// the same image in compute-stream order, never the collective stream.
+pub const KeepCut = struct {
+    at: usize = 0,
+    buf: u64 = 0,
+    raw: [64]u64 = @splat(0),
+
+    /// A circular store needs at most the last `rows` writes before the cut.
+    pub fn capture(cut: *const KeepCut, e: *const Engine, start: usize, n: usize, src: u64, dst: u64, rows: usize, stride: usize) !void {
+        const end = @min(cut.at, start + n);
+        if (end <= start) return;
+        const count = @min(rows, end - start);
+        const first = end - count;
+        const offset = first % rows;
+        const leading = @min(count, rows - offset);
+        const from = src + (first - start) * stride;
+        try gpu.copyD2DAsync(e.d, e.s.handle, dst + offset * stride, from, leading * stride);
+        if (count > leading) try gpu.copyD2DAsync(e.d, e.s.handle, dst, from + leading * stride, (count - leading) * stride);
+    }
+};
+
 /// What a chunk's steps run on: one rank's weights, kernels, stream and gather.
 pub const Engine = struct {
     d: *const gpu.Driver,
@@ -143,25 +172,59 @@ pub const Engine = struct {
     comm: *const coll.Coll, // the TP collectives: NCCL on CUDA, the host-staged transport on HIP (coll.zig)
     pf: *const exl3_prefill.Kernels,
     lin: *const exl3_linear.Kernels,
+    dense_verify: ?*@import("dense_verify.zig").Plugin = null,
     ex: *const exl3_experts.Kernels,
+    decode_sweep: ?*@import("decode_sweep.zig").Plugin = null, // target round only
     ops: *const ops.Ops,
     exact: *const exact.Exact,
     c: *const Config,
     w: *const weights.Weights,
+    base_view: bool = false,
+
     world: usize,
     plain: Rope,
     compressed: Rope,
+    cuts: [2]KeepCut = .{ .{}, .{} },
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     two: ?*const Two = null, // a node of the four-node 2D split (prompt2d.zig, CUDA only); `world` stays TP2's
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
+    loop: ?*loop_mod.State = null, // loaded recurrence and LoRA state; null is stock
     staging: ?*gpu.Staging = null, // host bytes to the device (upload); required on HIP, where pageable copies are not staged
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
     index_rows: index_rows.Mode = .off,
     index_min_keys: usize = index_rows.default_min_keys,
     moe_atomic: bool = false, // opt-in (TF_DS_PREFILL_MOE_ATOMIC=1, default off): fused fp32 atomicAdd in down_atomic (skips combine); not run-to-run deterministic
+    r9: ?*const @import("r9700.zig").R9700 = null, // rank 0 with TF_DS_R9700=shared: the shared expert's offload
+    round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: round.zig engramByRows
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
+
+    /// TF_DS_EMBED_LINK=1 (weights.embed_link): the rows' buffers (model.zig takes them); null: every rank its own table.
+    embed_link: ?EmbedLink = null,
+
+    /// recv [world, cap, D] bf16: an all-gather's blocks, rank 0's the rows; iota int64 [cap] = 0, 1, ..
+    pub const EmbedLink = struct { recv: u64, iota: u64, cap: usize };
+
+    /// embed_init of `rows` rows: h [rows, hc, D] = the ids' embedding rows in every stream, pre = (1, 0, 0, 0).
+    /// With the embed link rank 0 also copies the rows out of its table (glue.gather_rows: bytes) into its block of
+    /// an all-gather at `site`, and the other rank runs the same embed_init on those rows (ids 0 .. rows - 1) instead
+    /// of a table of its own: the same bytes in h. Every rank issues the gather, so the setting is every rank's.
+    pub fn sharedOffload(e: *const Engine) bool {
+        return !e.base_view and @import("r9700.zig").active();
+    }
+
+    pub fn embed(e: *const Engine, ids: u64, h: u64, pre: u64, rows: usize, invalid: u64, site: coll.Site) !void {
+        const d = e.c.hidden;
+        const l = e.embed_link orelse return tri_basic.embedInit(e.t, e.w.embed, ids, h, pre, rows, d, e.c.hc);
+        if (rows > l.cap) return error.EmbedLinkRows;
+        const bytes = rows * d * 2;
+        const own = l.recv + @as(u64, e.comm.rank) * bytes;
+        if (e.comm.rank == 0) try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, ids, own, d * 2, rows, invalid);
+        try e.comm.allGather(site, own, l.recv, rows * d, .bf16, e.s);
+        if (e.comm.rank == 0) return tri_basic.embedInit(e.t, e.w.embed, ids, h, pre, rows, d, e.c.hc);
+        try tri_basic.embedInit(e.t, l.recv, l.iota, h, pre, rows, d, e.c.hc);
+    }
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank, at `site`: the RDMA ring when the
     /// engine has one and the slice fits a slot (whole float4s), else the Coll. The same bytes either way.
@@ -326,6 +389,7 @@ pub const Chunk = struct {
     head_x: u64 = 0, // bf16 [1, D]: collapse_norm of the last row
     head_l: u64 = 0, // fp32 [1, this rank's vocabulary columns]: its logits
     head_g: u64 = 0, // fp32 [world, 1, columns]: their gather (the prompt's logits, rank after rank)
+    head_b: u64 = 0, // the first prompt's gathered logits in a pair (head_g holds the second)
     pending: bool = false, // gm holds a MoE gather whose post is not in h yet
     // the last moe()'s router input (what tri_norm.route read): fp32 chunk sums [n, route_kc, E] (rowmm_gate, a
     // decode-sized chunk), else fp32 logits [n, E] (route_kc 0: hipBLAS / cuBLAS, or rowmm2's fallback)
@@ -356,6 +420,10 @@ pub const Chunk = struct {
         len: usize = 0,
         ring_rows: usize = 0,
     };
+
+    pub fn syncUploadKeys(ch: *Chunk, seg: *const Chunk) void {
+        inline for (.{ "cache_vis", "cache_wlo", "cache_rslot", "cache_ring_gather", "cache_ring_scatter", "cache_raw", "cache_groups" }) |key| @field(ch, key) = @field(seg, key);
+    }
 
     /// Every buffer for `cap` rows from `a`, the compressed layers' for chunks ending by position `tokens`; the scratch
     /// the served build zeros (or fills with -1) is set the same.
@@ -390,7 +458,12 @@ pub const Chunk = struct {
         const hd = c.head_dim;
         const groups = l0.groups;
         const o_lora = l0.wo_a[0].n;
-        const ex = l0.experts;
+        var ex = l0.experts;
+        // Size shared scratch for the widest table, including a dual load's borrowed stock entry.
+        for (e.w.layers) |lay| {
+            const hidden_shared = lay.shared != null and !lay.shared_fused and lay.experts.shared_down[0] != 0;
+            ex.count = @max(ex.count, lay.experts.count + @intFromBool(hidden_shared));
+        }
         const sl = e.slots();
         // On HIP TP2, Engine.sendOf writes into the gather's own rank block, so pa/pm/head_l are unused there.
         const in_place_hip = gpu.backend == .hip and two2d(e) == null;
@@ -838,9 +911,19 @@ fn denseRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x:
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
 /// the glinear launches alone, each call's counters and folds as given.
 pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
+    try prepareGroupedRotated(ch, m, calls);
+    try exl3_linear.glinear(e.lin, e.s, calls, m, ch.gz, true, true);
+}
+
+/// Same producer and scratch as groupedRotated, selected only by the target round.
+pub fn groupedRotatedVerify(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
+    try prepareGroupedRotated(ch, m, calls);
+    try exl3_linear.glinearVerify(e.lin, e.s, calls, m, ch.gz, e.dense_verify);
+}
+
+fn prepareGroupedRotated(ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
     if (m == 0 or m > 128 or calls.len > exl3_linear.gmax) return error.NotADecodeWindow;
     for (calls) |*c| c.counters = try counterOf(ch, c.layer);
-    try exl3_linear.glinear(e.lin, e.s, calls, m, ch.gz, true, true);
 }
 
 /// The pool's compressed-attention caches (model.py PoolCache: comp, index_k, comp_raw), by kv-source layer: the
@@ -944,7 +1027,36 @@ pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_
     try upload(e, ch.ids, ids.ptr, n * 8);
     ch.pos = ch.pos0;
     try upload(e, ch.pos, host_pos.ptr, n * 8);
-    try tri_basic.embedInit(e.t, e.w.embed, ch.ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
+    try e.embed(ch.ids, ch.h, ch.pre, n, ch.invalid, .at(.prompt_embed, 0));
+}
+
+/// Embed [A, B] together. Segment kernels both start at zero and share the same aligned position table.
+pub fn beginMerged(e: *const Engine, ch: *Chunk, ids: []const i64, n: usize, host_pos: []i64) !void {
+    ch.n = 2 * n;
+    ch.start = 0;
+    ch.pending = false;
+    for (host_pos[0..n], 0..) |*p, i| p.* = @intCast(i);
+    try upload(e, ch.ids, ids.ptr, ids.len * 8);
+    ch.pos = ch.pos0;
+    try upload(e, ch.pos, host_pos.ptr, n * 8);
+    try e.embed(ch.ids, ch.h, ch.pre, ch.n, ch.invalid, .at(.prompt_embed, 0));
+}
+
+/// View a segment of the mixed input; only the selection and candidate mask survive into later attention layers.
+/// Other scratch (including the aligned positional uploads) can be reused on this one FIFO stream.
+pub fn placeSegment(e: *const Engine, ch: *const Chunk, seg: *Chunk, i: usize) void {
+    const r = i * seg.n;
+    seg.x = ch.x + r * e.c.hidden * 2;
+    seg.cidx = ch.cidx + r * e.c.index_topk * 8;
+    seg.pool = if (ch.pool != 0) ch.pool + r * ch.pool_ms else 0;
+}
+
+/// A segment's collective lays out [rank, n, D]. The shared HC mixes need [rank, 2n, D].
+pub fn placeGather(e: *const Engine, n: usize, i: usize, src: u64, dst: u64) !void {
+    const bytes = n * e.c.hidden * 4;
+    for (0..e.world) |q| {
+        try gpu.copyD2DAsync(e.d, e.s.handle, dst + (2 * q + i) * bytes, src + q * bytes, bytes);
+    }
 }
 
 /// merge_image_embeddings on the chunk: each span row's embedding (in every one of the hc streams) replaced by its
@@ -1037,6 +1149,17 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), e.c.hidden, ch.attnOut(e), e.c.hidden, e.c.hidden, ch.n, false);
 }
 
+pub fn attentionLoop(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, lora_on: bool) !void {
+    const lp = layerAdapter(e, li, lora_on);
+    try attentionImpl(e, ch, cs, sh, li, ring, floor, kv_done, null, lp, replay_floor or e.loop != null);
+    const lay = e.w.layers[li];
+    if (lp) |l| try l.applyWoALora(e, li, ch.o, ch.u, ch.n);
+    if (two2d(e)) |t| return t.woB(e, ch, lay);
+    try attentionOutputRange(e, ch, li, 0, ch.n);
+    if (lp) |l| try l.applyWoBLora(e, li, ch.u, ch.attnOut(e), ch.n);
+    if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), e.c.hidden, ch.attnOut(e), e.c.hidden, e.c.hidden, ch.n, false);
+}
+
 pub fn attentionOutputRange(e: *const Engine, ch: *Chunk, li: usize, first: usize, rows: usize) !void {
     const lay = e.w.layers[li];
     const uw = lay.groups * lay.wo_a[0].n;
@@ -1120,6 +1243,10 @@ pub fn attentionPrepare(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Sh
 /// ZIP's preceding gather may overlap the query projections and local index scoring. It is drained only before
 /// exchanging indices; the next attention ticket must not have been reserved yet.
 pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, previous: ?*?coll.Coll.Pending) !void {
+    return attentionImpl(e, ch, cs, sh, li, ring, floor, kv_done, previous, null, replay_floor);
+}
+
+fn attentionImpl(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, previous: ?*?coll.Coll.Pending, lp: ?*const loop_mod.State, respect_floor: bool) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1131,10 +1258,10 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
     const rope = if (lay.ratio != 0) e.compressed else e.plain;
     const ring_rows = c.window + ring_extra;
     // ring mode (a chunk of RING_EXTRA rows or fewer): the rows' keys into the ring first, the attention reads the ring.
-    // With replay_floor, not when the window reaches below `floor` (the replay's cut: below it the ring holds the slot's
+    // With respect_floor, not when the window reaches below `floor` (the replay's cut: below it the ring holds the slot's
     // previous request's keys): such a chunk reads by the gather path from the floor, as one large chunk's rows would
     const below = floor > start -| (c.window - 1);
-    const ring_mode = n <= ring_extra and !(replay_floor and below);
+    const ring_mode = n <= ring_extra and !(respect_floor and below);
     const one_split = !ring_mode and n <= tri.decode_rows;
     const split_plan = try indexRowPlan(e, ch, li);
     var idx_pend: ?coll.Coll.Pending = null;
@@ -1151,6 +1278,8 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
         } else {
             try mm(e, ch, lay.wq_a, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n);
         }
+        if (lp != null) try mm(e, ch, lay.wkv, ch.x, c.hidden, ch.y, .bf16, hd);
+        if (lp) |l| try l.applyWqAWkvLora(e, li, ch.x, ch.qa, ch.y, n);
         try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
         const r: usize = lay.ratio;
         if (lay.comp_wkv != null and !kv_done) try kvSourceUpdate(e, ch, cs, sh, li, batch_comp);
@@ -1164,8 +1293,9 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
         n_idx = split_kk;
         // Now run wkv + wq_b + ropeHeads(q) while prompt_index transfers asynchronously on the RDMA bulk QP.
-        try mm(e, ch, lay.wkv, ch.x, c.hidden, ch.y, .bf16, hd);
+        if (lp == null) try mm(e, ch, lay.wkv, ch.x, c.hidden, ch.y, .bf16, hd);
         try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
+        if (lp) |l| try l.applyWqBLora(e, li, ch.qr, ch.q, n);
         try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
     } else {
         // attn_in: wq_a and wkv (plus comp_wkv+comp_wgate on ratio-2 kv sources) batched past 128 rows
@@ -1176,6 +1306,7 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
         } else {
             try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
         }
+        if (lp) |l| try l.applyWqAWkvLora(e, li, ch.x, ch.qa, ch.y, n);
         try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
         if (n > 128 and lay.ratio != 0 and lay.idx_wq_b != null and (start + n) / lay.ratio > 0 and (start + n) / lay.ratio <= ch.max_comp) {
             const wqb = lay.idx_wq_b.?;
@@ -1184,6 +1315,7 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
         } else {
             try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
         }
+        if (lp) |l| try l.applyWqBLora(e, li, ch.qr, ch.q, n);
         try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
     }
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
@@ -1232,6 +1364,7 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
         }
     }
     try tri_attn.sparseAttn(e.t, .{
+        .prompt_fill = true,
         .q = ch.q,
         .out = ch.o,
         .rows = n,
@@ -1252,6 +1385,9 @@ pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, 
         .one_split = one_split,
     });
     try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+    if (li < c.layers / 2) for (&e.cuts) |*cut| {
+        if (cut.at > start) try cut.capture(e, start, n, kv, cut.buf + li * e.ringBytes(), ring_rows, hd * 2);
+    };
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
     const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
     if (keep > 0) {
@@ -1319,6 +1455,10 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
                 try mm(e, ch, lay.comp_wgate.?, ch.x, c.hidden, ch.scc, .fp32, hd);
             }
         }
+        for (&e.cuts) |*cut| if (cut.at > start) {
+            try cut.capture(e, start, n, ch.kvc, cut.raw[li], raw_rows, hd * 4);
+            try cut.capture(e, start, n, ch.scc, cut.raw[li] + raw_rows * hd * 4, raw_rows, hd * 4);
+        };
         // rk[pw] = kv[-keep:], rs[pw] = score[-keep:]: pw = positions start + n - keep .. % RAW
         const keep: usize = @min(n, raw_rows);
         try ensureRawIdxUploaded(e, ch, start + n - keep, keep);
@@ -1562,7 +1702,9 @@ fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
     const d = c.hidden;
     const sl = e.slots();
     // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
-    const shared_id = lay.experts.count - @intFromBool(lay.shared == null);
+    // (a fused block's table holds the shared expert too, as its last entry: the same id as a block without an edit;
+    // the prompt chunks still run it apart, below)
+    const shared_id = lay.experts.count - @intFromBool(lay.shared == null or lay.shared_fused);
     var kc: usize = 0;
     if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant gate (rowmm_gate's chunk sums) and its routing
@@ -1582,6 +1724,17 @@ fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
 }
 
 pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+    return moeLoop(e, ch, li, false);
+}
+
+fn layerAdapter(e: *const Engine, li: usize, lora_on: bool) ?*const loop_mod.State {
+    if (!lora_on) return null;
+    const lp = e.loop orelse return null;
+    return if (lp.hasLayerLora(li)) lp else null;
+}
+
+pub fn moeLoop(e: *const Engine, ch: *Chunk, li: usize, lora_on: bool) !void {
+    const lp = layerAdapter(e, li, lora_on);
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1605,15 +1758,24 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         xs.slots = sl - 1;
     }
     // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch
-    if (n < exl3_experts.exact_rows) {
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+    const win_path = n < exl3_experts.exact_rows;
+    const out = ch.moeOut(e);
+    const suppress_shared = lp != null and lay.shared == null;
+    if (win_path) {
+        if (suppress_shared) {
+            try e.ops.dropSlot(e.s, pick, wts, n, sl, c.top_k);
+            try exl3_experts.decodeWithSweepOpt(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, out, n, c.swiglu_limit, null, false);
+        } else try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, out, n, c.swiglu_limit);
     } else {
+        if (suppress_shared) try e.ops.zeroSlotWt(e.s, wts, n, sl, c.top_k);
         if (!e.moe_atomic or !try exl3_experts.promptAtomic(e.d, e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit)) {
             try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
         }
         if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
     }
-    if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+    if (lp) |l| {
+        try l.applySharedExpert(e, ch, lay, li, ch.x, out, n, false);
+    } else if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, out, false);
 }
 
 /// The unchanged full-chunk routing/GU/down path, exposing only the final independent-row combine.
@@ -1668,6 +1830,11 @@ pub const SharedBufs = struct { g: u64, u: u64, h: u64, y: u64 = 0 }; // y: an e
 /// gate and up through the EXL3 group (1..128 rows) or the prompt GEMM, the activation in fp32 then bf16 (swiglu), a
 /// dense down by the row-invariant GEMV in a window, else hipBLAS; an EXL3 down as gate / up, then its edit (edit.zig).
 pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x: u64, n: usize, b: SharedBufs, out: u64, window: bool) !void {
+    try sharedGateUp(e, ch, sh, x, n, b);
+    try sharedDown(e, ch, sh, n, b, out, window);
+}
+
+pub fn sharedGateUp(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x: u64, n: usize, b: SharedBufs) !void {
     const d = e.c.hidden;
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
@@ -1678,6 +1845,12 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
         try mm(e, ch, sh.w3, x, d, b.u, .fp32, iw);
     }
     try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
+}
+
+pub fn sharedDown(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, n: usize, b: SharedBufs, out: u64, window: bool) !void {
+    const d = e.c.hidden;
+    const iw: usize = sh.w1.n;
+    const dk = e.dk orelse return error.NoDenseKernels;
     if (sh.w2.dense == 0) {
         const ed = sh.edit orelse return error.SharedDownNotEdited;
         if (b.y == 0) return error.NoEditBuffer;
@@ -1734,16 +1907,10 @@ pub const EngramHost = struct {
     t_decode: u64 = 0,
     t_upload: u64 = 0,
     calls: u64 = 0,
-    // a prompt chunk's rows read ahead on a thread (engramReadAhead): Engram layer j's rows of the chunk at
-    // [ahead_start, ahead_start + ahead_n), ready when ahead_ready[j]
-    ahead_w: [2][]u8 = .{ &.{}, &.{} },
-    ahead_s: [2][]u8 = .{ &.{}, &.{} },
-    ahead_rows: [2][]u16 = .{ &.{}, &.{} },
-    ahead_flat: [2][]i64 = .{ &.{}, &.{} },
-    ahead_ready: [2]bool = .{ false, false },
-    ahead_start: usize = 0,
-    ahead_n: usize = 0,
-    ahead_err: ?anyerror = null,
+    sets: [2]AheadSet = .{ .{}, .{} },
+    cur: usize = 0,
+    planned: usize = 0,
+    early: bool = false,
     prefetch: ?*engram_prefetch.Ring = null, // optional 3-slot continuous background prefetch ring (WS4)
     trace_io: bool = false, // optional CPU intervals; does not synchronize the GPU or change ZIP
     // a profile's prompt Engram split (ns summed, the stream synchronized at each cut): the rows ready on the host,
@@ -1761,22 +1928,8 @@ pub const EngramHost = struct {
         const hi = (rank + 1) * cols / world;
         const k = hi - lo;
         const t = tables.layers.get(@intCast(c.engram_layers.slice()[0])) orelse return error.MissingEngramTable;
-        var aw: [2][]u8 = .{ &.{}, &.{} };
-        var as: [2][]u8 = .{ &.{}, &.{} };
-        var ar: [2][]u16 = .{ &.{}, &.{} };
-        var af: [2][]i64 = .{ &.{}, &.{} };
-        for (0..@min(2, c.engram_layers.slice().len)) |j| {
-            const tj = tables.layers.get(@intCast(c.engram_layers.slice()[j])) orelse return error.MissingEngramTable;
-            aw[j] = try gpa.alloc(u8, cap * k * tj.row_w);
-            as[j] = try gpa.alloc(u8, cap * k * tj.row_s);
-            ar[j] = try gpa.alloc(u16, cap * k * tj.row_w);
-            af[j] = try gpa.alloc(i64, cap * k);
-        }
         return .{
-            .ahead_w = aw,
-            .ahead_s = as,
-            .ahead_rows = ar,
-            .ahead_flat = af,
+            .sets = .{ try allocSet(gpa, c, hasher, tables, k, cap), .{} },
             .hasher = hasher,
             .tables = tables,
             .pool = pool,
@@ -1789,22 +1942,55 @@ pub const EngramHost = struct {
             .rows = try gpa.alloc(u16, cap * k * t.row_w),
         };
     }
+
+    fn allocSet(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, k: usize, cap: usize) !AheadSet {
+        var st: AheadSet = .{ .hashes = try gpa.alloc(i64, cap * hasher.layers * hasher.cols()) };
+        for (0..@min(2, c.engram_layers.slice().len)) |j| {
+            const tj = tables.layers.get(@intCast(c.engram_layers.slice()[j])) orelse return error.MissingEngramTable;
+            st.w[j] = try gpa.alloc(u8, cap * k * tj.row_w);
+            st.s[j] = try gpa.alloc(u8, cap * k * tj.row_s);
+            st.rows[j] = try gpa.alloc(u16, cap * k * tj.row_w);
+            st.flat[j] = try gpa.alloc(i64, cap * k);
+        }
+        return st;
+    }
+
+    /// TF_DS_ENGRAM_EARLY: the second read-ahead set (as init's first, for chunks of `cap` rows).
+    pub fn enableEarly(eh: *EngramHost, gpa: std.mem.Allocator, c: *const Config, cap: usize) !void {
+        eh.sets[1] = try allocSet(gpa, c, eh.hasher, eh.tables, eh.hi - eh.lo, cap);
+        eh.early = true;
+    }
+};
+
+/// One chunk's Engram rows read ahead (EngramHost.sets): the n-grams' hashes, and each of the first two Engram layers'
+/// row ids, FP8 rows, scales and decoded rows.
+pub const AheadSet = struct {
+    hashes: []i64 = &.{}, // [cap][layers][cols]
+    w: [2][]u8 = .{ &.{}, &.{} },
+    s: [2][]u8 = .{ &.{}, &.{} },
+    rows: [2][]u16 = .{ &.{}, &.{} },
+    flat: [2][]i64 = .{ &.{}, &.{} },
+    ready: [2]bool = .{ false, false },
+    start: usize = 0,
+    n: usize = 0,
+    err: ?anyerror = null,
 };
 
 /// A prompt chunk's Engram layer j rows ahead of its layer, on a thread of the caller's while the GPU runs the layers
-/// before it: the n-grams hashed (j 0: every layer's at once), the rows read and decoded into ahead_rows[j], exactly
-/// as engramApply would at the layer. Errors land in ahead_err.
-pub fn engramReadAhead(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) void {
-    engramAhead1(eh, c, seq, start, n, j) catch |err| {
-        eh.ahead_err = err;
+/// before it: the n-grams hashed (j 0: every layer's at once), the rows read and decoded into set si's rows[j], exactly
+/// as engramApply would at the layer. Errors land in the set's err.
+pub fn engramReadAhead(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, si: usize) void {
+    engramAhead1(eh, c, seq, start, n, j, si) catch |err| {
+        eh.sets[si].err = err;
     };
 }
 
-/// The next chunk's rows of both Engram layers (fillChunk starts it once this chunk's last Engram layer is applied).
-pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize) void {
+/// The next chunk's rows of both Engram layers into set si (fillChunk starts it once this chunk's last Engram layer is
+/// applied; with TF_DS_ENGRAM_EARLY once its first is, when the chunk has its own second layer's rows already).
+pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, si: usize) void {
     for (0..@min(2, c.engram_layers.slice().len)) |j| {
-        engramAhead1(eh, c, seq, start, n, j) catch |err| {
-            eh.ahead_err = err;
+        engramAhead1(eh, c, seq, start, n, j, si) catch |err| {
+            eh.sets[si].err = err;
             return;
         };
     }
@@ -1813,34 +1999,35 @@ pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, s
 /// Continuous prefetch ring callback: hashes, reads, and decodes Engram layer `j` into `out`.
 pub fn engramPrefetchRead(ctx: *anyopaque, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, out: []u16) anyerror!void {
     const eh: *EngramHost = @ptrCast(@alignCast(ctx));
-    try engramAheadInto(eh, c, seq, start, n, j, out);
+    try engramAheadInto(eh, c, seq, start, n, j, 0, out);
 }
 
-fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) !void {
-    try engramAheadInto(eh, c, seq, start, n, j, eh.ahead_rows[j]);
-    eh.ahead_ready[j] = true;
+fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, si: usize) !void {
+    try engramAheadInto(eh, c, seq, start, n, j, si, eh.sets[si].rows[j]);
+    eh.sets[si].ready[j] = true;
 }
 
-fn engramAheadInto(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, out: []u16) !void {
+fn engramAheadInto(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, si: usize, out: []u16) !void {
     const li = c.engram_layers.slice()[j];
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
     const cols = eh.hasher.cols();
     const k = eh.hi - eh.lo;
-    if (j == 0) eh.hasher.hashes(seq, start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
+    const st = &eh.sets[si];
+    if (j == 0) eh.hasher.hashes(seq, start, n, st.hashes[0 .. n * eh.hasher.layers * cols]);
     for (0..n) |r| {
-        for (0..k) |q| eh.ahead_flat[j][r * k + q] = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
+        for (0..k) |q| st.flat[j][r * k + q] = st.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
     }
     const m = n * k;
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
     if (eh.paio) |aio| {
-        try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
-        engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], out[0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+        try aioGather(aio, t, st.flat[j][0..m], st.w[j][0 .. m * t.row_w], st.s[j][0 .. m * t.row_s]);
+        engram.decodeRows(st.w[j][0 .. m * t.row_w], st.s[j][0 .. m * t.row_s], out[0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
     } else if (eh.rcache) |rc| {
-        try rc.gather(eh.pool, j, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
-        engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], out[0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+        try rc.gather(eh.pool, j, t, st.flat[j][0..m], st.w[j][0 .. m * t.row_w], st.s[j][0 .. m * t.row_s]);
+        engram.decodeRows(st.w[j][0 .. m * t.row_w], st.s[j][0 .. m * t.row_s], out[0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
     } else {
         // the pool's workers decode each row while its bytes are hot in L1 (gatherDecode), no separate pass
-        try eh.pool.gatherDecode(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], out[0 .. m * t.row_w]);
+        try eh.pool.gatherDecode(t, st.flat[j][0..m], st.w[j][0 .. m * t.row_w], st.s[j][0 .. m * t.row_s], out[0 .. m * t.row_w]);
     }
 }
 
@@ -1849,10 +2036,33 @@ fn engramAheadInto(eh: *EngramHost, c: *const Config, seq: []const i32, start: u
 /// `seq`, the whole sequence's ids so far; read from the tables; decoded to bf16 as Engram._decode does), their
 /// projection summed over the ranks in rank order, rounded to bf16, and the gate into the streams.
 pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq: []const i32) !void {
-    const ew = e.w.layers[li].engram_wkv orelse return;
-    const n = ch.n;
-    const prof = eh.io != null;
+    if (e.w.layers[li].engram_wkv == null) return;
     var tq = try engramRows(e, ch, eh, li, seq, false, true);
+    try engramGather(e, ch, eh, li, &tq);
+}
+
+/// Hash and read each prompt from its own start, then project and exchange both sets of rows together.
+/// The ordinary read-ahead state belongs to a single sequence, so a pair does not consult it.
+pub fn engramApplyMerged(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, a: []const i32, b: []const i32) !void {
+    const ew = e.w.layers[li].engram_wkv orelse return;
+    const j = std.mem.indexOfScalar(u16, e.c.engram_layers.slice(), @intCast(li)) orelse return error.NotAnEngramLayer;
+    const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
+    if ((eh.hi - eh.lo) * t.row_w != ew.k) return error.EngramShape;
+    try engramPost(e, ch);
+    var tq = if (eh.io != null) pstamp(e, eh) else 0;
+    var dst = ch.eb;
+    for ([_][]const i32{ a, b }) |seq| {
+        const rows = try readEngramRows(eh, seq, 0, seq.len, j, t);
+        try upload(e, dst, rows.ptr, rows.len * 2);
+        dst += rows.len * 2;
+    }
+    try mm(e, ch, ew, ch.eb, ew.k, ch.engramOut(e, ew.n), .fp32, ew.n);
+    try engramGather(e, ch, eh, li, &tq);
+}
+
+fn engramGather(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, tq: *u64) !void {
+    const ew = e.w.layers[li].engram_wkv.?;
+    const n = ch.n;
     const ek = ch.engramOut(e, ew.n); // where engramRows wrote the projection (TP2 on HIP: in place)
     // 2D chunks past the rings: the pair's sum then the pairs' bf16 halves (Two.engramSum), the same bits
     const psum = if (two2d(e)) |two| two.rings == null or n >= 64 else false;
@@ -1861,8 +2071,22 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     } else {
         if (two2d(e)) |two| try two.quarters(e, ek, ch.ekg, n, two.ew, 4) else try e.comm.allGather(.at(.prompt_engram, li), ek, ch.ekg, n * ew.n, .f32, e.s);
     }
-    if (prof) eh.p_x += lap(e, eh, &tq);
-    try engramGate(e, ch, eh, li, if (psum) .summed else .whole, &tq);
+    if (eh.io != null) eh.p_x += lap(e, eh, tq);
+    try engramGate(e, ch, eh, li, if (psum) .summed else .whole, tq);
+}
+
+fn readEngramRows(eh: *EngramHost, seq: []const i32, start: usize, n: usize, l: usize, t: engram_io.Table) ![]const u16 {
+    const cols = eh.hasher.cols();
+    const k = eh.hi - eh.lo;
+    const m = n * k;
+    eh.hasher.hashes(seq, start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
+    for (0..n) |r| {
+        for (0..k) |j| eh.flat[r * k + j] = eh.hashes[(r * eh.hasher.layers + l) * cols + eh.lo + j];
+    }
+    if (eh.paio) |aio| try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else try eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
+    const rows = eh.rows[0 .. m * t.row_w];
+    engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], rows, m, t.row_w, t.row_s, 8);
+    return rows;
 }
 
 /// engramApply up to its gather: the pending MoE post, the rows (read ahead when fillChunk's thread has them: a
@@ -1878,9 +2102,9 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
     const li32: u16 = @intCast(li);
     const l = std.mem.indexOfScalar(u16, c.engram_layers.slice(), li32) orelse return error.NotAnEngramLayer;
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
-    const cols = eh.hasher.cols();
     const k = eh.hi - eh.lo;
     const m = n * k;
+    const cols = eh.hasher.cols();
     const prof = eh.io != null;
     var tq = if (prof) pstamp(e, eh) else 0;
     // the rows read ahead (continuous prefetch ring or fillChunk's thread) when they cover this chunk's, else read here
@@ -1891,9 +2115,9 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
         from_ring = true;
     };
     if (!from_ring) {
-        if (l < 2 and eh.ahead_ready[l] and eh.ahead_start <= ch.start and ch.start + n <= eh.ahead_start + eh.ahead_n) {
-            rows = eh.ahead_rows[l][(ch.start - eh.ahead_start) * k * t.row_w ..];
-            if (ch.start + n == eh.ahead_start + eh.ahead_n) eh.ahead_ready[l] = false;
+        if (l < 2 and eh.sets[eh.cur].ready[l] and eh.sets[eh.cur].start <= ch.start and ch.start + n <= eh.sets[eh.cur].start + eh.sets[eh.cur].n) {
+            rows = eh.sets[eh.cur].rows[l][(ch.start - eh.sets[eh.cur].start) * k * t.row_w ..];
+            if (ch.start + n == eh.sets[eh.cur].start + eh.sets[eh.cur].n) eh.sets[eh.cur].ready[l] = false;
         } else {
             eh.hasher.hashes(seq, ch.start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
             for (0..n) |r| {
@@ -2087,6 +2311,32 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
     }
 }
 
+/// Whether a decode round can exchange Engram layer li's rows: the peer's half is loaded, no split-K partials.
+pub fn engramRoundRows(e: *const Engine, li: usize) bool {
+    const ew = e.w.layers[li].engram_wkv orelse return false;
+    if (!engramHalves(e) or ew.dense != 0 or ew.n % 256 != 0) return false;
+    const pl = engramPeer(e, li) orelse return false;
+    return exl3_linear.plan(ew.k, colHalf(ew, 0).plan_n).sk == 1 and exl3_linear.plan(pl.k, pl.plan_n).sk == 1;
+}
+
+/// Rank q's m decode rows x (bf16 [m, K]) of Engram layer li onto this rank's column half, fp32 [m, N / 2].
+pub fn engramHalfRows(e: *const Engine, ch: *const Chunk, m: usize, li: usize, q: usize, x: u64, out: u64) !void {
+    if (m == 0 or m > 128) return error.NotADecodeWindow;
+    if (!engramRoundRows(e, li)) return error.NoEngramPeer;
+    const ew = e.w.layers[li].engram_wkv.?;
+    const l = if (q == e.comm.rank) colHalf(ew, q) else engramPeer(e, li).?;
+    // (one K split: the kernel leaves the counters alone; the whole linear's are there for both halves)
+    const calls = [_]exl3_linear.Call{.{ .layer = l, .x = x, .ldx = @intCast(l.k), .x_dtype = .bf16, .xh = ch.gxh, .y = out, .ldy = @intCast(l.n), .y_dtype = .f32, .counters = try counterOf(ch, ew) }};
+    try exl3_linear.rotMany(e.lin, e.s, &calls, m, true);
+    try exl3_linear.glinear(e.lin, e.s, &calls, m, ch.gz, true, true);
+}
+
+/// The first byte and length of this rank's column half of an EXL3 linear's words (the L2 prefetch of engramHalfRows).
+pub fn halfWords(l: weights.Linear, half: usize) [2]u64 {
+    const h = colHalf(l, half);
+    return .{ h.words, @as(u64, h.k) * h.n * h.k2 / 16 };
+}
+
 /// Column half `half` of a linear (N a multiple of 256): its 128-column strips' words and its svh, with the whole
 /// linear's decode plan (plan_n), so each column is computed exactly as by the whole; a dense one's rows of its
 /// bf16 [N, K] weight.
@@ -2150,8 +2400,7 @@ fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: 
 /// row at or past replay), which ends here.
 pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, replay: usize, host_pos: []i64) !bool {
     try attnMixes(e, ch, li);
-    if (e.w.layers[li].comp_wkv == null) return error.NoKvSource;
-    try kvSourceUpdate(e, ch, cs, sh, li, false);
+    try replayKeys(e, ch, cs, sh, li);
     const first = @max(ch.start, replay) - ch.start;
     if (first >= ch.n) return false;
     if (first == 0) return true;
@@ -2171,6 +2420,12 @@ pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     try upload(e, ch.pos0, host_pos[first..].ptr, n * 8);
     ch.pos = ch.pos0;
     return true;
+}
+
+/// The replay boundary's compressor, separated so a pair can mix jointly and write each cache independently.
+pub fn replayKeys(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize) !void {
+    if (e.w.layers[li].comp_wkv == null) return error.NoKvSource;
+    try kvSourceUpdate(e, ch, cs, sh, li, false);
 }
 
 /// DSpark tap j (_forward_k at a tap layer): a pending MoE gather posted into the streams first (hc_post, not fused),
@@ -2208,14 +2463,15 @@ pub fn windowLogits(e: *const Engine, ch: *Chunk, r0: usize, rows: usize, out_l:
 /// its pre, the head's columns (one row through the head's own group, fp32) and their gather: head_g holds the
 /// prompt's logits, the ranks' columns in rank order.
 pub fn head(e: *const Engine, ch: *Chunk) !void {
+    try headAt(e, ch, ch.n - 1);
+}
+
+/// The stock one-row head at an explicit row. Only the first call posts the pending MoE gather.
+pub fn headAt(e: *const Engine, ch: *Chunk, row: usize) !void {
     const c = e.c;
-    const n = ch.n;
-    if (ch.pending) {
-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
-        ch.pending = false;
-    }
-    const last_h = ch.h + (n - 1) * c.hc * c.hidden * 2;
-    const last_pre = ch.pre + (n - 1) * c.hc * 4;
+    try engramPost(e, ch);
+    const last_h = ch.h + row * c.hc * c.hidden * 2;
+    const last_pre = ch.pre + row * c.hc * 4;
     try tri_basic.collapseNorm(e.t, last_h, last_pre, e.w.norm, ch.head_x, c.eps, 1, c.hidden);
     const hl = e.w.head;
     try mmRows(e, ch, 1, hl, ch.head_x, c.hidden, ch.headOut(e), .fp32, hl.n);
@@ -2244,7 +2500,38 @@ test "hd ** -0.5 as the served build passes it" {
     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
 }
 
-/// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
+test "merged prompt gather interleaves segments within each rank" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    const Fake = struct {
+        fn copy(dst: gpu.abi.Ptr, src: gpu.abi.Ptr, n: usize, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            const d: [*]u8 = @ptrCast(dst.?);
+            const s: [*]const u8 = @ptrCast(src.?);
+            @memcpy(d[0..n], s[0..n]);
+            return gpu.abi.success;
+        }
+    };
+    var d: gpu.Driver = undefined;
+    d.api.hipMemcpyDtoDAsync = Fake.copy;
+    var c: Config = undefined;
+    c.hidden = 2;
+    var e: Engine = undefined;
+    e.c = &c;
+    e.world = 2;
+    e.d = &d;
+    e.s = .{ .d = &d, .handle = null };
+
+    for (1..batch_max_rows + 1) |n| {
+        var src: [2 * 2 * batch_max_rows]f32 = undefined;
+        var dst: [2 * 2 * 2 * batch_max_rows]f32 = @splat(-1);
+        for (0..2) |i| {
+            for (0..2) |rank| @memset(src[rank * n * c.hidden ..][0 .. n * c.hidden], @floatFromInt(2 * rank + i));
+            try placeGather(&e, n, i, @intFromPtr(&src), @intFromPtr(&dst));
+        }
+        for (dst[0 .. 4 * n * c.hidden], 0..) |v, j| try std.testing.expectEqual(@as(f32, @floatFromInt(j / (n * c.hidden))), v);
+        for (dst[4 * n * c.hidden ..]) |v| try std.testing.expectEqual(@as(f32, -1), v);
+    }
+}
+
 fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
     return error.NotPortedYet;
