@@ -106,7 +106,13 @@ struct Resources {
     hipEvent_t ready[2]{}, begin{}, computed{}, returned{};
     hipStream_t upload() const { return copy ? copy : compute; }
     std::vector<void*> gpu,host;
+#ifdef __CUDACC__
+    size_t allocated=0;
+#endif
     Address alloc(size_t bytes) {
+#ifdef __CUDACC__
+        allocated+=bytes;
+#endif
         void* p{}; HIP(hipMalloc(&p,bytes)); gpu.push_back(p); return reinterpret_cast<Address>(p);
     }
     uint8_t* pinned(size_t bytes) {
@@ -152,12 +158,12 @@ struct Pack {
         return {r->second.addr,g->second.addr,a->second.addr,uint32_t(rank)};
     }
     // The first helper layer: the lowest L with "L.am.fn" below L20; every layer from it to L19 must be there.
-    int first_layer() const {
+    int first_layer(int stop=last_layer) const {
         int first=last_layer;
         for(int l=min_first;l<last_layer;l++) if(items.count(to_string(l)+".am.fn")) { first=l; break; }
         check(first<=default_first && first>=min_first,"pack holds no helper layer in 15..18");
-        for(int l=first;l<last_layer;l++) check(items.count(to_string(l)+".am.fn") && items.count(to_string(l)+".fm.fn"),
-                                               "pack layers are not contiguous to L19");
+        for(int l=first;l<stop;l++) check(items.count(to_string(l)+".am.fn") && items.count(to_string(l)+".fm.fn"),
+                                               "pack layers are not contiguous to requested cut");
         check(!items.count(to_string(first-1)+".am.fn"),"pack holds a layer below 15");
         return first;
     }
@@ -288,10 +294,13 @@ struct Backend {
             states[i]=a(nrow*hidden*4*2);carry[i]=a(nrow*4*4);
         }
         result=a(output_bytes()); reply=mem.pinned(output_bytes());
-        history=a(pack.limit/2*256);scales=a(pack.limit/2*32);rings=a(layers()*ring_size);
+        rings=a(layers()*ring_size);
+#ifndef __CUDACC__
+        history=a(pack.limit/2*256);scales=a(pack.limit/2*32);
         std::vector<int64_t> positions(pack.limit);
         for(size_t i=0;i<positions.size();i++) positions[i]=i;
         pos=a(pack.limit*8);HIP(hipMemcpy(ptr(pos),positions.data(),pack.limit*8,hipMemcpyHostToDevice));
+#endif
         part=a(nrow*40*32*4); post=a(nrow*4*4);comb=a(nrow*16*4);
         x=a(nrow*hidden*2);gathered=a(2*nrow*hidden*4); rot=a(nrow*hidden*2);idx=a(nrow*512*8);
         qr=a(nrow*1280*2);kv=a(nrow*512*2);win=a((nrow+127)*512*2);
@@ -501,13 +510,14 @@ struct Backend {
     Backend() = default;
     Backend(const Backend&)=delete;
     Backend& operator=(const Backend&)=delete;
-    Backend(const string& path,const string& kit) {
-        mem.init(); pack.load(mem,path);
 #ifdef __CUDACC__
-        first=pack.first_layer();
+    explicit Backend(const string& path,int end=last_layer) : stop(end) {
+        mem.init(); pack.load(mem,path);
+        first=pack.first_layer(stop);
         bindEdits(); modules.init(mem,pack.limit);
 #else
-        first=pack.first_layer(); modules.init(kit,bindEdits());
+    Backend(const string& path,const string& kit) {
+        mem.init(); pack.load(mem,path); first=pack.first_layer(); modules.init(kit,bindEdits());
 #endif
         prepare();
     }
