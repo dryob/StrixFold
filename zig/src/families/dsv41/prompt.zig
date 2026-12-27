@@ -1911,6 +1911,7 @@ pub const EngramHost = struct {
     cur: usize = 0,
     planned: usize = 0,
     early: bool = false,
+    front_spans: bool = false,
     prefetch: ?*engram_prefetch.Ring = null, // optional 3-slot continuous background prefetch ring (WS4)
     trace_io: bool = false, // optional CPU intervals; does not synchronize the GPU or change ZIP
     // a profile's prompt Engram split (ns summed, the stream synchronized at each cut): the rows ready on the host,
@@ -1999,7 +2000,10 @@ pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, s
 /// Continuous prefetch ring callback: hashes, reads, and decodes Engram layer `j` into `out`.
 pub fn engramPrefetchRead(ctx: *anyopaque, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, out: []u16) anyerror!void {
     const eh: *EngramHost = @ptrCast(@alignCast(ctx));
+    const clock = @import("tcp_wire.zig").monotonicNs;
+    const begin_ns = if (eh.front_spans) clock() else 0;
     try engramAheadInto(eh, c, seq, start, n, j, 0, out);
+    if (eh.front_spans) std.log.info("front read start={d} n={d} layer={d} begin_ns={d} end_ns={d}", .{ start, n, c.engram_layers.slice()[j], begin_ns, clock() });
 }
 
 fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, si: usize) !void {
@@ -2111,7 +2115,10 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
     var rows: []const u16 = eh.rows;
     var from_ring = false;
     if (eh.prefetch) |ring| if (l < 2 and ring.hasSubchunk(ch.start, n)) {
+        const clock = @import("tcp_wire.zig").monotonicNs;
+        const begin_ns = if (eh.front_spans) clock() else 0;
         rows = try ring.waitLayer(ch.start, n, l);
+        if (eh.front_spans) std.log.info("front wait start={d} n={d} layer={d} begin_ns={d} end_ns={d}", .{ ch.start, n, li, begin_ns, clock() });
         from_ring = true;
     };
     if (!from_ring) {

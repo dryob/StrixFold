@@ -93,6 +93,7 @@ pub const TcpColl = struct {
     upload_pending: bool = false,
     gpu_wait_ns: u64,
     gpu_warn_ns: u64,
+    front_spans: bool = false,
     staging: Staging,
     /// device addresses of tx and rx (blit staging: mapped pinned memory)
     tx_dev: u64 = 0,
@@ -326,15 +327,31 @@ pub const TcpColl = struct {
         t.begun = null;
         if (t.status()) |e| return e;
         if (b.whole) return allGather(ptr, stream, b.site, b.send, b.recv, b.bytes);
+        const trace = t.front_spans and switch (b.site.phase) {
+            .prompt_attn, .prompt_moe, .prompt_engram => true,
+            else => false,
+        };
+        const began = if (trace) wire.monotonicNs() else 0;
         try t.waitUploaded(); // rx is about to be overwritten
+        const ready = if (trace) wire.monotonicNs() else 0;
+        var wait_ns: u64 = 0;
+        var wire_ns: u64 = 0;
+        var peer_ns: u64 = 0;
         const tx = t.tx.?.bytes[0..b.bytes];
         const rx = t.rx.?.bytes[0..b.bytes];
         const peer: u64 = 1 - t.rank;
         for (0..b.n) |k| {
             const off = k * b.chunk;
             const len = @min(b.chunk, b.bytes - off);
+            const staged = if (trace) wire.monotonicNs() else 0;
             try t.spinEvent(t.chunk_ready[k], .{ .op = "chunk", .site = b.site, .bytes = b.bytes, .chunk = k, .chunks = b.n });
+            const sent = if (trace) wire.monotonicNs() else 0;
             try t.exchange(b.site, tx[off..][0..len], rx[off..][0..len], k, b.n);
+            if (trace) {
+                wait_ns += sent -| staged;
+                wire_ns += wire.monotonicNs() -| sent;
+                peer_ns += t.w.peer_wait_ns;
+            }
             if (t.trace) |tr| tr.record(.upload_queued, t.trace_seq, t.trace_site, len, @intCast(k));
             gpu.uploadPinned(t.d, t.copy, b.recv + peer * b.bytes + off, rx[off..][0..len]) catch return t.gpuFail();
         }
@@ -343,6 +360,10 @@ pub const TcpColl = struct {
         t.upload_trace_seq = t.trace_seq;
         t.uploading = .{ .op = "upload", .site = b.site, .bytes = b.bytes, .chunk = b.n - 1, .chunks = b.n };
         stream.wait(t.uploaded) catch return t.gpuFail();
+        // First-byte wait is included in wire_ns. Log only once per completed gather.
+        if (trace) std.log.info("front gather seq={d} chunks={d} site={s} layer={d} begin_ns={d} end_ns={d} prior_upload_ns={d} stage_wait_ns={d} wire_ns={d} peer_ns={d}", .{
+            t.w.seq, b.n, @tagName(b.site.phase), b.site.layer, began, wire.monotonicNs(), ready -| began, wait_ns, wire_ns, peer_ns,
+        });
     }
 
     fn abort(ptr: *anyopaque, reason: coll.Reason) void {
@@ -541,6 +562,9 @@ pub fn openHost(gpa: std.mem.Allocator, d: *const gpu.Driver, rank: u32, se: Ses
     errdefer for (ready[0..made]) |*e| e.deinit();
     while (made < ready.len) : (made += 1) ready[made] = try gpu.Event.init(d, false);
     t.* = .{ .gpa = gpa, .d = d, .rank = rank, .w = w, .staged = staged, .uploaded = uploaded, .gpu_wait_ns = s.gpu_wait_ns, .gpu_warn_ns = s.gpu_warn_ns, .staging = s.staging, .copy = copy, .start = start, .chunk_ready = ready, .pipe_min = s.pipe_min, .chunk = s.chunk };
+    if (rank == 0) if (c.getenv("TF_DS_FRONT_SPANS")) |v| {
+        t.front_spans = std.mem.eql(u8, std.mem.span(v), "1");
+    };
     std.log.info("collectives: tcp_host over {d} data link(s) from port {d}, stripe >= {d} MiB, RTO floor {d} us, progress deadline {d} ms (a peer's arrival: {d} ms), GPU waits fail after {d} s (logged past {d} s), {s} staging, gathers >= {d} MiB pipelined in {d} MiB chunks", .{ se.links, s.data_port + port_offset, s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.opt.arrival_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, s.gpu_warn_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20 });
     return t;
 }

@@ -467,6 +467,9 @@ pub const Model = struct {
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
     fill_slot: usize = 0,
     zip_trace: @import("zip_trace.zig").Trace,
+    front_spans: bool = false,
+    e2_gather: bool = false,
+    e2_logged: bool = false,
     tail: @import("tail_state.zig").State,
     tail_dump: ?[]const u8,
     tail_next: ?usize,
@@ -728,6 +731,9 @@ pub const Model = struct {
         m.zip_trace = .{};
         m.tail = .{};
         m.tail.enabled = allow_helper and (if (std.c.getenv("TF_DS_TAIL_LIVE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
+        m.front_spans = o.rank == 0 and m.tail.enabled and if (std.c.getenv("TF_DS_FRONT_SPANS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        m.e2_gather = o.rank == 0 and m.tail.enabled and if (std.c.getenv("TF_DS_E2_GATHER")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        m.e2_logged = false;
         if (m.tail.enabled and (gpu.backend != .hip or o.world != 2 or exec_rows != 4096 or keep_grain != 256 or o.open_coll == null or
             std.c.getenv("TF_DS_TAIL_CAPTURE") != null or std.c.getenv("TF_DS_ZIP_TAIL_TRACE") != null)) return error.BadSetting;
         // TF_DS_TAIL_FROM=F (every rank alike, 15..18): the helper runs F..19; the handshake refuses a mismatch
@@ -1191,6 +1197,7 @@ pub const Model = struct {
                 const t0 = m.tables.?.layers.get(@intCast(c.engram_layers.slice()[0])) orelse return error.MissingEngramTable;
                 const row_u16 = (m.eh.?.hi - m.eh.?.lo) * t0.row_w;
                 m.eprefetch = try engram_prefetch.Ring.init(gpa, io, m.prefill_chunk, row_u16, c.engram_layers.slice().len, m.eh.?.trace_io, m.rank, chunkLen);
+                m.eh.?.front_spans = m.front_spans;
                 m.eh.?.prefetch = m.eprefetch;
             }
         } else if (c.engram_layers.slice().len > 0) return error.NoEngramTables;
@@ -2257,6 +2264,16 @@ pub const Model = struct {
         var pend_e: [2]?coll.Coll.Pending = .{ null, null };
         var pend_unpack: ?Unpack = null;
         const Zip = struct {
+            fn beforeRows(mm: *Model, eh: *prompt.EngramHost, ch: *const prompt.Chunk, li: usize, p: *?coll.Coll.Pending, u: *?Unpack) !void {
+                if (!mm.e2_gather or !mm.tail.running) return;
+                const ring = eh.prefetch orelse return;
+                const layer = std.mem.indexOfScalar(u16, mm.eng.c.engram_layers.slice(), @intCast(li)) orelse return;
+                if (try drainForRows(ring, p, mm.eng.comm, mm.eng.s, ch.start, ch.n, layer)) {
+                    try prompt_tiles.flushUnpack(&mm.eng, u);
+                    if (!mm.e2_logged or mm.front_spans) std.log.info("E2 gather start={d} layer={d} rows={d}", .{ ch.start, li, ch.n });
+                    mm.e2_logged = true;
+                }
+            }
             fn flush(en: *const prompt.Engine, p: *?coll.Coll.Pending, u: *?Unpack) !void {
                 if (p.*) |q| {
                     try en.comm.gatherEnd(q, en.s);
@@ -2342,6 +2359,7 @@ pub const Model = struct {
                     ahead_.* = null;
                 }
                 if (eh.sets[eh.cur].err) |err| return err;
+                try Zip.beforeRows(mm, eh, ch, li, p, u);
                 t.* = try prompt.engramRows(en, ch, eh, li, sq, true, false);
                 const x = prompt.engramXchg(en, ch, li, 0);
                 try Zip.next(en, p, pe, u, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
@@ -2353,6 +2371,7 @@ pub const Model = struct {
                     ahead_.* = null;
                 }
                 if (eh.sets[eh.cur].err) |err| return err;
+                try Zip.beforeRows(mm, eh, ch, li, p, u);
                 t.* = try prompt.engramRows(en, ch, eh, li, sq, true, false);
                 const x = prompt.engramXchg(en, ch, li, 0);
                 try Zip.queueSide(en, p, pe, hi, u, .at(.prompt_engram, li), x);
@@ -2387,6 +2406,7 @@ pub const Model = struct {
                                 try prompt.engramPost(e, ch);
                                 t.* = pre_tq[hi];
                             } else {
+                                try Zip.beforeRows(m, eh, ch, li, &pend, &pend_unpack);
                                 t.* = try prompt.engramRows(e, ch, eh, li, seq, halves, true);
                             }
                             if (halves) {
@@ -3432,6 +3452,92 @@ test "JM prefetch follows off-grid resume, cache cut, final tail and pause" {
         start += n;
     }
     try std.testing.expectEqual(@as(usize, 0), mismatch);
+}
+
+const PrefetchRing = @import("engram_prefetch.zig").Ring;
+
+// gatherBegin has queued the copy. End the pending host exchange while
+// the independent prefetch worker is still producing the token-only rows.
+// No additional stream or communication thread; the next Zip.next sees null.
+fn drainForRows(ring: *PrefetchRing, pending: *?coll.Coll.Pending, comm: *const coll.Coll, stream: gpu.Stream, start: usize, n: usize, layer: usize) !bool {
+    const prev = pending.* orelse return false;
+    if (!ring.reading(start, n, layer)) return false;
+    try comm.gatherEnd(prev, stream);
+    pending.* = null;
+    return true;
+}
+
+test "E2 gather overlaps an unpublished layer and preserves both halves bitwise" {
+    const Probe = struct {
+        io: std.Io,
+        reading: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        ended: usize = 0,
+        before_ready: bool = false,
+        source: [64]u32 = undefined,
+        received: [64]u32 = undefined,
+
+        fn next(_: usize, len: usize, _: usize) usize {
+            return len;
+        }
+        fn read(ptr: *anyopaque, _: *const Config, _: []const i32, _: usize, n: usize, layer: usize, out: []u16) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (layer == 0) {
+                self.reading.set(self.io);
+                self.release.waitUncancelable(self.io);
+            }
+            const w: [32]u8 = @splat(@intCast(0x33 + layer));
+            for (0..n) |i| engram.decodeRow(&w, &.{@intCast(120 + i % 12)}, out[i * 32 ..][0..32]);
+        }
+        fn gather(_: *anyopaque, _: gpu.Stream, _: coll.Site, _: u64, _: u64, _: usize) coll.Error!void {
+            return error.Mismatch;
+        }
+        fn end(ptr: *anyopaque, _: gpu.Stream) coll.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.before_ready = !self.release.isSet();
+            self.received = self.source;
+            self.ended += 1;
+        }
+        fn abort(_: *anyopaque, _: coll.Reason) void {}
+        fn close(_: *anyopaque) void {}
+        const vt: coll.Coll.VTable = .{ .all_gather = gather, .gather_end = end, .abort = abort, .close = close };
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var probe: Probe = .{ .io = threaded.io() };
+    const comm: coll.Coll = .{ .ptr = &probe, .vtable = &Probe.vt, .world = 2, .rank = 0, .capturable = false };
+    const ring = try PrefetchRing.init(std.testing.allocator, probe.io, 4096, 32, 2, false, 0, Probe.next);
+    defer ring.deinit();
+    defer probe.release.set(probe.io);
+    var cfg: Config = undefined;
+    const seq: [4096]i32 = @splat(0);
+    for (&probe.source, 0..) |*v, i| v.* = @as(u32, @intCast(i)) *% 0x9e3779b9;
+    try ring.ensureStarted(&probe, &cfg, Probe.read, &seq, 0, seq.len, seq.len);
+    probe.reading.waitUncancelable(probe.io);
+    var pending: ?coll.Coll.Pending = try comm.gatherBegin(.at(.prompt_moe, 0), @intFromPtr(&probe.source), @intFromPtr(&probe.received), 64, .f32, undefined);
+    try std.testing.expect(try drainForRows(ring, &pending, &comm, undefined, 0, 2048, 0));
+    try std.testing.expect(probe.before_ready and pending == null);
+    probe.release.set(probe.io);
+    for (0..2) |layer| {
+        const w: [32]u8 = @splat(@intCast(0x33 + layer));
+        for ([_]usize{ 0, 2048 }) |start| {
+            const rows = try ring.waitLayer(start, 2048, layer);
+            if (start != 0) {
+                pending = try comm.gatherBegin(.at(.prompt_attn, 13), @intFromPtr(&probe.source), @intFromPtr(&probe.received), 64, .f32, undefined);
+                try std.testing.expect(!try drainForRows(ring, &pending, &comm, undefined, start, 2048, layer));
+                try comm.gatherEnd(pending.?, undefined);
+                pending = null;
+            }
+            for (0..2048) |i| {
+                var expected: [32]u16 = undefined;
+                engram.decodeRow(&w, &.{@intCast(120 + (start + i) % 12)}, &expected);
+                try std.testing.expectEqualSlices(u16, &expected, rows[i * 32 ..][0..32]);
+            }
+        }
+        ring.consumeLayer(seq.len, layer);
+    }
+    try std.testing.expectEqual(@as(usize, 3), probe.ended);
+    try std.testing.expectEqualSlices(u32, &probe.source, &probe.received);
 }
 
 test "a split keeps the first half encoder-only and both halves within their chunks" {

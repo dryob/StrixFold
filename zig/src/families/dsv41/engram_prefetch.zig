@@ -163,6 +163,17 @@ pub const Ring = struct {
         r.thread = try std.Thread.spawn(.{}, workerLoop, .{r});
     }
 
+    /// Query only an assigned subspan. Never hold the ring mutex over a collective.
+    pub fn reading(r: *Ring, start: usize, n: usize, layer_idx: usize) bool {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        if (r.err != null or r.stop_req or layer_idx >= r.n_layers) return false;
+        for (&r.slots) |*sl| {
+            if (sl.active and sl.start <= start and start + n <= sl.start + sl.n) return !sl.ready[layer_idx];
+        }
+        return false;
+    }
+
     /// Wait until Engram layer `layer_idx` of a sub-chunk [sub_start, sub_start + sub_n) is ready; returns its slice.
     pub fn waitLayer(r: *Ring, sub_start: usize, sub_n: usize, layer_idx: usize) ![]const u16 {
         const t0 = if (r.trace_io) coll.Timer.nowNs() else 0;

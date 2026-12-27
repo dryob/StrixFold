@@ -1840,6 +1840,10 @@ pub const Lanes = struct {
             const more = !cancelled and t.fits(at) and tail.eligible(at, f.replay, model.chunkLen(at, f.len, f.replay), f.cut, f.s.images.len > 0) and
                 f.canPipeline(at, first, m.now() - t0 >= budget) and !f.yieldTail();
             const pending = at > t.cursor.committed;
+            // Same S1 CLOCK_MONOTONIC as the helper. Do not fence either stream.
+            const clock = @import("tcp_wire.zig").monotonicNs;
+            const entered = if (m.front_spans) clock() else 0;
+            var joined: u64 = 0;
             if (more) {
                 const cf = ChunkFrame{ .start = at, .n = tail.batch, .replay = f.replay, .pre_read = m.preRead(at, tail.batch) };
                 if (!try self.begin(.tail_prefix)) return error.PeerDown;
@@ -1854,11 +1858,13 @@ pub const Lanes = struct {
                     return error.OutOfStep;
                 };
             }
+            const produced = if (m.front_spans) clock() else 0;
             if (pending) {
                 exchange.finish() catch |err| {
                     std.log.warn("tail receive at {d}: {s}; rewind TP2", .{ ticket.start, @errorName(err) });
                     return self.rewindTail(f);
                 };
+                if (m.front_spans) joined = clock();
                 const start = t.cursor.committed;
                 if (!try self.begin(.tail_install)) return error.PeerDown;
                 try self.wire.int(self.gpa, u64, t.request);
@@ -1873,6 +1879,7 @@ pub const Lanes = struct {
                 try self.keepBoundary(f, start + tail.half);
                 try self.keepBoundary(f, f.start);
             }
+            if (m.front_spans) std.log.info("front batch start={d} produced={} pending={} enter_ns={d} front_end_ns={d} joined_ns={d} installed_ns={d}", .{ at, more, pending, entered, produced, joined, clock() });
             if (cancelled) return error.Cancelled;
             if (!more) break;
             // A lease can arrive during L0–17. The previous reply is already
