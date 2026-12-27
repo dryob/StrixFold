@@ -158,21 +158,21 @@ pub const Aio = struct {
             if (!busy) break;
             a.reap();
         }
-        const id = a.next_id;
-        a.next_id += 1;
-        var b: Batch = .{
-            .first = a.head,
-            .n = reads,
-            .left = reads,
-            .touch = out_w == null,
-            .dst = try a.gpa.alloc(?[*]u8, reads),
-            .skew = try a.gpa.alloc(usize, reads),
-            .bytes = try a.gpa.alloc(usize, reads),
-        };
+        // Reserve everything before publishing a batch. deinit waits for every read counted in left.
+        const dst = try a.gpa.alloc(?[*]u8, reads);
+        errdefer a.gpa.free(dst);
+        const skew = try a.gpa.alloc(usize, reads);
+        errdefer a.gpa.free(skew);
+        const bytes = try a.gpa.alloc(usize, reads);
+        errdefer a.gpa.free(bytes);
         const cbs = try a.gpa.alloc(Iocb, reads);
         defer a.gpa.free(cbs);
         const ptrs = try a.gpa.alloc(*Iocb, reads);
         defer a.gpa.free(ptrs);
+        try a.batches.ensureUnusedCapacity(a.gpa, 1);
+        try a.live.ensureUnusedCapacity(a.gpa, 1);
+
+        const id = a.next_id;
         for (0..reads) |j| {
             const i = j >> 1;
             const sc = j & 1 == 1;
@@ -180,9 +180,9 @@ pub const Aio = struct {
             const row: u64 = @intCast(ids[i]); // checked above
             const off = (if (sc) t.base_s else t.base_w) + row * rb;
             const lo = std.mem.alignBackward(u64, off, block);
-            b.skew[j] = @intCast(off - lo);
-            b.bytes[j] = rb;
-            b.dst[j] = if (out_w) |w| (if (sc) out_s.?[i * t.row_s ..].ptr else w[i * t.row_w ..].ptr) else null;
+            skew[j] = @intCast(off - lo);
+            bytes[j] = rb;
+            dst[j] = if (out_w) |w| (if (sc) out_s.?[i * t.row_s ..].ptr else w[i * t.row_w ..].ptr) else null;
             cbs[j] = .{
                 .data = (id << 20) | j,
                 .lio_opcode = cmd_pread,
@@ -193,9 +193,18 @@ pub const Aio = struct {
             };
             ptrs[j] = &cbs[j];
         }
+        a.batches.putAssumeCapacityNoClobber(id, .{
+            .first = a.head,
+            .n = reads,
+            .left = reads,
+            .touch = out_w == null,
+            .dst = dst,
+            .skew = skew,
+            .bytes = bytes,
+        });
+        a.live.appendAssumeCapacity(.{ id, a.head });
         a.head += reads;
-        try a.batches.put(a.gpa, id, b);
-        try a.live.append(a.gpa, .{ id, b.first });
+        a.next_id += 1;
         var sent: usize = 0;
         while (sent < reads) {
             const r = ioSubmit(a.ctx, reads - sent, ptrs[sent..].ptr);
@@ -258,8 +267,15 @@ pub const Aio = struct {
     }
 };
 
-test "AIO rows equal the pool's, across a ring that wraps" {
+fn testAio(gpa: std.mem.Allocator, slots: usize) !*Aio {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    return Aio.init(gpa, std.testing.io, slots) catch |e| switch (e) {
+        error.AioUnavailable => return error.SkipZigTest,
+        else => return e,
+    };
+}
+
+test "AIO rows equal the pool's, across a ring that wraps" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -283,10 +299,7 @@ test "AIO rows equal the pool's, across a ring that wraps" {
     const tab = t.layers.get(1).?;
     const pool = try engram_io.Pool.init(a, io, 2);
     defer pool.deinit(a);
-    const aio = Aio.init(a, io, 16) catch |e| switch (e) {
-        error.AioUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    const aio = try testAio(a, 16);
     defer aio.deinit();
     var prng = std.Random.DefaultPrng.init(7);
     for (0..12) |round| {
@@ -307,6 +320,72 @@ test "AIO rows equal the pool's, across a ring that wraps" {
     var big_s: [9 * 3]u8 = undefined;
     const nine: [9]i64 = @splat(0);
     try std.testing.expectError(error.TooManyRows, aio.start(tab, &nine, &big_w, &big_s));
+}
+
+test "each AIO submission allocation can fail without leaving outstanding reads or blocking ring reuse" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows", .data = "abXY" });
+    const file = try tmp.dir.openFile(io, "rows", .{});
+    defer file.close(io);
+    const tab: engram_io.Table = .{ .fd_w = file.handle, .base_w = 0, .row_w = 1, .fd_s = file.handle, .base_s = 2, .row_s = 1, .rows = 2 };
+
+    // Start with empty containers each time so the sweep includes both the batch map and the live list.
+    var fail_after: usize = 0;
+    while (true) : (fail_after += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const aio = try testAio(failing.allocator(), 2);
+        var w: [1]u8 = undefined;
+        var s: [1]u8 = undefined;
+        failing.fail_index = failing.alloc_index + fail_after;
+        if (aio.start(tab, &.{1}, &w, &s)) |id| {
+            defer aio.deinit();
+            try aio.wait(id);
+            try std.testing.expect(!failing.has_induced_failure);
+            break;
+        } else |err| {
+            // Check before deferring deinit so an unsubmitted batch fails the test without hanging it.
+            try std.testing.expect(!aio.inFlight());
+            defer aio.deinit();
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(0, aio.head);
+            try std.testing.expectEqual(1, aio.next_id);
+            try std.testing.expectEqual(0, aio.batches.count());
+            try std.testing.expectEqual(0, aio.live.items.len);
+
+            // A touch fills both slots. The next read must reap it and reuse those same slots.
+            failing.fail_index = std.math.maxInt(usize);
+            try aio.touch(tab, &.{0});
+            const id = try aio.start(tab, &.{1}, &w, &s);
+            try aio.wait(id);
+            try std.testing.expectEqualSlices(u8, "bY", &(w ++ s));
+        }
+    }
+}
+
+test "after a failed touch, deinit still drains the earlier batch" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows", .data = "aX" });
+    const file = try tmp.dir.openFile(io, "rows", .{});
+    defer file.close(io);
+    const tab: engram_io.Table = .{ .fd_w = file.handle, .base_w = 0, .row_w = 1, .fd_s = file.handle, .base_s = 1, .row_s = 1, .rows = 1 };
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const aio = try testAio(failing.allocator(), 4);
+    var w: [1]u8 = .{0};
+    var s: [1]u8 = .{0};
+    const id = try aio.start(tab, &.{0}, &w, &s);
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, aio.touch(tab, &.{0}));
+    try std.testing.expectEqual(1, aio.batches.count());
+    try std.testing.expect(aio.batches.contains(id));
+    try std.testing.expectEqual(1, aio.live.items.len);
+    aio.deinit();
+    try std.testing.expectEqualSlices(u8, "aX", &(w ++ s));
 }
 
 test "a refused row id leaves the ring and its allocations as they were" {
@@ -330,10 +409,7 @@ test "a refused row id leaves the ring and its allocations as they were" {
     var t = try engram_io.Tables.open(a, io, dir);
     defer t.close();
     const tab = t.layers.get(1).?;
-    const aio = Aio.init(a, io, 16) catch |e| switch (e) {
-        error.AioUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    const aio = try testAio(a, 16);
     defer aio.deinit();
     var w: [2 * 100]u8 = undefined;
     var sc: [2 * 3]u8 = undefined;

@@ -41,9 +41,9 @@ pub const Memo = struct {
 
     /// Appends `text`'s kept ids to `ids` and returns true, or returns false when none are kept.
     pub fn append(m: *Memo, text: []const u8, first: bool, a: Allocator, ids: *std.ArrayList(u32)) !bool {
+        const k = key(text, first);
         m.lock();
         defer m.unlock();
-        const k = key(text, first);
         const e = m.map.get(k) orelse return false;
         if (e.first != first or !std.mem.eql(u8, e.text, text)) return false;
         try ids.appendSlice(a, e.ids);

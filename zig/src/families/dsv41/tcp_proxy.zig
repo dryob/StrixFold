@@ -195,10 +195,11 @@ pub fn deviceGaveUp(shared: *Shared, rank: u32, q: u64, nslot: u32, what: []cons
 /// One line about a proxy exchange, a failure (`outcome` the error) or past the warn threshold, and the peer's arrival.
 fn logExchange(w: *const wire.Wire, rank: u32, cable: u8, q: u64, site: u32, bytes: usize, t0: u64, outcome: []const u8) void {
     var buf: [48]u8 = undefined;
+    const why = w.reason();
     const arrival = if (w.peer_wait_ns == wire.never_arrived) "peer not arrived" else std.fmt.bufPrint(&buf, "peer arrived after {d} ms", .{w.peer_wait_ns / std.time.ns_per_ms}) catch "";
     std.log.warn("collectives: rank {d} proxy cable {d} exchange of gather {d} ({s} layer {d}, {d} bytes) after {d} ms: {s}{s}{s}; {s}", .{
-        rank, cable, q, phaseName(site), site & 0xffff, bytes, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, outcome,
-        if (w.status() != null) " " else "", if (w.status() != null) std.mem.sliceTo(&w.why, 0) else "", arrival,
+        rank,                         cable, q,       phaseName(site), site & 0xffff, bytes, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, outcome,
+        if (why.len > 0) " " else "", why,   arrival,
     });
 }
 
@@ -333,7 +334,7 @@ pub const TcpProxy = struct {
     }
 
     fn coll_(t: *TcpProxy) coll.Coll {
-        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true };
+        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true, .session_epoch = t.w.epoch };
     }
 
     fn txSlot(t: *TcpProxy, slot: usize) []u8 {
@@ -514,10 +515,7 @@ pub const TcpProxy = struct {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
         t.stop.store(1, .release);
         @atomicStore(u32, &t.shared.abort, 1, .release); // ends any device wait
-        t.w.close(std.time.ns_per_s);
-        if (t.w2) |*w2| w2.close(std.time.ns_per_s);
-        if (t.thread) |th| th.join();
-        if (t.thread2) |th| th.join();
+        endWires(&t.w, if (t.w2) |*w2| w2 else null, &.{ t.thread, t.thread2 });
         // kernels still queued see the abort word and return without touching the slab's data
         _ = t.d.api.hipDeviceSynchronize();
         t.slab.free();
@@ -526,6 +524,15 @@ pub const TcpProxy = struct {
         gpa.destroy(t);
     }
 };
+
+/// Wake both cables before joining either thread. Only then can we release the descriptors.
+fn endWires(w: *wire.Wire, w2: ?*wire.Wire, threads: []const ?std.Thread) void {
+    w.shutdown();
+    if (w2) |x| x.shutdown();
+    for (threads) |th| if (th) |t| t.join();
+    w.close(std.time.ns_per_s);
+    if (w2) |x| x.close(std.time.ns_per_s);
+}
 
 /// The device waits' deadline in wall-clock ticks (u128: 600 s at 100 MHz is past u64 as a product of nanoseconds).
 pub fn deadlineTicks(wall_clock_hz: u64, wait_ns: u64) u64 {
@@ -774,6 +781,37 @@ fn slabRun(stripe_min: ?u64) !void {
         try testing.expectEqual(split, rk[0].w2.?.seq);
         try testing.expectEqual(split, rk[1].w2.?.seq);
     }
+}
+
+test "endWires: threads waiting in an exchange on both cables end, and no socket stays open" {
+    const gpa = testing.allocator;
+    const rk = try rankPair(gpa, 8192);
+    defer for (rk) |r| {
+        r.close();
+        gpa.destroy(r);
+    };
+    // Rank 0 stages a gather split over both cables. Rank 1 never does.
+    rk[0].shared.slot[1].bytes = 16384;
+    @atomicStore(u64, &rk[0].shared.slot[1].ready, 1, .release);
+    const fds = [2]c.fd_t{ rk[0].w.fds[0], rk[0].w2.?.fds[0] };
+    {
+        var threads: [2]?std.Thread = @splat(null);
+        defer {
+            rk[0].stop.store(1, .release);
+            endWires(&rk[0].w, &rk[0].w2.?, &threads);
+        }
+        threads[0] = try std.Thread.spawn(.{}, Rank.runCore, .{rk[0]});
+        threads[1] = try std.Thread.spawn(.{}, Rank.runSecond, .{rk[0]});
+        const start = wire.monotonicNs();
+        while (rk[0].w.busy.load(.acquire) == 0 or rk[0].w2.?.busy.load(.acquire) == 0) {
+            if (wire.monotonicNs() - start > std.time.ns_per_s) return error.ExchangeNeverStarted;
+            sleepNs(std.time.ns_per_ms);
+        }
+    }
+    try testing.expectEqual(wireCode(error.Aborted), rk[0].code);
+    try testing.expectEqual(wireCode(error.Aborted), rk[0].code2);
+    try testing.expectEqual([2]c.fd_t{ -1, -1 }, .{ rk[0].w.fds[0], rk[0].w2.?.fds[0] });
+    for (fds) |fd| try testing.expect(c.fcntl(fd, c.F.GETFD) < 0);
 }
 
 test "a slot is not reused before it was consumed: a stalled collect stops the stage, not the data" {

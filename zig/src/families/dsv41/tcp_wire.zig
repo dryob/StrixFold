@@ -12,6 +12,7 @@
 //! with Timeout when no byte has moved in either direction for `progress_ns`; a closed peer fails it at once.
 const std = @import("std");
 const Trace = @import("prefill_trace.zig").Trace;
+const builtin = @import("builtin");
 const c = std.c;
 const linux = std.os.linux;
 
@@ -101,10 +102,12 @@ pub const Wire = struct {
     opt: Options,
     seq: u64 = 0,
     state: std.atomic.Value(u32) = .init(0),
-    /// set while a call is inside exchange, so close can wait for it after aborting it
+    /// Count exchange and fail before checking state. Close sets state before checking this count (seq_cst).
     busy: std.atomic.Value(u32) = .init(0),
-    /// the first failure's description, for the log
+    /// the first failure's description, for the log: read through reason()
     why: [96]u8 = @splat(0),
+    /// The first failure publishes its state before writing the reason and sets this flag after copying it.
+    why_set: std.atomic.Value(u32) = .init(0),
     /// how long the last call waited for the peer's first byte (never_arrived: it did not come); caller's thread only
     peer_wait_ns: u64 = 0,
     trace: ?*Trace = null,
@@ -156,45 +159,61 @@ pub const Wire = struct {
 
     /// The first failure, if any.
     pub fn status(w: *const Wire) ?Error {
-        const s: State = @fromBackingInt(@intCast(w.state.load(.acquire)));
+        const s: State = @fromBackingInt(@intCast(w.state.load(.seq_cst)));
         return if (s == .ok) null else stateError(s);
     }
 
-    /// Fails the call in flight and every later one with Aborted (unless already failed) and shuts the sockets down,
-    /// so the peer's call fails with PeerLost. Idempotent; any thread.
+    /// Returns an empty slice until the first failure's description is complete. Safe on any thread.
+    pub fn reason(w: *const Wire) []const u8 {
+        return if (w.why_set.load(.acquire) != 0) std.mem.sliceTo(&w.why, 0) else "";
+    }
+
+    /// Any thread can abort current and future calls and notify the peer. The first failure wins.
     pub fn abort(w: *Wire) void {
         w.fail(error.Aborted, "aborted");
     }
 
     fn fail(w: *Wire, e: Error, why: []const u8) void {
-        if (w.state.cmpxchgStrong(0, @backingInt(errorState(e)), .acq_rel, .acquire) == null) {
+        _ = w.busy.fetchAdd(1, .seq_cst);
+        defer _ = w.busy.fetchSub(1, .release);
+        if (w.state.cmpxchgStrong(0, @backingInt(errorState(e)), .seq_cst, .seq_cst) == null) {
             const n = @min(why.len, w.why.len - 1);
             @memcpy(w.why[0..n], why[0..n]);
+            w.why_set.store(1, .release);
             for (w.fds[0..w.links]) |fd| {
-                if (fd >= 0) _ = c.shutdown(fd, linux.SHUT.RDWR);
+                if (fd < 0) continue;
+                holdAt(.failure_shutdown);
+                _ = c.shutdown(fd, linux.SHUT.RDWR);
             }
         }
     }
 
-    /// Aborts a call in flight, waits up to `ns` for it to leave, and closes the sockets.
-    pub fn close(w: *Wire, ns: u64) void {
-        if (w.status() == null) _ = w.state.cmpxchgStrong(0, @backingInt(State.closed), .acq_rel, .acquire);
+    /// Aborts current and future calls. The owner keeps the sockets open until close.
+    pub fn shutdown(w: *Wire) void {
+        _ = w.state.cmpxchgStrong(0, @backingInt(State.closed), .seq_cst, .seq_cst);
         for (w.fds[0..w.links]) |fd| {
             if (fd >= 0) _ = c.shutdown(fd, linux.SHUT.RDWR);
         }
+    }
+
+    /// Aborts a call in flight, waits up to `ns` for exchange and fail to leave, and closes the sockets if they did.
+    pub fn close(w: *Wire, ns: u64) void {
+        w.shutdown();
         const t0 = monotonicNs();
-        while (w.busy.load(.acquire) != 0 and monotonicNs() - t0 < ns) std.atomic.spinLoopHint();
-        if (w.busy.load(.acquire) == 0) w.closeFds();
+        if (builtin.is_test and w.busy.load(.seq_cst) != 0) holdAt(.close_waits);
+        while (w.busy.load(.seq_cst) != 0 and monotonicNs() - t0 < ns) std.atomic.spinLoopHint();
+        if (w.busy.load(.seq_cst) == 0) w.closeFds();
     }
 
     /// Sends `out` and receives the peer's equally long payload into `in`, both at once. The payload is split over the
     /// links when it is at least opt.stripe_min bytes and there is more than one link.
     pub fn exchange(w: *Wire, site: u32, out: []const u8, in: []u8) Error!void {
         w.peer_wait_ns = never_arrived;
-        if (w.status()) |e| return e;
-        if (out.len != in.len) return w.failed(error.Mismatch, "local send and receive sizes differ");
-        _ = w.busy.fetchAdd(1, .acq_rel);
+        _ = w.busy.fetchAdd(1, .seq_cst);
         defer _ = w.busy.fetchSub(1, .acq_rel);
+        if (w.status()) |e| return e;
+        holdAt(.exchange_entered);
+        if (out.len != in.len) return w.failed(error.Mismatch, "local send and receive sizes differ");
         w.seq += 1;
         const parts: usize = if (w.links > 1 and out.len >= w.opt.stripe_min) w.links else 1;
         var io: [max_links]Part = undefined;
@@ -316,6 +335,12 @@ pub const Wire = struct {
 };
 
 const Step = enum { moved, again, closed, err };
+
+/// Only tests can pause the calling thread here.
+inline fn holdAt(comptime p: Place) void {
+    if (builtin.is_test) Hold.pass(p);
+}
+const Place = enum { exchange_entered, failure_shutdown, close_waits };
 
 fn sendPart(p: *Wire.Part) Step {
     const hdr = std.mem.asBytes(&p.hdr_out);
@@ -567,6 +592,116 @@ test "abort from another thread ends a waiting call; the peer then loses its lin
     try testing.expect(monotonicNs() - t0 < 2 * std.time.ns_per_s);
     t.join();
     try testing.expectError(error.PeerLost, w1.exchange(1, &buf, &in));
+}
+
+/// Pause a test thread at `place` until released or until the test times out.
+const Hold = struct {
+    place: Place,
+    reached: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+    timed_out: bool = false,
+
+    const limit_ns = 10 * std.time.ns_per_s;
+    threadlocal var mine: ?*Hold = null;
+
+    fn pass(p: Place) void {
+        const h = mine orelse return;
+        if (h.place != p) return;
+        mine = null;
+        h.reached.store(true, .release);
+        h.timed_out = !await(&h.go);
+    }
+
+    /// Whether `flag` was raised within limit_ns.
+    fn await(flag: *std.atomic.Value(bool)) bool {
+        const t0 = monotonicNs();
+        while (!flag.load(.acquire)) {
+            if (monotonicNs() - t0 > limit_ns) return false;
+            std.atomic.spinLoopHint();
+        }
+        return true;
+    }
+};
+
+/// The socket must stay open while close waits for the thread paused inside `call`.
+fn closeAgainst(place: Place, comptime call: fn (*Wire) void) !void {
+    const fds = try pairs(1);
+    defer _ = c.close(fds[1][0]);
+    const fd = fds[0][0];
+    var w = Wire.fromFds(0, fds[0][0..1], test_epoch, test_opt);
+    var user: Hold = .{ .place = place };
+    var closer: Hold = .{ .place = .close_waits };
+    const T = struct {
+        fn use(x: *Wire, h: *Hold) void {
+            Hold.mine = h;
+            call(x);
+        }
+        fn close(x: *Wire, h: *Hold) void {
+            Hold.mine = h;
+            x.close(2 * Hold.limit_ns);
+        }
+    };
+    {
+        const t = try std.Thread.spawn(.{}, T.use, .{ &w, &user });
+        defer t.join();
+        defer user.go.store(true, .release);
+        try testing.expect(Hold.await(&user.reached));
+        const x = try std.Thread.spawn(.{}, T.close, .{ &w, &closer });
+        defer x.join();
+        defer closer.go.store(true, .release);
+        // (after this the socket goes only when the held thread has left)
+        try testing.expect(Hold.await(&closer.reached));
+        try testing.expect(c.fcntl(fd, c.F.GETFD) >= 0);
+        closer.go.store(true, .release);
+        var d: c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+        _ = c.nanosleep(&d, null);
+        try testing.expect(c.fcntl(fd, c.F.GETFD) >= 0);
+        user.go.store(true, .release); // before the closer is joined
+    }
+    try testing.expect(!user.timed_out and !closer.timed_out);
+    try testing.expectEqual(@as(c.fd_t, -1), w.fds[0]);
+}
+
+test "shutdown ends a call and keeps the sockets; close after it gives them up" {
+    const fds = try pairs(1);
+    defer _ = c.close(fds[1][0]);
+    var w = Wire.fromFds(0, fds[0][0..1], test_epoch, test_opt);
+    w.shutdown();
+    var buf: [16]u8 = @splat(1);
+    var in: [16]u8 = undefined;
+    try testing.expectError(error.Aborted, w.exchange(1, &buf, &in));
+    try testing.expectEqual(fds[0][0], w.fds[0]);
+    try testing.expect(c.fcntl(fds[0][0], c.F.GETFD) >= 0);
+    w.close(std.time.ns_per_s);
+    try testing.expectEqual(@as(c.fd_t, -1), w.fds[0]);
+}
+
+test "close waits for a failure still shutting the sockets down" {
+    try closeAgainst(.failure_shutdown, Wire.abort);
+}
+
+test "close waits for an exchange that has just entered" {
+    try closeAgainst(.exchange_entered, struct {
+        fn call(w: *Wire) void {
+            var buf: [16]u8 = @splat(1);
+            var in: [16]u8 = undefined;
+            w.exchange(1, &buf, &in) catch {};
+        }
+    }.call);
+}
+
+test "a failure's description is empty until it is whole" {
+    var w: Wire = .{ .rank = 0, .epoch = @splat(0), .opt = .{} };
+    try std.testing.expectEqualStrings("", w.reason());
+    // another thread's failure between its state and its text
+    w.state.store(@backingInt(State.aborted), .release);
+    @memcpy(w.why[0..3], "abo");
+    try std.testing.expectEqual(@as(?Error, error.Aborted), w.status());
+    try std.testing.expectEqualStrings("", w.reason());
+    var v: Wire = .{ .rank = 0, .epoch = @splat(0), .opt = .{} };
+    v.abort();
+    v.fail(error.Timeout, "a later failure");
+    try std.testing.expectEqualStrings("aborted", v.reason());
 }
 
 test "a peer from another session is refused" {

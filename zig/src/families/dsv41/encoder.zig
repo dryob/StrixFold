@@ -160,7 +160,9 @@ pub const Encoder = struct {
         j.pics = try e.gpa.alloc(Pic, images.len);
         @memset(j.pics, .{});
         var rows: usize = 0;
-        for (images) |img| rows += img.tokens;
+        for (images) |img| if (@as(usize, img.at) + img.tokens > from) {
+            rows += img.tokens;
+        };
         if (rows > e.cap) {
             j.state = .done;
             j.err = error.TooManyImageRows;
@@ -201,14 +203,16 @@ pub const Encoder = struct {
         return false;
     }
 
-    /// At submit: a picture of `j` is cached and the budget lets `j` reserve before the jobs waiting for it (the lock).
+    /// May `j` copy cached rows at submit (the lock)? With a budget and jobs queued: only if all cached and all fit.
     fn mayCopyNow(e: *Encoder, j: *Job) bool {
         if (e.cache.cap == 0) return false;
-        const hit = for (j.pics) |p| {
-            if (p.data.len > 0 and p.digest != null and e.cache.has(&p.digest.?, p.want)) break true;
-        } else false;
-        if (!hit or e.options.rows_budget_bytes == 0) return hit;
-        for (e.jobs.items) |x| if (x != j and x.state == .queued and !x.urgent and !e.fits(x)) return false;
+        var hits: usize = 0;
+        var left_over = false;
+        for (j.pics) |p| if (p.data.len > 0) {
+            if (p.digest != null and e.cache.has(&p.digest.?, p.want)) hits += 1 else left_over = true;
+        };
+        if (hits == 0 or e.options.rows_budget_bytes == 0) return hits > 0;
+        for (e.jobs.items) |x| if (x != j and x.state == .queued and !x.urgent and (left_over or !e.fits(x))) return false;
         return e.fits(j);
     }
 

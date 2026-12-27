@@ -227,7 +227,7 @@ pub const TcpColl = struct {
         t.w.trace_part = @intCast(chunk);
         t.w.exchange(site_word, tx, rx) catch |e| {
             std.log.warn("collectives: rank {d} tcp_host exchange {d} failed after {d} ms ({s} layer {d}, {d} bytes, chunk {d} of {d}): {s} ({s})", .{
-                t.rank, t.w.seq, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, @tagName(site.phase), site.layer, tx.len, chunk + 1, chunks, @errorName(e), std.mem.sliceTo(&t.w.why, 0),
+                t.rank, t.w.seq, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, @tagName(site.phase), site.layer, tx.len, chunk + 1, chunks, @errorName(e), t.w.reason(),
             });
             return t.mapWire(e);
         };
@@ -556,7 +556,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: ?*
     if (!std.mem.eql(u8, kind, "host")) return error.BadSetting;
     const se = try handshake(fan, id, "kind=host");
     const t = try openHost(gpa, ctx.d, id.rank, se, 0);
-    return t.coll_();
+    var result = t.coll_();
+    result.session_epoch = se.epoch;
+    return result;
 }
 
 test "the handshake text names every differing setting" {

@@ -407,3 +407,49 @@ test "budget: a job that gave way keeps its charge while queued; cancelling it t
     e.forget(&a);
     try std.testing.expectEqual(@as(usize, 0), e.charged);
 }
+
+test "budget and rows cache: a request with some pictures cached takes no rows ahead of a queued one, which would never start" {
+    const gpa = std.testing.allocator;
+    var wd: Watchdog = .{};
+    try wd.arm();
+    defer wd.disarm();
+    var fake: Fake = .{};
+    var e = Encoder.init(gpa, io, fake.tower(), 64);
+    e.options = .{ .rows_budget_bytes = 40, .rows_cache_bytes = 64 }; // 10 rows of 4 bytes
+    try e.start();
+    defer e.stop();
+    defer fake.hold.store(false, .release); // (a failed check must not leave the tower held)
+    var woken: Woken = .{};
+    const seen = [_]Image{.{ .at = 0, .tokens = 2, .bytes = &.{ 2, 7 }, .digest = digestOf(7) }};
+    try e.submit(&seen, 0, woken.wake()); // picture 7's rows into the cache
+    waitReady(&e, &seen);
+    e.forget(&seen);
+    fake.hold.store(true, .release); // the tower stays in j1's picture
+    const j1 = [_]Image{.{ .at = 0, .tokens = 1, .bytes = &.{ 1, 1 } }};
+    const j2 = [_]Image{.{ .at = 0, .tokens = 8, .bytes = &.{ 8, 2 } }};
+    const j3 = [_]Image{ .{ .at = 0, .tokens = 2, .bytes = &.{ 2, 7 }, .digest = digestOf(7) }, .{ .at = 2, .tokens = 2, .bytes = &.{ 2, 3 } } };
+    const j4 = [_]Image{.{ .at = 0, .tokens = 2, .bytes = &.{ 2, 7 }, .digest = digestOf(7) }};
+    const before = fake.entered.load(.acquire);
+    try e.submit(&j1, 0, woken.wake());
+    while (fake.entered.load(.acquire) == before) sleepMs(1);
+    try e.submit(&j2, 0, woken.wake()); // fits beside j1 once the thread is free
+    try e.submit(&j4, 0, woken.wake());
+    try std.testing.expect(e.ready(&j4)); // all cached: done at once, its rows freed when it is forgotten
+    try chargesMatch(&e);
+    e.forget(&j4);
+    try e.submit(&j3, 0, woken.wake()); // half cached, behind j2
+    try std.testing.expectEqual(@as(usize, 0), jobRowsCapacity(&e, &j3)); // unreserved
+    fake.hold.store(false, .release);
+    waitReady(&e, &j1);
+    e.forget(&j1); // its rows gone: j2, first in the queue, starts whatever j3 has cached
+    waitReady(&e, &j2);
+    e.forget(&j2);
+    waitReady(&e, &j3);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    _ = try e.take(&j3, 0, gpa, &out);
+    _ = try e.take(&j3, 1, gpa, &out);
+    try std.testing.expectEqualSlices(u8, &(@as([8]u8, @splat(7)) ++ @as([8]u8, @splat(3))), out.items);
+    e.forget(&j3);
+    try std.testing.expectEqual(@as(usize, 0), e.charged);
+}

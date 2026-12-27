@@ -145,6 +145,8 @@ fn preadAll(fd: std.c.fd_t, out: []u8, at: u64) !void {
 pub const Pool = struct {
     io: std.Io,
     threads: []std.Thread,
+    /// One caller owns the job slot until its workers have finished and dropped their references.
+    caller_mutex: std.Io.Mutex = .init,
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     done_cond: std.Io.Condition = .init,
@@ -153,6 +155,7 @@ pub const Pool = struct {
     job: ?*Job = null,
     /// Worker threads inside work() on the current job: gather() returns (and its job goes) only once they are out.
     active: usize = 0,
+    test_read_gate: if (builtin.is_test) ?*GatherTestGate else void = if (builtin.is_test) null else {},
 
     const Job = struct {
         t: Table,
@@ -228,11 +231,15 @@ pub const Pool = struct {
             if (lo >= j.ids.len) return;
             const hi = @min(j.ids.len, lo + batch);
             for (lo..hi) |i| {
-                const id: u64 = @intCast(j.ids[i]);
-                const ok = id < j.t.rows;
-                if (ok) {
+                const row = j.ids[i];
+                if (row >= 0 and row < j.t.rows) {
+                    const id: u64 = @intCast(row);
+                    if (builtin.is_test) if (p.test_read_gate) |gate| gate.beforeRead(id);
                     const w = j.out_w[i * j.t.row_w ..][0..j.t.row_w];
                     const s = j.out_s[i * j.t.row_s ..][0..j.t.row_s];
+                    // the scale's page on its way while this thread waits for the weight's: a cold buffered row waits once,
+                    // not twice (dturini12 cc9cbaf7)
+                    if (builtin.os.tag == .linux and !(j.direct and j.t.fd_sd >= 0)) _ = std.os.linux.fadvise(j.t.fd_s, @intCast(j.t.base_s + id * j.t.row_s), @intCast(j.t.row_s), std.os.linux.POSIX_FADV.WILLNEED);
                     var row_ok = true;
                     if (j.direct and j.t.fd_wd >= 0) {
                         readDirect(j.t.fd_wd, &bounce, w, j.t.base_w + id * j.t.row_w) catch {
@@ -287,6 +294,8 @@ pub const Pool = struct {
     fn run(p: *Pool, t: Table, ids: []const i64, out_w: []u8, out_s: []u8, out_bf16: ?[]u16, direct: bool) !void {
         if (out_w.len != ids.len * t.row_w or out_s.len != ids.len * t.row_s) return error.BadSize;
         if (ids.len == 0) return;
+        p.caller_mutex.lockUncancelable(p.io);
+        defer p.caller_mutex.unlock(p.io);
         var job: Job = .{ .t = t, .ids = ids, .out_w = out_w, .out_s = out_s, .out_bf16 = out_bf16, .direct = direct };
         p.mutex.lockUncancelable(p.io);
         p.job = &job;
@@ -328,6 +337,8 @@ test "rows of a toy table by id, on the pool" {
     defer pool.deinit(a);
     var w: [3 * 4]u8 = undefined;
     var s: [3]u8 = undefined;
+    try std.testing.expectError(error.ReadFailed, pool.gather(tab, &.{-1}, w[0..4], s[0..1]));
+    try std.testing.expectError(error.ReadFailed, pool.gatherDirect(tab, &.{ 5, -1, 2 }, &w, &s));
     try pool.gather(tab, &.{ 5, 0, 2 }, &w, &s);
     try std.testing.expectEqualSlices(u8, &.{ 20, 21, 22, 23, 0, 1, 2, 3, 8, 9, 10, 11 }, &w);
     try std.testing.expectEqualSlices(u8, &.{ 29, 24, 26 }, &s);
@@ -344,4 +355,84 @@ test "rows of a toy table by id, on the pool" {
     engram.decodeRows(&w, &s, &bf_ref, 3, 4, 1, 1);
     try std.testing.expectEqualSlices(u16, &bf_ref, &bf_fused);
     try std.testing.expectError(error.ReadFailed, pool.gather(tab, &.{6}, w[0..4], s[0..1]));
+}
+
+const GatherTestGate = struct {
+    reading: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn beforeRead(g: *GatherTestGate, id: u64) void {
+        if (id != 0) return;
+        g.reading.set(std.testing.io);
+        g.release.waitUncancelable(std.testing.io);
+    }
+};
+
+test "concurrent Pool callers keep the current job until its readers finish" {
+    const Job = struct {
+        pool: *Pool,
+        table: Table,
+        id: i64,
+        w: [1]u8 = .{0},
+        s: [1]u8 = .{0},
+        result: anyerror!void = {},
+        progress: std.Io.Event = .unset,
+
+        threadlocal var observer: ?*@This() = null;
+
+        fn wait(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {
+            if (observer) |j| {
+                // Ignore the short worker-state lock; report the second caller's actual wait for a job.
+                if (ptr != @as(*const u32, @ptrCast(&j.pool.mutex.state.raw))) j.progress.set(std.testing.io);
+            }
+            std.testing.io.vtable.futexWaitUncancelable(userdata, ptr, expected);
+        }
+
+        fn run(j: *@This()) void {
+            if (j.id == 0) {
+                j.result = j.pool.gather(j.table, &.{j.id}, &j.w, &j.s);
+            } else {
+                observer = j;
+                j.result = j.pool.gatherDirect(j.table, &.{j.id}, &j.w, &j.s);
+                j.progress.set(std.testing.io);
+            }
+        }
+    };
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.futexWaitUncancelable = Job.wait;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows", .data = "abXY" });
+    const file = try tmp.dir.openFile(io, "rows", .{});
+    defer file.close(io);
+    const table: Table = .{ .fd_w = file.handle, .base_w = 0, .row_w = 1, .fd_s = file.handle, .base_s = 2, .row_s = 1, .rows = 2 };
+    const pool = try Pool.init(a, .{ .userdata = io.userdata, .vtable = &vtable }, 1);
+    defer pool.deinit(a);
+    var gate: GatherTestGate = .{};
+    pool.test_read_gate = &gate;
+    var first: Job = .{ .pool = pool, .table = table, .id = 0 };
+    var second: Job = .{ .pool = pool, .table = table, .id = 1 };
+    const generation = in_flight: {
+        const first_thread = try std.Thread.spawn(.{}, Job.run, .{&first});
+        defer first_thread.join();
+        defer gate.release.set(io);
+        gate.reading.waitUncancelable(io);
+        const second_thread = try std.Thread.spawn(.{}, Job.run, .{&second});
+        defer {
+            gate.release.set(io);
+            second_thread.join();
+        }
+        second.progress.waitUncancelable(io);
+        pool.mutex.lockUncancelable(io);
+        defer pool.mutex.unlock(io);
+        break :in_flight pool.gen;
+    };
+    try std.testing.expectEqual(@as(u64, 1), generation);
+    try first.result;
+    try second.result;
+    try std.testing.expectEqualSlices(u8, "aX", &(first.w ++ first.s));
+    try std.testing.expectEqualSlices(u8, "bY", &(second.w ++ second.s));
 }

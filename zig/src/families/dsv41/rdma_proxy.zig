@@ -175,7 +175,7 @@ pub const RdmaProxy = struct {
     }
 
     fn coll_(t: *RdmaProxy) coll.Coll {
-        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true };
+        return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = true, .session_epoch = t.epoch };
     }
 
     fn bulkCode(cause: anyerror) u32 {
