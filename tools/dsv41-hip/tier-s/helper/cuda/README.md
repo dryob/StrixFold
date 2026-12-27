@@ -65,8 +65,14 @@ continues to use its own modules and build script.
 `p14-cuda serve PACK ENDPOINT` warms the two halves, prints READY, accepts
 one admitted client and exits after disconnect. ENDPOINT is a Unix socket
 path in an owner-only 0700 directory or `tcp://host:port` (IPv4).
-Use the same endpoint in rank 0's `TF_DS_TAIL_SOCKET`. Pass
-`TF_DS_TAIL_LIVE=1` and the matching `TF_DS_TAIL_FROM` to both ranks,
+Set rank 0's `TF_DS_TAIL_SOCKET` to the address it can reach. With an
+external TCP tunnel, the helper binds `tcp://<bind-host>:<helper-port>`
+and rank 0 dials `tcp://<forward-host>:<forward-port>` on its side of
+the tunnel. The two ports can differ. P14 uses a plain TCP byte stream
+and leaves tunnel setup to the operator. Have the forward ready before
+rank 0 starts, since it dials once at startup.
+
+Pass `TF_DS_TAIL_LIVE=1` and the matching `TF_DS_TAIL_FROM` to both ranks,
 and the pack capacity in `TF_DS_TAIL_LIMIT` to rank 0. These variables
 must reach the final rank environment. The stock tail-live launcher still
 selects the local Unix socket.
