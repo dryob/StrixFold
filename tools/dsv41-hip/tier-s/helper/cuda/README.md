@@ -103,3 +103,35 @@ P14_INPUT="$OUT/in18" P14_EXPECTED="$OUT/results" P14_BATCHES=1 \
 P14_EDIT_ID is the bound pack edit ID as hex digits. Omit the variable
 for an unbound pack. The client checks every byte and times 4,096-row
 requests from submission to full reply, excluding file I/O and admission.
+
+## Private TP2 run without an R9700
+
+Use a private copy of the Tier S launcher, a separate prefix directory
+and mode `newkit` on both ranks. This selects the staged gfx1151 kit
+without enabling shared decode. Copy `pair-env.sh` beside the private
+`rank.sh`. Replace its final exec with the following, keeping the existing
+lock, CPU affinity and engine arguments. Pass P14_FIRST to both launchers.
+Only rank 0 needs P14_LIMIT, P14_ENDPOINT and P14_TOKEN_FILE. These are
+launcher inputs. The helper still takes TF_DS_TAIL_TOKEN in its environment.
+
+```bash
+p14=(/bin/bash "$here/pair-env.sh" "$RANK" "$P14_FIRST")
+if [[ $RANK == 0 ]]; then
+    p14+=("$P14_LIMIT" "$P14_ENDPOINT" "$P14_TOKEN_FILE")
+fi
+exec flock -n -F /var/tmp/halo-gpu.lock taskset -c "$ENGINE_CPUS" \
+    env -i "${SERVE_ENV[@]}" "${extra[@]}" "${p14[@]}" "${SERVE_CMD[@]}"
+```
+
+The wrapper sets the wide split, ZIP, inline keep and grain on both ranks
+after the launcher clears the environment. It removes R9700 and capture
+settings. With drafts enabled, the ranks load their own drafter experts.
+In dual-model mode it enables the helper for edited requests only. Both
+ranks need the same edit used when staging a bound pack. The token file
+contains a single line, read after `env -i` on rank 0. Keep it private.
+
+Start the helper and any tunnel before rank 0. Use a cold text prompt
+with at least 8,192 rows before the replay boundary, without phase timing.
+Look for matching `P14 submit` and `P14 d2h_done` batch numbers on the
+helper and a positive `tail committed slot=... rows=...` on rank 0.
+Startup messages alone do not show that the ranks installed a reply.
