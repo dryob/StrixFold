@@ -367,14 +367,11 @@ lazily mid-request. Per-id launch counters are kept when `TF_GPU_STRICT=1` or `-
 - `pub const Modalities = enum { text, text_image };` in native.zig, carried in `native.Options`, `model.Options` and
   rank 1's flags (`--modalities text`, replacing `--vision-bias` there).
 - Default: `text` on HIP; on CUDA `text_image` when config.json has `vision_config` (today's behaviour). `TF_DS_MODALITIES`
-  overrides. `text_image` on HIP fails startup: "image input is not implemented on the HIP backend; serve text only".
+  overrides. For image input on HIP see section 8.1.
 - With `text`: native.zig:147-150 does not call `Vision.open`; model.zig:329-333 does not load `gate_bias_vl`; `Loaded.vision`
   is null, so the server's own path refuses image parts ("this server accepts text only; image, audio and video inputs are
   unsupported", server/prompt.zig:66) and does not advertise images. `cfg.vision` stays true and config.json and its hash
   are never modified; the startup line says "config declares a vision tower; not initialised (text capability)".
-- On HIP the family root does not import vision.zig, vit.zig, fmha.zig, picture.zig, pil.zig or cublaslt.zig at all
-  (`const vision_mod = if (gpu.backend == .cuda) @import("vision.zig") else @import("vision_none.zig")`, the latter an
-  opaque type whose open returns `error.VisionUnsupported`); lanes.zig:230's field uses the same alias.
 - Both ranks must agree: `Modalities` is a handshake field.
 - Tests: (1) open with the real LibertAI config.json (vision_config present) and an empty kit `vision/` directory: startup
   succeeds, `strace -e openat` shows no read under `vision/`; (2) a chat request with an image part gets the refusal
@@ -408,15 +405,18 @@ tower on rank 0. Everything above about `text` still holds: a text rank opens, l
   `tools/dsv41-zig/kit/make_vision_sidecar.py` from any checkpoint that holds them (the LibertAI EXL3 1017 checkpoint's
   equal the release's: identity `32e3e2cc...`). Both ranks read the image routing biases from
   `DS_KIT/vision/gate_bias_vl.safetensors` (`make_bias_vl.py`; required on both ranks: a rank without them would refuse
-  the spans its peer routes). Authenticate the source shards first (`verify_hf_cache.py`). serve_lib.sh checks both
-  (`VISION_DIR`'s SHA256SUMS, `VISION_BIAS_SHA256`) before a text_image start.
+  the spans its peer routes). Authenticate the source shards first (`verify_hf_cache.py`). Pin `VISION_BIAS_SHA256`
+  and `VISION_SUMS_SHA256` on both ranks. The latter is the SHA-256 of the file `$VISION_DIR/SHA256SUMS` itself.
+  `serve_check` verifies the bias on both ranks. Rank 0 also verifies the listed files and the digest of the list.
+  Both ranks receive `TF_DS_VISION_ID` as the first 16 hex digits of each digest, bias first, separated by a hyphen.
+  This identifies the vision assets in the handshake and sf-disk namespace.
 - **Memory:** rank 0 holds the weights (926 MiB) and a workspace for the largest picture (1021 cells, 9189 patches:
   324 MiB), a 10 MiB span buffer, and both ranks 4096 image rows (40 MiB; 10,240 B a row) from the open, so an image
-  request allocates nothing on the device. Those rows are a request's cap: rank 0 refuses a request whose pictures'
-  spans add up to more (`TooManyImageRows`, before its encode), `setImages` never reallocates on HIP, and rank 1 rejects
-  a `fill_images` frame past the cap as a bad frame. `TF_DS_IMAGE_TOKENS` (rank 1 `--image-tokens`, serve.conf
-  `MAX_IMAGE_TOKENS`, 1024 .. 65536) sets the rows; both ranks must agree, and the handshake's plan text says
-  ` image_tokens=N` when it is not 4096. A request that fills them holds about as much host RAM again on each rank
+  request allocates nothing on the device. Those rows cap the uncached image tokens in one prompt pass.
+  `setImages` never reallocates on HIP, and rank 1 rejects a `fill_images` frame past the cap as a bad frame.
+  Set `MAX_IMAGE_TOKENS` in serve.conf (1,024–65,536) for both ranks. Rank 0 gets `TF_DS_IMAGE_TOKENS` and
+  rank 1 gets `--image-tokens`. The handshake includes `image_tokens=N` when N differs from the default 4,096.
+  A request that fills them holds about as much host RAM again on each rank
   while its rows are read and sent (rank 1 frees a buffer past the default size after the request; rank 0's encoder
   rows and payloads come on top).
 - **Pair:** rank 0 runs the tower before `fill_begin` and sends the span rows (`fill_images`, 32 KiB pieces); rank 1
@@ -429,17 +429,19 @@ tower on rank 0. Everything above about `text` still holds: a text rank opens, l
   its rows are ready; queued requests without images go first meanwhile, in their order, and other streams keep
   decoding. The prompt pass then takes the ready rows (it never runs the tower). A cancelled request's job is dropped
   (one being encoded is freed when its picture is done); a failed encode is that request's error at its prompt pass.
-  Pictures whose spans end before the RAM prompt cache's resume point at submit are not encoded; if the pass resumes
+  Pictures whose spans end at or before the RAM prompt cache's resume point at submit are skipped. If the pass resumes
   earlier (the state was evicted, went stale, or a disk resume failed), it asks the thread for them and waits.
-- **A request's limits** (each refusal a 400 `invalid_request_error`, before the request queues):
+- **A request's limits** (the server checks count, pixels and dimensions during preparation):
   - **Count:** at most `--vision-max-images` image parts (32 unless set; serve.conf `MAX_IMAGES`), every message's
     included (earlier turns, tool results). They are counted before any part's base64 is read, on every image route
     (chat, completions with messages, `/v1/messages` and its count_tokens, `/v1/responses`, `/v1/tokenize`).
   - **Pixels:** at most 134,217,728 decoded pixels in all, the same as one picture may have (picture.zig's PNG decoder
     and Pillow, at twice Pillow's `MAX_IMAGE_PIXELS`, both refuse a picture past it). The decoded sizes count, not the
     header's; the request is refused at the picture that crosses it, and no later picture is decoded.
-  - **Image tokens:** at most the rows both ranks reserve (4,096 unless `MAX_IMAGE_TOKENS` is set), summed as the
-    pictures are prepared and refused at the picture that crosses it.
+  - **Image tokens:** the engine checks the cap after accounting for prompt-cache reuse. A picture ending at or
+    before the resume point costs no rows. One spanning the boundary counts in full, as do all later pictures,
+    even on an encoder cache hit. Rank 0 rechecks the cap if the prefix shortens or fails to restore. Excess rows
+    give `TooManyImageRows` (HTTP 400). The server can prepare the entire history before this check.
   - **Thin pictures:** a picture too thin to keep one row or column once fitted to its grid (85,764:1 or wider, or
     42,924:1 or taller) is refused, as Pillow refuses a resize to a zero side.
   - A picture's decode buffers (RGB, padded RGB, patches) are freed once it is prepared; the request keeps only its

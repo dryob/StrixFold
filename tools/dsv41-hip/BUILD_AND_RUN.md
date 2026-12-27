@@ -127,6 +127,12 @@ their time is only known to lie between the stamped lines around them.
   [GETTING-STARTED.md, Longer context](../../docs/GETTING-STARTED.md#longer-context).
 - **Drafts:** `DRAFTS=1` (the default) turns on DSpark drafting, which the published speeds need: on our pair the
   `bench` code prompt writes 74.5 tok/s with it and about 33 without. It gives exactly the same text as `DRAFTS=0`.
+- **Output-head row scale:** To try scaling the `</think>` row, set `TF_DS_HEAD_ROW_SCALE=128822:1.05` in the shared
+  `serve.conf` (or in both rank processes' environments when launching them directly). The setting accepts comma-separated
+  `TOKEN:FACTOR` pairs with decimal token IDs below the model vocabulary size and factors in `(0, 4]`. Invalid pairs and
+  repeated IDs are logged and ignored; the first valid pair for each token wins. Only the rank that owns a token changes
+  its in-memory EXL3 F16 output scale. The target and DSpark use that same head; the rank caches are unchanged.
+  Leave the setting unset for stock behavior.
 - **Times in the logs:** `LOG_TIME=1` starts each line of `rank0.log` and `rank1.log` with its UTC time (off by
   default; the configuration is in the handshake, so both boxes switch together).
 

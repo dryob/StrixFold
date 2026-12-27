@@ -9,14 +9,14 @@
 #            1. both ranks resolved and checked (check): the same deploy commit, kit manifest and config on both
 #            2. the GPU locks, all or nothing: node0's (waiting up to LOCK_WAIT_S), then node1's within
 #               LOCK_PAIR_S; if node1's is busy, node0's is released and the pair retried after 30 s (LOCK_TRIES times);
-#               held for the run
+#               each watcher waits LOCK_STARTUP_S (default 180 s) for its rank PID, then holds through rank exit
 #            3. rank 1 started (it loads, then waits for rank 0's link), then rank 0
 #            4. ready: rank 0's /health and the probe chat request answered (PROBE_EXPECT in the reply), rank 1 linked
 #            5. BENCH=1: the timed request inside quiet windows (the optional QUIET_BIN hook on: node0, then node1;
 #               off on both after):
 #               TTFT, prefill and decode tok/s, the server's /metrics, load on both boxes before and after
 #            RUN/first_light.json: both resolved configurations, the probe, the timed run, uptime on both boxes.
-#            Any failure takes the run down again (exit 1).
+#            Once both locks are held, a startup failure takes the run down again (exit 1).
 #   down     RUN/stopping written, then rank 0 stopped cleanly (SIGTERM: the engine closes, rank 1 hears done and
 #            leaves with exit 0; without the marker a peer that goes away is exit 1), rank 1 stopped if it has not
 #            left, both locks released
@@ -63,9 +63,11 @@ down() {
   local i
   for i in $(seq 1 "$STOP_TIMEOUT_S"); do [ -z "$(serve_pid "$RUN/rank1.pid")" ] && break; sleep 1; done
   ./serve-rank1.sh stop
-  ./serve-rank1.sh unlock
-  r0 unlock
+  local released=0
+  ./serve-rank1.sh unlock || released=1
+  r0 unlock || released=1
   set -e
+  return "$released"
 }
 
 # the latest run, before a new one: still up, it is said (no new run while it holds both GPUs); its rank 0 gone without a
@@ -111,15 +113,16 @@ wire = f"rdma (devices {ea.get('TF_RDMA_DEVICES') or ea.get('TF_RDMA_IFNAME') or
 print(f"both ranks: deploy {a['deploy']['commit'][:12]}, kit {a['kit_manifest_sha256'][:12]}, config {a['config_sha256'][:12]}, collectives {wire}")
 PY
   mtu_check
-  trap 'echo "first light failed: taking run $RUN_ID down" >&2; down; exit 1' ERR
   local try
   for try in $(seq 1 "${LOCK_TRIES:-20}"); do
     r0 lock
     ./serve-rank1.sh lock "${LOCK_PAIR_S:-60}" && break
     r0 unlock
-    [ "$try" -lt "${LOCK_TRIES:-20}" ] || { trap - ERR; die "node1's GPU lock stayed busy (${LOCK_TRIES:-20} tries)"; }
+    [ "$try" -lt "${LOCK_TRIES:-20}" ] || die "node1's GPU lock stayed busy (${LOCK_TRIES:-20} tries)"
     sleep 30
   done
+  # A failed acquisition can be a second up with the same RUN_ID. Only the owner may tear down the run.
+  trap 'trap - ERR; echo "first light failed: taking run $RUN_ID down" >&2; down; exit 1' ERR
   ./serve-rank1.sh start --locked
   r0 start --locked
   # (not a pipe: a failure in a pipeline's subshell would take the run down twice)
