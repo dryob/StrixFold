@@ -24,6 +24,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "abi.h"
+#include "wmma_layout.h"
 
 typedef uint32_t tf_u32x4 __attribute__((ext_vector_type(4)));
 typedef uint32_t tf_u32x2 __attribute__((ext_vector_type(2)));
@@ -39,7 +40,7 @@ constexpr int WP = 25;                                 // a column's 24 weights 
 
 template <class T> __device__ inline TF_GLOBAL T* gp(uint64_t a) { return (TF_GLOBAL T*)a; }
 
-__device__ inline void lds_sync() { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
+using tf_ds_wmma::lds_sync;
 
 // fp32 -> bf16 bits, round to nearest even; NaN stays NaN
 __device__ inline uint32_t bf16_rne(float f) {
