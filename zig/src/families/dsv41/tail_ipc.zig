@@ -2,6 +2,7 @@ const std = @import("std");
 const c = std.c;
 
 const count = 4096;
+const tcp_prefix = "tcp://";
 const request_magic = "TFP14IN2";
 const response_magic = "TFP14OK2";
 const Header = [8 + 6 * @sizeOf(u64)]u8;
@@ -26,13 +27,46 @@ pub const Client = struct {
 
     pub fn connect(self: *Client, path: []const u8) !void {
         if (self.fd >= 0) return error.AlreadyConnected;
+        if (std.mem.startsWith(u8, path, tcp_prefix)) {
+            const token = std.mem.span(c.getenv("TF_DS_TAIL_TOKEN") orelse return error.MissingTailToken);
+            return self.connectTcp(path[tcp_prefix.len..], token);
+        }
         const addr = try unixAddress(path);
+        try self.dial(c.AF.UNIX, @ptrCast(&addr), @sizeOf(c.sockaddr.un), try self.operationDeadline());
+    }
+
+    fn connectTcp(self: *Client, endpoint: []const u8, token: []const u8) !void {
+        if (token.len == 0) return error.MissingTailToken;
+        const sep = std.mem.lastIndexOfScalar(u8, endpoint, ':') orelse return error.InvalidSocketPath;
+        const alloc = std.heap.c_allocator;
+        const host = try alloc.dupeSentinel(u8, endpoint[0..sep], 0);
+        defer alloc.free(host);
+        const port = try alloc.dupeSentinel(u8, endpoint[sep + 1 ..], 0);
+        defer alloc.free(port);
+        var hints = std.mem.zeroes(c.addrinfo);
+        hints.family = c.AF.INET;
+        hints.socktype = c.SOCK.STREAM;
+        var res: ?*c.addrinfo = null;
+        if (@backingInt(c.getaddrinfo(host.ptr, port.ptr, &hints, &res)) != 0) return error.ConnectFailed;
+        const addr = res orelse return error.ConnectFailed;
+        defer c.freeaddrinfo(addr);
+
         const deadline = try self.operationDeadline();
-        const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.NONBLOCK | c.SOCK.CLOEXEC, 0);
+        try self.dial(c.AF.INET, addr.addr.?, addr.addrlen, deadline);
+        errdefer self.close();
+        var frame: [16]u8 = undefined;
+        @memcpy(frame[0..8], "TFP14TK1");
+        std.mem.writeInt(u64, frame[8..16], token.len, .little);
+        try transfer(.write, self.fd, &frame, deadline);
+        try transfer(.write, self.fd, token, deadline);
+    }
+
+    fn dial(self: *Client, family: c_uint, addr: *const c.sockaddr, size: c.socklen_t, deadline: u64) !void {
+        const fd = c.socket(family, c.SOCK.STREAM | c.SOCK.NONBLOCK | c.SOCK.CLOEXEC, 0);
         if (fd < 0) return error.SocketFailed;
         errdefer _ = c.close(fd);
 
-        const rc = c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un));
+        const rc = c.connect(fd, addr, size);
         if (rc != 0) {
             // Linux AF_UNIX reports EAGAIN for a full backlog, not an in-progress connect.
             if (c.errno(rc) != .INPROGRESS) return error.ConnectFailed;
@@ -51,6 +85,21 @@ pub const Client = struct {
     pub fn claim(self: *Client, path: []const u8, edit_id: ?u64) !void {
         try self.connect(path);
         try self.admit(edit_id);
+    }
+
+    /// A missing TCP helper leaves fits() false. Keep the local slab boot
+    /// contract and all pack identity checks unchanged.
+    pub fn claimForPrefill(self: *Client, path: []const u8, edit_id: ?u64) !void {
+        self.claim(path, edit_id) catch |err| {
+            if (!std.mem.startsWith(u8, path, tcp_prefix)) return err;
+            switch (err) {
+                error.ConnectFailed, error.Disconnected, error.Timeout, error.SocketFailed => {
+                    self.close();
+                    std.log.warn("P14 TCP helper unavailable ({s}), prefilling on TP2", .{@errorName(err)});
+                },
+                else => return err,
+            }
+        };
     }
 
     /// First layer 18 greets TFP14UP2/UP3; another greets TFP14UP4 + u64 first, bound flag, edit id; else refused.
@@ -467,4 +516,38 @@ test "submit fails closed after write backpressure or a broken pipe" {
         try std.testing.expectError(if (broken) error.Disconnected else error.Timeout, client.submit(test_ticket, body));
         try std.testing.expectError(error.NotConnected, client.submit(test_ticket, body));
     }
+}
+
+test "TCP admission sends the token first and a disconnect leaves the tail unavailable" {
+    const listener = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
+    try std.testing.expect(listener >= 0);
+    defer _ = c.close(listener);
+    var address: c.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    var size: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.bind(listener, @ptrCast(&address), size));
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&address), &size));
+    var buf: [32]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{std.mem.bigToNative(u16, address.port)});
+    var client: Client = .{};
+    defer client.close();
+    // Bound but not listening, so no other process can take this port.
+    try std.testing.expectError(error.ConnectFailed, client.connectTcp(endpoint, "test"));
+    try std.testing.expectEqual(@as(c.fd_t, -1), client.fd);
+    try std.testing.expectEqual(@as(c_int, 0), c.listen(listener, 1));
+    try client.connectTcp(endpoint, "test");
+    const fd = c.accept4(listener, null, null, c.SOCK.CLOEXEC);
+    try std.testing.expect(fd >= 0);
+    defer _ = c.close(fd);
+    var frame: [20]u8 = undefined;
+    try transfer(.read, fd, &frame, try client.operationDeadline());
+    try std.testing.expectEqualSlices(u8, "TFP14TK1\x04\x00\x00\x00\x00\x00\x00\x00test", &frame);
+    try fixtureSend(fd, "TFP14UP2");
+    try client.admit(null);
+    client.pending = test_ticket;
+    try fixtureSend(fd, test_response ++ "short");
+    try std.testing.expectEqual(@as(c_int, 0), c.shutdown(fd, std.os.linux.SHUT.WR));
+    const out = try std.testing.allocator.alloc(u8, output_bytes);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectError(error.Disconnected, client.receive(test_ticket, out));
+    try std.testing.expect(client.pending == null and client.fd == -1);
 }

@@ -86,7 +86,7 @@ void replay(Backend& b,const fs::path& in,const fs::path& out) {
 
 int main(int argc,char** argv) try {
     if(argc<3) {
-        std::cerr<<"p14-cuda warmup PACK | replay PACK INPUT_DIR OUTPUT_DIR [STOP_LAYER]\n";
+        std::cerr<<"p14-cuda warmup PACK | replay PACK INPUT_DIR OUTPUT_DIR [STOP_LAYER] | serve PACK ENDPOINT\n";
         return 2;
     }
     std::string mode=argv[1];
@@ -100,5 +100,10 @@ int main(int argc,char** argv) try {
     std::cerr<<"warmup ok first="<<b.first<<" stop="<<b.stop<<" allocated="<<b.mem.allocated
              <<" free="<<free<<" total="<<total<<std::endl;
     if(mode=="replay" && argc>=5) p14::replay(b,argv[3],argv[4]);
-    else if(mode!="warmup") return 2;
+    else if(mode=="serve" && argc==4) {
+        p14::Server server(b,argv[3],b.pack.limit,b.pack.edit_id);
+        std::cout<<"READY"<<std::endl;
+        server.join();
+        return server.failed()?1:0;
+    } else if(mode!="warmup") return 2;
 } catch(const std::exception& e) { std::cerr<<e.what()<<std::endl; return 1; }

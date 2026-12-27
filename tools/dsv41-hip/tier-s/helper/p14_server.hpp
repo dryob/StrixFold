@@ -4,6 +4,12 @@
 #include <atomic>
 #include <bit>
 #include <cerrno>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +22,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <netdb.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -57,6 +64,22 @@ class Listener {
     std::string name_;
     std::optional<struct stat> owned_;
 public:
+    void open_tcp(const std::string& endpoint) {
+        const auto sep = endpoint.rfind(':');
+        if (sep == std::string::npos) throw std::invalid_argument("P14: expected tcp://host:port");
+        addrinfo hints{}, *address = nullptr;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        const int rc = ::getaddrinfo(endpoint.substr(0, sep).c_str(), endpoint.c_str() + sep + 1, &hints, &address);
+        if (rc) throw std::runtime_error(::gai_strerror(rc));
+        const std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> owned(address, ::freeaddrinfo);
+        socket_.set(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+        if (socket_.get() < 0) sys_error("P14 TCP socket");
+        const int one = 1;
+        ::setsockopt(socket_.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (::bind(socket_.get(), address->ai_addr, address->ai_addrlen) < 0) sys_error("P14 TCP bind");
+        if (::listen(socket_.get(), 1) < 0) sys_error("P14 TCP listen");
+    }
     // Separate initialization allows RAII cleanup even if listen/chmod/thread creation fails.
     void open(const char* path) {
         sockaddr_un addr{};
@@ -132,6 +155,7 @@ class Server {
     const uint64_t max_tokens_;
     const std::optional<uint64_t> edit_id_;
     detail::Listener listener_;
+    std::string token_; // Only TCP has a client prelude.
     detail::Fd wake_;
     std::atomic<bool> stop_{false};
     std::thread worker_;
@@ -164,7 +188,65 @@ class Server {
         return size == 0;
     }
 
+    bool authenticate(int fd) const {
+        // Compare the length before reading the token. Never allocate from wire data.
+        std::array<uint8_t, 16> frame{};
+        if (!transfer<false>(fd, frame.data(), frame.size()) || std::memcmp(frame.data(), "TFP14TK1", 8))
+            return false;
+        uint64_t size = 0;
+        for (unsigned i = 0; i < 8; ++i) size |= uint64_t(frame[8 + i]) << (8 * i);
+        if (size != token_.size()) return false;
+        std::string peer(token_.size(), '\0');
+        if (!transfer<false>(fd, reinterpret_cast<uint8_t*>(peer.data()), peer.size())) return false;
+        unsigned diff = 0;
+        for (size_t i = 0; i < peer.size(); ++i) diff |= unsigned(peer[i] ^ token_[i]);
+        return diff == 0;
+    }
+
+    // TCP streams can carry several requests before the client reads replies.
+    // Own each completed image until sent. A full send buffer must not prevent
+    // receiving the next input, or both endpoints could block in send().
+    class Replies {
+        Server& server_;
+        int fd_;
+        std::mutex mutex_;
+        std::condition_variable changed_;
+        std::deque<std::vector<uint8_t>> fifo_;
+        bool done_ = false;
+        std::thread writer_;
+        void write() {
+            for (;;) {
+                std::unique_lock lock(mutex_);
+                changed_.wait(lock, [&] { return done_ || !fifo_.empty(); });
+                if (fifo_.empty()) return;
+                auto bytes = std::move(fifo_.front());
+                fifo_.pop_front();
+                lock.unlock();
+                if (!server_.template transfer<true>(fd_, bytes.data(), bytes.size())) {
+                    ::shutdown(fd_, SHUT_RDWR); // wake the request reader
+                    return;
+                }
+            }
+        }
+    public:
+        Replies(Server& server, int fd) : server_(server), fd_(fd), writer_([this] { write(); }) {}
+        ~Replies() {
+            { std::lock_guard lock(mutex_); done_ = true; }
+            changed_.notify_one();
+            writer_.join();
+        }
+        void push(const detail::Header& header, const uint8_t* body, size_t size) {
+            std::vector<uint8_t> frame(header.size() + size);
+            std::memcpy(frame.data(), header.data(), header.size());
+            std::memcpy(frame.data() + header.size(), body, size);
+            { std::lock_guard lock(mutex_); fifo_.push_back(std::move(frame)); }
+            changed_.notify_one();
+        }
+    };
+
     void serve(int fd) {
+        std::optional<Replies> pending;
+        if (!token_.empty()) pending.emplace(*this, fd);
         bool first = true;
         uint64_t generation = 0, slot = 0, base = 0, last_id = 0;
         uint64_t start = 0;
@@ -204,9 +286,9 @@ class Server {
             auto* output = backend_.output();
             // Echo every identity byte unchanged and publish nothing before both halves complete.
             std::memcpy(header.data(), "TFP14OK2", 8);
-            if (!transfer<true>(fd, header.data(), header.size()) ||
-                !transfer<true>(fd, output, reply_bytes(backend_)))
-                return;
+            if (pending) pending->push(header, output, reply_bytes(backend_));
+            else if (!transfer<true>(fd, header.data(), header.size()) ||
+                     !transfer<true>(fd, output, reply_bytes(backend_))) return;
             first = false;
             start += batch_rows;
             last_id = id;
@@ -221,6 +303,7 @@ class Server {
                 std::perror("P14 accept");
                 break;
             }
+            if (!token_.empty() && !authenticate(peer.get())) continue;
             // One accepted rank per helper process. A queued second connection
             // cannot complete the boot handshake or touch this process's slab.
             ::shutdown(listener_.fd(), SHUT_RDWR);
@@ -259,20 +342,34 @@ class Server {
     }
 
 public:
+    // A listener bound to TCP port zero gets a kernel-assigned port.
+    uint16_t tcp_port() const {
+        sockaddr_in addr{};
+        socklen_t len = sizeof(addr);
+        if (::getsockname(listener_.fd(), reinterpret_cast<sockaddr*>(&addr), &len) < 0)
+            detail::sys_error("P14 TCP port");
+        return ntohs(addr.sin_port);
+    }
     bool ended() const { return ended_.load(std::memory_order_acquire); }
-    Server(Backend& backend, const char* unix_path, uint64_t max_tokens,
+    Server(Backend& backend, const char* endpoint, uint64_t max_tokens,
            std::optional<uint64_t> edit_id = std::nullopt)
         : backend_(backend), max_tokens_(max_tokens), edit_id_(edit_id) {
         if (max_tokens < batch_rows || max_tokens > (uint64_t{1} << 32))
             throw std::invalid_argument("P14: max_tokens must hold a batch and fit L14 cidx");
         wake_.set(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
         if (wake_.get() < 0) detail::sys_error("P14 eventfd");
-        listener_.open(unix_path);
+        if (endpoint && !std::strncmp(endpoint, "tcp://", 6)) {
+            const char* token = std::getenv("TF_DS_TAIL_TOKEN");
+            if (!token || !*token) throw std::invalid_argument("P14 TCP needs TF_DS_TAIL_TOKEN");
+            token_ = token;
+            listener_.open_tcp(endpoint + 6);
+        } else listener_.open(endpoint);
         worker_ = std::thread([this] { loop(); });
     }
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
     bool failed() const { return failed_.load(); }
+    void join() { if (worker_.joinable()) worker_.join(); }
     void stop_and_join() {
         if (!worker_.joinable()) return;
         stop_.store(true);

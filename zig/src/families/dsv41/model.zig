@@ -822,7 +822,7 @@ pub const Model = struct {
             };
         }
         if (tail_socket) |socket| {
-            try m.tail.client.claim(std.mem.span(socket), if (r9_edit.require_bound) r9_edit.id else null);
+            try m.tail.client.claimForPrefill(std.mem.span(socket), if (r9_edit.require_bound) r9_edit.id else null);
         }
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
         if (weights.draft_experts_r9700) {

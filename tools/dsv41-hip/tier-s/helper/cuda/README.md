@@ -59,3 +59,41 @@ The CUDA executable shares the HIP backend's pack loader, schedule, edits,
 P14 math and KV layout. It runs both shards of each tail layer on one GPU.
 It has no shared decode slab, drafter or logits head. The normal HIP build
 continues to use its own modules and build script.
+
+## Serve and verify a round trip
+
+`p14-cuda serve PACK ENDPOINT` warms the two halves, prints READY, accepts
+one admitted client and exits after disconnect. ENDPOINT is a Unix socket
+path in an owner-only 0700 directory or `tcp://host:port` (IPv4).
+Use the same endpoint in rank 0's `TF_DS_TAIL_SOCKET`. Pass
+`TF_DS_TAIL_LIVE=1` and the matching `TF_DS_TAIL_FROM` to both ranks,
+and the pack capacity in `TF_DS_TAIL_LIMIT` to rank 0. These variables
+must reach the final rank environment. The stock tail-live launcher still
+selects the local Unix socket.
+
+For TCP, supply the same nonempty `TF_DS_TAIL_TOKEN` in the helper and
+rank 0 environments. The client sends `TFP14TK1`, a little-endian u64
+token byte count, then those bytes. The token and tensors travel in cleartext.
+Use a trusted network. After admission the existing UP2/3/4, IN2 and OK2
+frames are unchanged. Unix sockets have no token prelude. TCP can send
+completed snapshots on a separate thread while the next batch runs. The
+rank scheduler retains its existing single exchange and two staging slots.
+A failed TCP connection leaves the helper unavailable for that boot. A
+failed exchange still closes the stream and rewinds to the last commit.
+
+To benchmark without running the ranks, use the replay inputs in wire
+format and the matching offline output directory. From the repository root
+build the client with the repository's pinned Zig and point it at a fresh
+server with the same token and endpoint settings as rank 0.
+
+```sh
+zig build-exe -lc -O ReleaseFast --dep ipc \
+  -Mroot=tools/dsv41-hip/tier-s/helper/cuda/roundtrip.zig \
+  -Mipc=zig/src/families/dsv41/tail_ipc.zig -femit-bin="$OUT/roundtrip"
+P14_INPUT="$OUT/in18" P14_EXPECTED="$OUT/results" P14_BATCHES=1 \
+  P14_EDIT_ID="$EDIT_HEX" "$OUT/roundtrip" 2> "$OUT/roundtrip.csv"
+```
+
+P14_EDIT_ID is the bound pack edit ID as hex digits. Omit the variable
+for an unbound pack. The client checks every byte and times 4,096-row
+requests from submission to full reply, excluding file I/O and admission.

@@ -61,6 +61,13 @@ struct Client {
             check(!std::memcmp(hello, "\x01\x02\x03\x04\x05\x06\x07\x08", 8), "pack edit identity");
         }
     }
+    explicit Client(uint16_t port) : fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        check(fd >= 0 && ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "TCP connect");
+    }
     ~Client() { ::close(fd); }
     void send(const void* p, size_t size) const {
         auto* bytes = static_cast<const uint8_t*>(p);
@@ -408,6 +415,39 @@ void shutdown_and_ownership() {
     Client c(path.path); // The old idle listener must not unlink its replacement.
 }
 
+void tcp_pipeline() {
+    Backend b;
+    check(!::setenv("TF_DS_TAIL_TOKEN", "test", 1), "token");
+    p14::Server server(b, "tcp://127.0.0.1:0", 3*4096);
+    const auto port = server.tcp_port();
+    const char auth[] = "TFP14TK1\x04\0\0\0\0\0\0\0";
+    {
+        Client stranger(port);
+        stranger.send(auth, 16);
+        stranger.send("nope", 4);
+        stranger.closed_without_reply();
+    }
+    Client rank(port);
+    const int small = 65536;
+    check(!::setsockopt(rank.fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)), "TCP receive buffer");
+    rank.send(auth, 16);
+    rank.send("test", 4);
+    char hello[8];
+    rank.read(hello, sizeof(hello));
+    check(!std::memcmp(hello, "TFP14UP2", 8), "TCP admission");
+    // Deliberately fill the return path. The backend must finish all three
+    // batches before the client begins to drain their distinct snapshots.
+    for (unsigned i = 0; i < 3; ++i) {
+        header(rank, request(1, i, 4096*i));
+        half(rank, 0, UINT32_MAX);
+        half(rank, 1, 1023);
+    }
+    b.await({"reset", "A", "compute0", "B", "compute2048", "0",
+             "A", "compute4096", "B", "compute6144", "4096",
+             "A", "compute8192", "B", "compute10240", "8192"});
+    for (unsigned i = 0; i < 3; ++i) reply(rank, request(1, i, 4096*i), i);
+}
+
 void backend_failure() {
     SocketPath path;
     Backend b;
@@ -433,7 +473,8 @@ int main() {
         recover_failed_batches();
         shutdown_and_ownership();
         backend_failure();
-        std::puts("P14 AF_UNIX integration tests passed (9 scenarios)");
+        tcp_pipeline();
+        std::puts("P14 AF_UNIX and TCP integration tests passed (10 scenarios)");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "P14 test: %s\n", e.what());
         return 1;
