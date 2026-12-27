@@ -34,6 +34,76 @@ fn servedModel() !Config {
     return Config.init(gpa, .{ .exact_width = 6, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 5, .window_costs = costs[0..6], .shared_costs = &costs, .mtp_step_ms = 0, .hidden_rows = true, .batch_rows = 16, .max_streams = 8, .draft_probabilities = true, .draft_streams = true }, 6, 5);
 }
 
+test "recurrent loop gates share a turn only at the same depth and each group gets served" {
+    try checkLoopBatches(false);
+    try checkLoopBatches(true);
+}
+
+fn checkLoopBatches(recurrent_loop: bool) !void {
+    var cfg = try model();
+    defer cfg.deinit(gpa);
+    cfg.pipelined = false; // dsv41 lands each token in verify, not a queued one-token round
+    cfg.recurrent_loop = recurrent_loop;
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var backend = target.backend();
+    var vtable = backend.vtable.*;
+    vtable.prefill_pair = struct {
+        fn prefill(ptr: *anyopaque, a: *sm.Stream, b: *sm.Stream) anyerror!bool {
+            const fake_target: *fake.Fake = @ptrCast(@alignCast(ptr));
+            try fake_target.backend().prefill(a);
+            try fake_target.backend().prefill(b);
+            return true;
+        }
+    }.prefill;
+    backend.vtable = &vtable;
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, backend, clock.clock());
+    defer engine.deinit();
+
+    var fast = try sm.Stream.init(gpa, .{ .id = "fast", .prompt = &.{1}, .max_new = 10, .drafts = false, .loop_policy = .off });
+    defer fast.deinit(gpa);
+    // Fake's second token for prompt {2} is 42, the close marker in this test.
+    var think = try sm.Stream.init(gpa, .{ .id = "think", .prompt = &.{2}, .max_new = 10, .drafts = false, .think_end = 42, .loop_policy = .think_only });
+    defer think.deinit(gpa);
+    var always = try sm.Stream.init(gpa, .{ .id = "always", .prompt = &.{3}, .max_new = 10, .drafts = false });
+    defer always.deinit(gpa);
+    const paired = try engine.fillPair(&fast, &think);
+    if (recurrent_loop) {
+        try std.testing.expect(paired == null);
+        try std.testing.expectEqual(@as(usize, 0), target.prefill_count);
+        try engine.addStream(&fast);
+        try engine.addStream(&think);
+    } else {
+        try std.testing.expectEqual([2]?anyerror{ null, null }, paired.?);
+    }
+    try engine.addStream(&always);
+
+    try engine.step();
+    try std.testing.expectEqual(@as(?u64, 1), fast.served);
+    if (!recurrent_loop) {
+        try std.testing.expectEqual(@as(?u64, 1), think.served);
+        try std.testing.expectEqual(@as(?u64, 1), always.served);
+        try std.testing.expectEqual(@as(usize, 3), target.max_verify_streams);
+        return;
+    }
+    try std.testing.expectEqual(@as(?u64, null), think.served);
+    try std.testing.expectEqual(@as(?u64, null), always.served);
+
+    try engine.step();
+    try std.testing.expectEqual(@as(?u64, 1), fast.served);
+    try std.testing.expectEqual(@as(?u64, 2), think.served);
+    try std.testing.expectEqual(@as(?u64, 2), always.served);
+
+    // The real verify/commit landed the close; the next turn groups this stream with fast.
+    try std.testing.expectEqual(@as(u32, 42), think.emitted()[1]);
+    try std.testing.expect(!think.wantsLoop());
+    try engine.step();
+    try std.testing.expectEqual(@as(?u64, 3), fast.served);
+    try std.testing.expectEqual(@as(?u64, 3), think.served);
+    try std.testing.expectEqual(@as(?u64, 2), always.served);
+}
+
 /// Every case's emitted tokens, the cases admitted together and stepped until done.
 fn run(cases: []const Case) ![][]u32 {
     return runWithBypass(cases, null);
@@ -85,6 +155,7 @@ const GuardCase = struct {
     drafts: bool = true,
     think_budget: u32 = 0,
     loop_guard: bool = true,
+    loop_novelty: ?sm.LoopNovelty = null,
     think_open: ?bool = null,
     cycle_after: usize = 70,
     pattern: []const u32 = &.{ 11, 12, 13 },
@@ -113,7 +184,7 @@ fn runGuard(cases: []const GuardCase, step_limit: usize) ![]GuardOut {
     defer gpa.free(proposers);
     for (cases, streams, proposers) |item, *s, *p| {
         p.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
-        s.* = try sm.Stream.init(gpa, .{ .id = "guard", .prompt = item.prompt, .max_new = item.max_new, .eos = &.{96}, .drafts = item.drafts, .proposer = p.proposer(), .think_budget = item.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .think_open = item.think_open, .loop_guard = item.loop_guard });
+        s.* = try sm.Stream.init(gpa, .{ .id = "guard", .prompt = item.prompt, .max_new = item.max_new, .eos = &.{96}, .drafts = item.drafts, .proposer = p.proposer(), .think_budget = item.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .think_open = item.think_open, .loop_guard = item.loop_guard, .loop_novelty = item.loop_novelty });
     }
     defer for (streams, proposers) |*s, *p| {
         s.deinit(gpa);
@@ -284,6 +355,52 @@ fn expectFakeHistory(s: *sm.Stream) !void {
     }
 }
 
+test "a backend that cannot draft now: one row a stream and no drafts, together or alone; drafts again once it can" {
+    var cfg = try servedModel();
+    defer cfg.deinit(gpa);
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var streams: [3]sm.Stream = undefined;
+    for (&streams, 0..) |*s, i| s.* = try sm.Stream.init(gpa, .{ .id = "nd", .prompt = if (i % 2 == 0) &p1 else &p2, .max_new = 48, .eos = &.{}, .drafts = true });
+    defer for (&streams) |*s| s.deinit(gpa);
+    target.no_drafts = true;
+    // joining: no drafts asked (depth 0), as a stream joining at the bypass load
+    for (&streams) |*s| try engine.addStream(s);
+    for (&streams) |*s| try std.testing.expectEqual(@as(u32, 0), s.next.?.count);
+    try std.testing.expectEqual(@as(u64, 0), target.positive_depth_requests);
+    // shared rounds: a row a stream, a token a round
+    for (0..3) |_| try engine.step();
+    try std.testing.expectEqual(@as(usize, 3), target.max_verify_rows);
+    try std.testing.expectEqual(@as(u64, 0), target.positive_depth_requests);
+    for (&streams) |*s| try std.testing.expectEqual(@as(usize, 4), s.emitted().len);
+    // a stream alone: the same
+    streams[1].paused = true;
+    streams[2].paused = true;
+    try engine.step();
+    try std.testing.expectEqual(@as(usize, 5), streams[0].emitted().len);
+    try std.testing.expectEqual(@as(u32, 0), streams[0].next.?.count);
+    try std.testing.expectEqual(@as(u64, 0), target.positive_depth_requests);
+    // the head can draft again: this round still verifies one row (nothing is held), then asks for drafts
+    target.no_drafts = false;
+    try engine.step();
+    try std.testing.expectEqual(@as(usize, 6), streams[0].emitted().len);
+    try std.testing.expect(target.positive_depth_requests > 0);
+    try std.testing.expect(streams[0].next.?.count > 0);
+    // and held drafts are dropped when it cannot again: the next round is one row
+    target.no_drafts = true;
+    try engine.step();
+    try std.testing.expectEqual(@as(usize, 7), streams[0].emitted().len);
+    try std.testing.expectEqual(@as(u32, 0), streams[0].next.?.count);
+    target.no_drafts = false;
+    streams[1].paused = false;
+    streams[2].paused = false;
+    while (engine.activeCount() > 0) try engine.step();
+    for (&streams) |*s| try expectFakeHistory(s);
+}
+
 test "draft bypass refuses unsupported backends and invalid thresholds" {
     var cfg = try model();
     defer cfg.deinit(gpa);
@@ -352,6 +469,46 @@ test "the loop guard matches drafted and plain, reports its period, and answers 
     const off = try runGuard(&.{.{ .prompt = &p2, .loop_guard = false, .think_open = true }}, 5000);
     defer freeGuard(off);
     try std.testing.expect(off[0].finished and off[0].reason == .length and off[0].emitted.len == 400);
+}
+
+test "the novelty loop guard closes aperiodic paraphrases but not fresh reasoning" {
+    const Word = enum(u32) { wait = 100, maybe, the, bug, is, in, this, function, hang, on, perhaps, error_word, comes, from, dispatch };
+    // Each synthetic token stands for a word. Thue-Morse chooses between two paraphrases
+    // without a short exact period: "Wait, maybe the bug is in this function" /
+    // "Hang on, perhaps the error comes from dispatch".
+    const phrases = [2][8]Word{
+        .{ .wait, .maybe, .the, .bug, .is, .in, .this, .function },
+        .{ .hang, .on, .perhaps, .the, .error_word, .comes, .from, .dispatch },
+    };
+    var loop: [1024]u32 = undefined;
+    var fresh: [1024]u32 = undefined;
+    for (0..128) |i| {
+        const phrase = phrases[@popCount(i) % 2];
+        for (phrase, 0..) |word, j| {
+            loop[i * 8 + j] = @backingInt(word);
+            fresh[i * 8 + j] = if (j == 7) @intCast(1000 + i) else @backingInt(word);
+        }
+    }
+    const prefix_len = 704; // 64 tokens to learn the vocabulary, then ten low-novelty windows
+    for ([_]bool{ false, true }) |drafts| {
+        const guarded = try runGuard(&.{.{ .prompt = &p2, .cycle_after = 0, .max_new = loop.len, .pattern = &loop, .loop_novelty = .{}, .drafts = drafts }}, 5000);
+        defer freeGuard(guarded);
+        try std.testing.expectEqual(sm.Reason.stop, guarded[0].reason);
+        try std.testing.expectEqual(@as(?u32, null), guarded[0].period);
+        try std.testing.expectEqualSlices(u32, loop[0..prefix_len], guarded[0].emitted[0..prefix_len]);
+        try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, guarded[0].emitted[prefix_len..]);
+    }
+    const cases = [_]GuardCase{
+        .{ .prompt = &p2, .cycle_after = 0, .max_new = fresh.len, .pattern = &fresh, .loop_novelty = .{} },
+        .{ .prompt = &p2, .cycle_after = 0, .max_new = loop.len, .pattern = &loop },
+        .{ .prompt = &p2, .cycle_after = 0, .max_new = loop.len, .pattern = &loop, .loop_novelty = .{}, .loop_guard = false, .think_open = true },
+    };
+    for (cases) |case| {
+        const uncut = try runGuard(&.{case}, 5000);
+        defer freeGuard(uncut);
+        try std.testing.expectEqual(sm.Reason.length, uncut[0].reason);
+        try std.testing.expectEqualSlices(u32, case.pattern, uncut[0].emitted);
+    }
 }
 
 test "a cycle in the answer does not refire or reclose" {
@@ -451,8 +608,14 @@ const p3 = [_]u32{ 2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4 }; // p1's length: the fake's
 
 /// One or two streams on the fake target (copies fire 20 tokens in): no head drafts exactly before a copy window.
 fn runCopies(prompts: []const []const u32, drafts: bool, served: bool, sampling: ?Sampling) !CopyRun {
+    return runCopiesWith(prompts, drafts, served, sampling, true);
+}
+
+/// `no_head`: Config.copy_no_head (TF_LANES_COPY_NO_HEAD); off, a copy ahead still asks the head for one draft.
+fn runCopiesWith(prompts: []const []const u32, drafts: bool, served: bool, sampling: ?Sampling, no_head: bool) !CopyRun {
     var cfg = if (served) try servedModel() else try model();
     defer cfg.deinit(gpa);
+    cfg.copy_no_head = no_head;
     var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 20, .probe_prompt = p1.len };
     defer target.deinit();
     var clock: fake.FixedClock = .{};
@@ -478,7 +641,7 @@ fn runCopies(prompts: []const []const u32, drafts: bool, served: bool, sampling:
     errdefer out.deinit();
     for (streams[0..prompts.len], 0..) |*s, i| {
         out.emitted[i] = try gpa.dupe(u32, s.emitted());
-        try std.testing.expectEqual(@as(i64, 0), missing[i].inner.silenced_rounds);
+        if (no_head) try std.testing.expectEqual(@as(i64, 0), missing[i].inner.silenced_rounds);
     }
     // per stream: the depth of the head request after its last round (null: none yet), and that round's outcome
     var depth: [2]?i64 = .{ null, null };
@@ -497,7 +660,7 @@ fn runCopies(prompts: []const []const u32, drafts: bool, served: bool, sampling:
                 out.head_rounds += 1;
                 out.resumed += @intFromBool(last_copy_missed[i]);
             }
-            if (depth[i]) |d| try std.testing.expectEqual(copy, d == 0);
+            if (no_head) if (depth[i]) |d| try std.testing.expectEqual(copy, d == 0);
         } else if (std.mem.eql(u8, kind, "round")) {
             const copy = std.mem.eql(u8, field(e, "kind").?.str, "copy");
             const missed = field(e, "path").?.u32s.len < field(e, "window").?.u32s.len;
@@ -526,4 +689,179 @@ test "no head pass before a copy window: replies stay the plain decode's, alone 
             }
         }
     }
+}
+
+test "copy_no_head off (the default) and on give the same replies" {
+    for ([_]?Sampling{ null, .{ .seed = 3, .temperature = 0.8, .top_k = 0, .top_p = 0.95 } }) |sampling| {
+        for ([_]bool{ false, true }) |served| {
+            const off = try runCopiesWith(&.{ &p1, &p3 }, true, served, sampling, false);
+            defer off.deinit();
+            const on = try runCopiesWith(&.{ &p1, &p3 }, true, served, sampling, true);
+            defer on.deinit();
+            try std.testing.expectEqualSlices(u32, off.emitted[0], on.emitted[0]);
+            try std.testing.expectEqualSlices(u32, off.emitted[1], on.emitted[1]);
+        }
+    }
+}
+
+fn runProposerFixes(fixed: bool, drafts: bool, shared: bool) ![]u32 {
+    const prompt: [8]u32 = @splat(7);
+    const pattern = [_]u32{ 7, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 };
+    const Corpus = @import("proposer.zig").Corpus;
+    var corpus = if (fixed) Corpus.initRanked(gpa, 1024) else Corpus.init(gpa, 1024);
+    defer corpus.deinit();
+    try corpus.add(&.{ 9, 7, 7, 7, 7, 7, 7, 7, 40, 41, 42, 43, 44, 45, 46 }); // shorter match, longer continuation
+    try corpus.add(&(prompt ++ [_]u32{ 60, 61, 62, 65, 66, 67 })); // older exact tie
+    try corpus.add(&(prompt ++ [_]u32{ 20, 21, 22, 55, 56, 57 })); // correct first copy, then a miss
+    try corpus.add(&(prompt ++ [_]u32{ 80, 81 })); // usable but shorter, even with a two-token draft cap
+    try corpus.add(&(prompt ++ [_]u32{ 7, 70 })); // longer match, one token left
+    try corpus.add(&(prompt ++ [_]u32{7})); // longer match, no continuation
+    var cfg = try servedModel();
+    defer cfg.deinit(gpa);
+    cfg.first_copy = 2;
+    cfg.max_copy = 2;
+    cfg.copy_no_head = true;
+    cfg.speculate_early = !shared;
+    var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = prompt.len, .pattern = &pattern };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var proposer = try SuffixLookup.init(gpa, .{ .corpus = &corpus, .copy_proposer_fixes = fixed, .window = 1, .silence_rounds = 2 });
+    defer proposer.deinit();
+    var a = try sm.Stream.init(gpa, .{ .id = "a", .prompt = &prompt, .max_new = pattern.len, .drafts = drafts, .proposer = if (drafts) proposer.proposer() else null });
+    defer a.deinit(gpa);
+    var b = try sm.Stream.init(gpa, .{ .id = "b", .prompt = &prompt, .max_new = pattern.len, .drafts = false });
+    defer b.deinit(gpa);
+    try engine.addStream(&a);
+    if (shared) try engine.addStream(&b);
+    try engine.step();
+    if (fixed) {
+        try std.testing.expectEqual(@as(i64, 1), proposer.corpus_proposals);
+        try std.testing.expectEqual(@as(i64, 2), proposer.accepted_tokens);
+    }
+    try engine.step();
+    if (fixed) {
+        try std.testing.expectEqual(@as(i64, 2), proposer.corpus_proposals);
+        try std.testing.expectEqual(@as(i64, 4), proposer.judged_tokens);
+        try std.testing.expectEqual(@as(i64, 2), proposer.silent_for); // next-depth probes did not spend it
+        try std.testing.expectEqual(@as(i64, 0), proposer.silenced_rounds);
+        target.fail_round.store(true, .release);
+        try std.testing.expectError(error.RoundFailed, engine.step());
+        try std.testing.expectEqual(@as(i64, 2), proposer.silent_for);
+        try engine.step();
+        try std.testing.expectEqual(@as(i64, 1), proposer.silent_for);
+        try engine.step();
+        try std.testing.expectEqual(@as(i64, 0), proposer.silent_for);
+        try std.testing.expectEqual(@as(i64, 2), proposer.silenced_rounds);
+    }
+    while (engine.activeCount() > 0) try engine.step();
+    return gpa.dupe(u32, a.emitted());
+}
+
+test "copy proposer fixes preserve normal committed IDs after selected corpus hits and round-based silence" {
+    for ([_]bool{ false, true }) |shared| {
+        const normal = try runProposerFixes(false, false, shared);
+        defer gpa.free(normal);
+        const legacy = try runProposerFixes(false, true, shared);
+        defer gpa.free(legacy);
+        const candidate = try runProposerFixes(true, true, shared);
+        defer gpa.free(candidate);
+        try std.testing.expectEqualSlices(u32, normal, legacy);
+        try std.testing.expectEqualSlices(u32, normal, candidate);
+    }
+}
+
+const AdaptiveCase = struct {
+    enabled: bool = true,
+    drafts: bool = true,
+    corpus: bool = false,
+    miss: bool = false,
+    selected: u32 = 0, // 0: lone; otherwise two live, this many selected
+    sampling: ?Sampling = null,
+    batch_rows: u32 = 16,
+    verify_rows: u32 = 16,
+    max_new: u32 = 68,
+};
+
+fn runAdaptive(c: AdaptiveCase, widths: [3]usize) !void {
+    const prefix = [_]u32{ 80, 81, 82, 83, 84, 85, 86, 87 };
+    var pattern: [64]u32 = undefined;
+    for (&pattern, 0..) |*id, i| id.* = @intCast(10 + i);
+    const match = prefix ++ pattern;
+    if (c.miss) pattern[9] = 79; // inside the first wide round
+    const own = match ++ prefix;
+    const prompt: []const u32 = if (c.corpus) &prefix else &own;
+    var corpus = @import("proposer.zig").Corpus.init(gpa, 1024);
+    defer corpus.deinit();
+    if (c.corpus) try corpus.add(&match);
+    var cfg = try Config.init(gpa, .{
+        .exact_width = 6,
+        .copy_only_rows = if (c.enabled) 48 else 0,
+        .mtp = true,
+        .speculate = true,
+        .speculate_early = false,
+        .drafts = 5,
+        .hidden_rows = true,
+        .batch_rows = c.batch_rows,
+        .max_streams = @max(1, c.selected),
+        .draft_streams = true,
+    }, c.verify_rows, 5);
+    defer cfg.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 6), cfg.family_width);
+    try std.testing.expectEqual(@as(u32, 5), cfg.most_drafts);
+    var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = prompt.len, .pattern = &pattern };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var log = ev.Log.init(gpa);
+    defer log.deinit();
+    engine.log = &log;
+    var proposer = try SuffixLookup.init(gpa, .{ .corpus = if (c.corpus) &corpus else null });
+    defer proposer.deinit();
+    var a = try sm.Stream.init(gpa, .{ .id = "a", .prompt = prompt, .max_new = c.max_new, .drafts = c.drafts, .sampling = c.sampling, .proposer = proposer.proposer() });
+    defer a.deinit(gpa);
+    var b = try sm.Stream.init(gpa, .{ .id = "b", .prompt = prompt, .max_new = 128, .drafts = false, .sampling = .{ .seed = 5, .temperature = 0.7 } });
+    defer b.deinit(gpa);
+    try engine.addStream(&a);
+    if (c.selected != 0) try engine.addStream(&b);
+    while (engine.activeCount() > 0) try engine.step();
+
+    // Independent plain target sequence, the same with adaptive ON/OFF.
+    try std.testing.expectEqual(@as(usize, c.max_new), a.emitted().len);
+    for (a.emitted(), 0..) |id, j| try std.testing.expectEqual(pattern[j % pattern.len], id);
+    if (c.selected != 0) {
+        try std.testing.expectEqual(@as(usize, c.selected), target.max_verify_streams);
+        try std.testing.expect(engine.shared_rounds > 0);
+        for (b.emitted(), 0..) |id, j| try std.testing.expectEqual(pattern[j % pattern.len], id);
+    }
+    if (c.corpus and c.drafts) try std.testing.expect(proposer.corpus_proposals > 0);
+    try std.testing.expect(target.max_draft_depth <= 5);
+    var i: usize = 0;
+    for (log.events.items) |event| {
+        if (!std.mem.eql(u8, field(event, "ev").?.str, "round")) continue;
+        if (!std.mem.eql(u8, field(event, "stream").?.str, "a")) continue;
+        try std.testing.expectEqual(widths[i], field(event, "window").?.u32s.len);
+        if (c.miss and c.enabled and i == 1) try std.testing.expectEqual(@as(usize, 3), field(event, "path").?.u32s.len);
+        i += 1;
+        if (i == widths.len) break;
+    }
+    try std.testing.expectEqual(widths.len, i);
+}
+
+test "adaptive copy: verified same-request and corpus matches grow in lone and single-selected rounds" {
+    try runAdaptive(.{}, .{ 6, 12, 16 });
+    try runAdaptive(.{ .corpus = true, .selected = 1 }, .{ 6, 12, 16 });
+    try runAdaptive(.{ .batch_rows = 13 }, .{ 6, 12, 13 });
+    try runAdaptive(.{ .verify_rows = 14 }, .{ 6, 12, 14 });
+    try runAdaptive(.{ .enabled = false, .corpus = true, .selected = 1 }, .{ 6, 6, 6 });
+}
+
+test "adaptive copy: first miss, short tail, sampled, actual multi-window and drafts off" {
+    try runAdaptive(.{ .miss = true }, .{ 6, 12, 3 }); // first miss breaks the match; the normal head resumes
+    try runAdaptive(.{ .max_new = 15 }, .{ 6, 6, 2 });
+    try runAdaptive(.{ .sampling = .{ .seed = 3, .temperature = 0.8 } }, .{ 6, 6, 6 });
+    try runAdaptive(.{ .selected = 2 }, .{ 6, 6, 6 });
+    try runAdaptive(.{ .drafts = false }, .{ 1, 1, 1 });
 }

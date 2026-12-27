@@ -57,6 +57,7 @@ pub const Engine = struct {
                 .plain_guard = cfg.plain_guard,
                 .node_probabilities = cfg.node_probabilities,
                 .batch_rows = cfg.batch_rows,
+                .copy_no_head = cfg.copy_no_head,
             },
         };
     }
@@ -95,8 +96,23 @@ pub const Engine = struct {
         return true;
     }
 
+    /// A declined pair leaves both untouched. Once prefilled, each stream enters independently (including cancellation).
+    pub fn fillPair(e: *Engine, a: *Stream, b: *Stream) !?[2]?anyerror {
+        if (a.edited != b.edited or a.isCancelled() or b.isCancelled()) return null;
+        if (e.cfg.recurrent_loop and a.wantsLoop() != b.wantsLoop()) return null;
+        _ = e.arena.reset(.retain_capacity);
+        for ([_]*Stream{ a, b }) |s| try trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) });
+        if (!try e.backend.vtable.prefill_pair.?(e.backend.ptr, a, b)) return null;
+        var results: [2]?anyerror = @splat(null);
+        for ([_]*Stream{ a, b }, &results) |s, *result| e.enter(s) catch |err| {
+            result.* = err;
+        };
+        return results;
+    }
+
     /// A stream whose prompt is in takes its first token and joins the rounds.
     fn enter(e: *Engine, s: *Stream) !void {
+        errdefer e.unread.clearRetainingCapacity();
         if (s.isCancelled()) { // cancelled in its last chunk: no first token
             e.backend.release(s);
             return error.Cancelled;
@@ -112,7 +128,8 @@ pub const Engine = struct {
         if (e.cfg.family_mtp and s.drafts) {
             // the head reads the prompt's last row and the first token, and drafts the one after it
             // a stream joining at the bypass load drafts nothing (its first shared round would drop the drafts)
-            const bypassed = e.cfg.draft_bypass_at != 0 and e.activeCount() + 1 >= e.cfg.draft_bypass_at;
+            // (nor one whose backend cannot draft now: Backend.noDrafts)
+            const bypassed = (e.cfg.draft_bypass_at != 0 and e.activeCount() + 1 >= e.cfg.draft_bypass_at) or e.backend.noDrafts();
             const d: u32 = if (bypassed) 0 else @intCast(try e.rule.depth(win.who(s)));
             asked = d;
             try e.backend.draft(&.{.{ .stream = s, .follow = &.{}, .first = feed, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = d }});
@@ -156,8 +173,16 @@ pub const Engine = struct {
         e.release(s);
     }
 
+    /// Release the decode lanes still owned by the engine, including any that finished mid-round.
+    pub fn discardLive(e: *Engine) void {
+        for (e.live.items) |s| e.release(s);
+        e.live.clearRetainingCapacity();
+    }
+
     /// One round for every live stream (Python `_family_step`).
     pub fn step(e: *Engine) !void {
+        // A later request must not resolve logged draws from lanes the host is about to discard.
+        errdefer e.unread.clearRetainingCapacity();
         _ = e.arena.reset(.retain_capacity);
         const a = e.arena.allocator();
         try trail.event(e, &.{ f("ev", str("step")), f("index", int(e.steps)) });
@@ -192,11 +217,16 @@ pub const Engine = struct {
             }
         }
         try trail.resolve(e);
+        // Once compaction starts, finish it even if the log fails. A partial list can duplicate a
+        // survivor or still point at a released stream when the host discards the failed round.
+        var log_error: ?anyerror = null;
         var kept: usize = 0;
         for (e.live.items) |s| {
             s.replyMark();
             if (s.finished) {
-                try trail.finish(e, s);
+                if (log_error == null) trail.finish(e, s) catch |err| {
+                    log_error = err;
+                };
                 e.release(s);
                 continue;
             }
@@ -204,6 +234,7 @@ pub const Engine = struct {
             kept += 1;
         }
         e.live.shrinkRetainingCapacity(kept);
+        if (log_error) |err| return err;
         try trail.state(e);
     }
 
@@ -226,8 +257,11 @@ pub const Engine = struct {
         std.mem.sort(usize, order, Ctx{ .live = live }, Ctx.less);
         var chosen: std.ArrayList(usize) = .empty;
         var rows: u64 = 0;
+        // Anchor the depth to the least recently served stream, so neither depth can starve the other.
+        const loop = e.cfg.recurrent_loop and live[order[0]].wantsLoop();
         for (order) |i| {
             const s = live[i];
+            if (e.cfg.recurrent_loop and s.wantsLoop() != loop) continue;
             const need: u64 = if (s.drafts) @min(@min(e.cfg.base_width, e.cfg.batch_rows), 1 + s.force.items.len) else 1;
             if (chosen.items.len == e.cfg.batch_streams or (chosen.items.len > 0 and rows + need > e.cfg.batch_rows)) break;
             try chosen.append(a, i);
@@ -250,14 +284,21 @@ pub const Engine = struct {
         const priced = s.priced;
         s.priced = null;
         const a = e.arena.allocator();
-        var plans = [_]Plan{try win.plan(e, s, copied)};
+        var plans = [_]Plan{try win.plan(e, s, copied, true)};
+        // a backend that cannot draft now (Backend.noDrafts): the pending row alone, as a shared round at the bypass load
+        const undrafted = e.backend.noDrafts();
+        if (undrafted and plans[0].kind != .forced) {
+            const at = plans[0].position;
+            plans[0] = .{ .stream = s, .position = at, .kind = .none };
+        }
         if (plans[0].kind == .head and e.cfg.node_probabilities) try win.allocate(e, &plans);
         const plan = plans[0];
-        const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null;
+        const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null and !undrafted;
         const windows = [_]be.Window{try win.build(e, plan, early)};
         const rows = windows[0].rows();
         var out = [_]be.Verified{.{ .sampled = try a.alloc(u32, rows), .drafts = try a.alloc(u32, rows - 1) }};
         try e.backend.verify(&windows, &out);
+        plan.accountCopy();
         const tokens = try win.tokens(e, windows[0], out[0]);
         const parents = try win.rowParents(e, windows[0]);
         const o = try e.conclude(s, plan, out[0].sampled, tokens, parents, windows[0].positions);
@@ -270,7 +311,10 @@ pub const Engine = struct {
                 try e.askDrafts(&.{.{ .stream = s, .follow = o.follow, .rows = o.path, .start = plan.position, .position = s.cache_len + 1, .depth = d, .early = true }});
             } else {
                 if (early) if (e.backend.vtable.unspeculate) |undo| try undo(e.backend.ptr, s);
-                try e.draftLate(s, plan.position, o.follow, o.path, null);
+                // (asked again after the verify: a backend that can draft again by now holds drafts for the next round)
+                var budget: ?i64 = null;
+                if (e.backend.noDrafts()) budget = 0;
+                try e.draftLate(s, plan.position, o.follow, o.path, budget);
             }
             if (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard)) {
                 const ms = e.clock.elapsedMs(.cost);
@@ -302,8 +346,8 @@ pub const Engine = struct {
         e.clock.start();
         const a = e.arena.allocator();
         const plans = try a.alloc(Plan, entries.len);
-        for (entries, plans) |s, *p| p.* = try win.plan(e, s, null);
-        if (e.cfg.draft_bypass_at != 0 and plans.len >= e.cfg.draft_bypass_at) {
+        for (entries, plans) |s, *p| p.* = try win.plan(e, s, null, entries.len == 1);
+        if ((e.cfg.draft_bypass_at != 0 and plans.len >= e.cfg.draft_bypass_at) or e.backend.noDrafts()) {
             // at the bypass load every stream verifies its pending row alone, as with drafts off: held or copied rows
             // would advance the streams unevenly, and streams decoding alike in step share their rows' experts
             for (plans) |*p| {
@@ -323,6 +367,7 @@ pub const Engine = struct {
         const outcomes = try a.alloc(Outcome, plans.len);
         const paths = try a.alloc([]const u32, plans.len);
         for (plans, windows, out, outcomes, paths) |p, w, o, *oc, *path| {
+            p.accountCopy();
             const tokens = try win.tokens(e, w, o);
             oc.* = try e.conclude(p.stream, p, o.sampled, tokens, try win.rowParents(e, w), w.positions);
             path.* = oc.path;
@@ -345,6 +390,8 @@ pub const Engine = struct {
             for (plans) |p| active += @intFromBool(!p.stream.finished);
             if (active >= e.cfg.draft_bypass_at) @memset(budgets, 0);
         }
+        // a backend that cannot draft now (asked after the verify: one that can again by now drafts for the next round)
+        if (e.backend.noDrafts()) @memset(budgets, 0);
         const ids = try a.alloc(ev.Value, heads.items.len);
         for (ids, heads.items) |*id, i| id.* = str(plans[i].stream.id);
         try trail.event(e, &.{ f("ev", str("budgets")), f("streams", .{ .list = ids }), f("depths", .{ .i64s = budgets }) });
@@ -388,8 +435,8 @@ pub const Engine = struct {
                 s.accepted += kept;
                 if (p.kind == .copy) {
                     if (s.proposer) |pr| pr.observe(@intCast(rows - 1), @intCast(kept));
-                    if (e.alone) {
-                        const width = s.copy_width orelse e.cfg.first_copy;
+                    if (e.alone and p.ramp_copy == 0) {
+                        const width = @min(s.copy_width orelse e.cfg.first_copy, e.cfg.max_copy);
                         s.copy_width = if (kept == rows - 1) @min(e.cfg.max_copy, 2 * width + 1) else e.cfg.first_copy;
                     }
                 } else if (p.kind == .head) {
@@ -415,21 +462,39 @@ pub const Engine = struct {
         const budget_cut = s.thinkCut(committed.items);
         const loop_cut = sm.loopCut(s, committed.items);
         const loop_wins = if (loop_cut) |c| budget_cut == null or c < budget_cut.? else false;
-        var cut: ?usize = null;
-        if (loop_wins) {
-            cut = loop_cut;
-            path = path[0 .. loop_cut.? + 1];
-            committed.shrinkRetainingCapacity(loop_cut.? + 1);
-        } else if (budget_cut) |c| {
-            cut = c;
+        var cut = if (loop_wins) loop_cut else budget_cut;
+        if (cut) |c| {
             path = path[0 .. c + 1];
-            committed.shrinkRetainingCapacity(c);
-            try committed.append(a, try s.startClose(e.gpa));
+            committed.shrinkRetainingCapacity(c + 1);
         }
         s.rounds += 1;
-        const landed = try s.commit(e.gpa, committed.items);
+        const novelty_fired = s.loop_novelty_pct != null;
+        const landed = if (!loop_wins and budget_cut != null) blk: {
+            const c = budget_cut.?;
+            // The novelty guard can still close on the reasoning before the budget's replacement token.
+            var reasoning: usize = 0;
+            if (s.novelty != null) {
+                reasoning = try s.commit(e.gpa, committed.items[0..c]);
+                if (reasoning < c or s.finished or s.loop_novelty_pct != null) break :blk reasoning;
+            }
+            committed.items[c] = try s.startClose(e.gpa);
+            break :blk reasoning + try s.commit(e.gpa, committed.items[reasoning..]);
+        } else try s.commit(e.gpa, committed.items);
+        if (!novelty_fired and s.loop_novelty_pct != null) {
+            cut = landed - 1;
+            path = path[0..landed];
+        }
         const got = committed.items[0..landed];
         if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
+        if (p.ramp_copy != 0) {
+            s.copy_width = if (cut == null and !s.finished and path.len == 1 + p.ramp_copy)
+                @min(e.cfg.max_adaptive_copy, 2 *| p.ramp_copy +| 1)
+            else
+                e.cfg.first_copy;
+        } else if ((s.copy_width orelse 0) > e.cfg.max_copy) {
+            // A short, absent, unsupported or allocated-away proof does not carry a wide tier forward.
+            s.copy_width = e.cfg.first_copy;
+        }
         const keep = path.len;
         s.cache_len += keep;
         s.pending = committed.items[keep - 1];

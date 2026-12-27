@@ -16,6 +16,7 @@ pub const Window = struct {
     parents: ?[]const i32, // each row's parent row (row 0: -1) for a tree; null for a chain
     positions: []const u64, // the absolute position each row's draw is keyed at
     early: bool = false, // also draft each row's first head draft behind the verify (speculate_early)
+    copy_only: bool = false, // the backend's optional wider greedy copy chain; never sent on the wire
 
     pub fn rows(w: Window) usize {
         return 1 + @as(usize, w.held) + w.tokens.len;
@@ -51,6 +52,8 @@ pub const Backend = struct {
         prefill: *const fn (ptr: *anyopaque, s: *Stream) anyerror!void,
         /// prefill in slices (the first call places it): chunks for up to budget_ns, true once the prompt is in.
         prefill_slice: ?*const fn (ptr: *anyopaque, s: *Stream, budget_ns: u64) anyerror!bool = null,
+        /// Prefill both prompts whole. False declines before any frame or model/cache change.
+        prefill_pair: ?*const fn (ptr: *anyopaque, a: *Stream, b: *Stream) anyerror!bool = null,
         /// Draw the first token from the prompt's last row at `position`; a handle to it.
         first: *const fn (ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64,
         /// Feed one token and queue the draw of the next at `position` (a one-token round); a handle to it.
@@ -71,6 +74,10 @@ pub const Backend = struct {
         tree: ?*const fn (ptr: *anyopaque, s: *Stream, gpa: std.mem.Allocator) anyerror!?Held = null,
         /// The head's best tokens and probabilities at each level it drafted for the stream (waits for the drafts).
         alternatives: ?*const fn (ptr: *anyopaque, s: *Stream, out: []Alternative) anyerror!usize = null,
+        /// Whether the head cannot draft now (a backend whose head depends on something that can go away at run time):
+        /// while true the round loop asks for no drafts and verifies each stream's pending row alone, as at the
+        /// bypass load (Config.draft_bypass_at); absorbs go on, so drafting resumes once it is false again.
+        no_drafts: ?*const fn (ptr: *anyopaque) bool = null,
         /// The stream left the rounds: free its caches and held drafts.
         release: *const fn (ptr: *anyopaque, s: *Stream) void,
     };
@@ -103,6 +110,11 @@ pub const Backend = struct {
     }
     pub fn draft(b: Backend, requests: []const DraftRequest) !void {
         return b.vtable.draft(b.ptr, requests);
+    }
+    /// VTable.no_drafts now; false for a backend without it.
+    pub fn noDrafts(b: Backend) bool {
+        const f = b.vtable.no_drafts orelse return false;
+        return f(b.ptr);
     }
     pub fn release(b: Backend, s: *Stream) void {
         b.vtable.release(b.ptr, s);

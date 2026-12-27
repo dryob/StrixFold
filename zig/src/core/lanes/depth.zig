@@ -56,6 +56,7 @@ pub const Rule = struct {
     plain_guard: bool,
     node_probabilities: bool,
     batch_rows: u32,
+    copy_no_head: bool = false, // Config.copy_no_head: no head pass before a copy window (0 drafts, not 1)
     round_ms: Table = .{}, // a round's wall time by drafts, shared by every stream
     overhead: std.ArrayList(Overhead) = .empty, // a shared round's ms past its forward, by streams (insertion order)
 
@@ -175,14 +176,15 @@ pub const Rule = struct {
         return true;
     }
 
-    /// Python `_head_depth`: the next round's head drafts (0 when forced or a copy is ahead: its window drops them).
+    /// Python `_head_depth`: the next round's head drafts (0 when forced; 1 with a copy ahead, or 0 under copy_no_head:
+    /// the copy's window drops a pass's drafts).
     pub fn headDepth(r: *Rule, who: *const Who, budget: ?i64, probe: Probe) !i64 {
         const d: i64 = if (who.finished) 0 else if (budget) |b| b else if (r.node_probabilities)
             @min(@as(i64, r.most_drafts), @max(1, who.draft_room - 1))
         else
             try r.depth(who.*);
         if (who.forced) return 0;
-        if (d != 0 and probe.copy(probe.ptr, who)) return 0; // no pass reads a skipped one's output
+        if (d != 0 and probe.copy(probe.ptr, who)) return if (r.copy_no_head) 0 else 1; // no pass reads a skipped one's output
         return d;
     }
 
@@ -289,7 +291,7 @@ test "a copy ahead drafts nothing; the proposer is asked as before" {
     for (1..7) |w| try fc.put(gpa, @intCast(w), 30.0 + 6.0 * @as(f64, @floatFromInt(w)));
     const shared: Table = .{};
     for ([_]bool{ true, false }) |node| {
-        var rule: Rule = .{ .gpa = gpa, .prior = &.{ 0.9, 0.85, 0.8, 0.75, 0.7 }, .most_drafts = 5, .family_costs = &fc, .shared_costs = &shared, .mtp_step_ms = 0.5, .plain_guard = false, .node_probabilities = node, .batch_rows = 16 };
+        var rule: Rule = .{ .gpa = gpa, .prior = &.{ 0.9, 0.85, 0.8, 0.75, 0.7 }, .most_drafts = 5, .family_costs = &fc, .shared_costs = &shared, .mtp_step_ms = 0.5, .plain_guard = false, .node_probabilities = node, .batch_rows = 16, .copy_no_head = true };
         defer rule.deinit();
         var st: ?State = null;
         defer if (st) |*s| s.deinit(gpa);
@@ -301,6 +303,11 @@ test "a copy ahead drafts nothing; the proposer is asked as before" {
         try std.testing.expectEqual(@as(u32, 1), stub.asked);
         const rounds = if (st) |s| s.rounds else 0;
         stub.copy = true;
+        // off (the default): one draft, as before the setting (a given budget: the depth rule's state does not move)
+        rule.copy_no_head = false;
+        try std.testing.expectEqual(@as(i64, 1), try rule.headDepth(&who, 3, probe));
+        rule.copy_no_head = true;
+        stub.asked -= 1; // (the counts below are the setting's)
         try std.testing.expectEqual(@as(i64, 0), try rule.headDepth(&who, null, probe));
         try std.testing.expectEqual(@as(u32, 2), stub.asked);
         // the depth rule ran before the probe, as without a copy: its state moves the same
@@ -328,7 +335,7 @@ test "a shared round's budgets: a stream with a copy ahead drafts nothing, the o
     defer shared.deinit(gpa);
     for (1..17) |w| try shared.put(gpa, @intCast(w), 30.0 + 5.0 * @as(f64, @floatFromInt(w)));
     for ([_]bool{ true, false }) |node| {
-        var rule: Rule = .{ .gpa = gpa, .prior = &.{ 0.9, 0.85, 0.8, 0.75, 0.7 }, .most_drafts = 5, .family_costs = &fc, .shared_costs = &shared, .mtp_step_ms = 0.0, .plain_guard = false, .node_probabilities = node, .batch_rows = 16 };
+        var rule: Rule = .{ .gpa = gpa, .prior = &.{ 0.9, 0.85, 0.8, 0.75, 0.7 }, .most_drafts = 5, .family_costs = &fc, .shared_costs = &shared, .mtp_step_ms = 0.0, .plain_guard = false, .node_probabilities = node, .batch_rows = 16, .copy_no_head = true };
         defer rule.deinit();
         var states: [3]?State = .{ null, null, null };
         defer for (&states) |*s| if (s.*) |*x| x.deinit(gpa);

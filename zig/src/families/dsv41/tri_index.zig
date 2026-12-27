@@ -318,3 +318,13 @@ test "aux.index_rows takes the scores without a base at any row count, and leave
     try std.testing.expectEqualStrings("_index_score_rows", it[3].name);
     try std.testing.expectEqualStrings("_index_score_rows", it[4].name);
 }
+
+test "JM pruned TopK hands tile positions to the fused kernel with original stride" {
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const aux: tri_aux.Aux = .{ .topk_i64_tiles = @as(gpu.Function, undefined) };
+    const t: Tri = .{ .log = &log, .aux = &aux };
+    try topkSelectPruned(t, 16, 65536, 32, 512, 48, 64, .{ .every = 80, .tpos = 96, .cand = 112 }, .{ .top = 128, .run = noTopK }, 17, 65535);
+    const a = log.hipArgs(tri_aux.TopkTilesArgs, 1);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 16, 96, 48, 64, 65536, 65535, 17, 512 }, &.{ log.items.items.len, a.keys, a.tpos, a.vis, a.out, @intCast(a.ks), @intCast(a.n), @intCast(a.rows), @intCast(a.k) });
+}

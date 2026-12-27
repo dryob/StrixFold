@@ -78,6 +78,11 @@ pub const Phase = enum(u16) {
     prompt_index, // opt-in query-row partition: selected int64 indices, always DMA-BUF
     round_head_cand, // TF_DS_HEAD_ARGMAX sampled rows: each rank's half's top candidates, a fixed stride a row
     round_head_amax, // TF_DS_HEAD_ARGMAX: the ranks' half-argmax (value, id) pairs, 8 B a row
+    round_embed, // TF_DS_EMBED_LINK: a round's embedding rows from rank 0 (prompt.Engine.embed)
+    prompt_embed, // a prompt chunk's
+    draft_embed, // a draft pass's
+    round_engram_rows, // TF_DS_ROUND_ENGRAM_ROWS: the ranks' Engram input rows, bf16 [R, engram_wkv.k]
+    round_engram_sums, // TF_DS_ROUND_ENGRAM_ROWS: each rank's column half of the projections' sum, bf16 [R, engram_wkv.n / 2]
     test_only = 0xffff,
 };
 
@@ -113,6 +118,8 @@ pub const Coll = struct {
     /// Its all-gather may be captured into a graph (NCCL, or a device-proxy transport); a host-staged transport is not,
     /// so the rounds run eagerly with it (TF_DS_GRAPHS=1 is refused at open).
     capturable: bool,
+    /// The TP2 transport's negotiated invocation, renewed on every connection (diagnostics only).
+    session_epoch: ?[16]u8 = null,
     /// TF_DS_COLL_TIME's per-kind wall time (Timer; null, the default: the calls go straight to the transport).
     timer: ?*Timer = null,
 

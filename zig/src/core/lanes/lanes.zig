@@ -29,6 +29,7 @@ pub const Model = config.Model;
 pub const Stream = stream.Stream;
 pub const Sampling = sampling.Sampling;
 pub const SuffixLookup = proposer.SuffixLookup;
+pub const Corpus = proposer.Corpus;
 
 test {
     std.testing.refAllDecls(@This());

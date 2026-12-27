@@ -1,0 +1,9 @@
+# Optional target-round mixed-K2 gate/up
+
+Off by default. Set `DECODE_SWEEP=1` and `DECODE_SWEEP_MODULE=/absolute/container-visible/dsv41-decode-sweep-v2-gfx1151.hsaco` in the common serving config. Only rank 1 receives `TF_DS_DECODE_SWEEP=1` and `TF_DS_DECODE_SWEEP_MODULE` through the clean runtime environment. An isolated launcher that does not use `serve_env` must pass the same variables inside its final rank 1 `env -i`. No stock kit entries or dependencies are added. Remove the flag and restart the rank pair to roll back.
+
+TP2 only; rows 1, 3 and 6, 5120 input/1152 output, 6 or 7 slots, and 384 routed experts with or without the in-table shared expert. Only the native `[2,10]` gate/up family can route externally; dedicated K8, unsupported windows, OFF, and absent/rejected modules stay native. Only the served target round can substitute the middle launch. Prefill (including small tails), drafts, 2D, prep, down/combine, shared edits and collectives retain their native path. Launch errors after selection are propagated without a native retry.
+
+The operator-supplied artifact loads in the validated rank context at model open. The loader checks the ELF architecture, the v2 symbol `dsv41_decode_sweep_v2_k2_10` and its unchanged 160-byte by-value wire layout. A v1 object cannot bind to the v2 launch geometry. Eager and capture share the same plain stream and native gate/up grid; replay invokes the recorded kernel and reads the current live count on-device. The module is fixed for the model's lifetime and outlives graph destruction and stream drain; it is not explicitly unloaded on drain failure. The first-submit log identifies selection by row count, not individual graph replays.
+
+CPU-only checks: `bash tools/dsv41-hip/test_decode_sweep_host.sh` (both HIP serving entries no-emit, native ABI packing and fake HIP dispatch). Device compilation, output parity and timing are separate.
