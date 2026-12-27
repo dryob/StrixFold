@@ -135,3 +135,5 @@ with at least 8,192 rows before the replay boundary, without phase timing.
 Look for matching `P14 submit` and `P14 d2h_done` batch numbers on the
 helper and a positive `tail committed slot=... rows=...` on rank 0.
 Startup messages alone do not show that the ranks installed a reply.
+
+- [RESULTS-4090.md](RESULTS-4090.md): live TP2 + RTX 4090 tail results (cut 16 / 18 vs pure TP2) and how to reproduce.
