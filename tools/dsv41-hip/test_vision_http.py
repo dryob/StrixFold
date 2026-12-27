@@ -248,8 +248,9 @@ class ImageRoutes(unittest.TestCase):
         status, answer = self.post('/v1/tokenize', body)
         self.assertEqual(status, 400, answer)
         self.assertIn('prepared image-X', json.dumps(answer))
-        for pictures, limit in ((['image-L', 'image-L', 'image-X'], 'pixels by image 2 of 3'),
-                                (['image-B'] * 3 + ['image-X'], 'image tokens by image 3 of 4')):
+        # Image tokens no longer stop it: the engine counts them (only rows past the resume point) once every picture
+        # is prepared, so the pixel limit is the one the server applies while preparing.
+        for pictures, limit in ((['image-L', 'image-L', 'image-X'], 'pixels by image 2 of 3'),):
             body['messages'][0]['content'] = [{'type': 'text', 'text': 'Compare.'}] + [image_url(p) for p in pictures]
             for route in ('/v1/chat/completions', '/v1/tokenize'):
                 status, answer = self.post(route, body)

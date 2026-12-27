@@ -76,11 +76,6 @@ fn over(prompt: usize, max_out: i64, window: i64, at: CompactAt) bool {
     };
 }
 
-fn wanted(srv: *Server, input: chat.Input) i64 {
-    if (input.max_tokens) |m| if (m != 0) return m;
-    return srv.config.default_max_tokens;
-}
-
 fn chunkRoom(window: i64, at: CompactAt) usize {
     const budget = noteBudgetTokens(window, at);
     if (window <= budget) return 1;
@@ -105,7 +100,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, gone: anytype) chat.Fai
         return .{ .prepared = prepared, .stamp = .{ .window = window, .used = prepared.prompt_len } };
     }
     if (chat.prepare(srv, cx, input, gone)) |prepared| {
-        if (!over(prepared.prompt_len, wanted(srv, input), window, at))
+        if (!over(prepared.prompt_len, chat.outputBudget(srv, input), window, at))
             return .{ .prepared = prepared, .stamp = .{ .window = window, .used = prepared.prompt_len } };
         chat.release(srv, prepared.preparing);
     } else |e| if (!(e == error.Refused and cx.kind == .context_length)) return e;
@@ -129,7 +124,7 @@ pub fn stamp(cx: *Cx, reply: *chat.Reply, s: Stamp) chat.Failure!void {
 fn rebuild(srv: *Server, cx: *Cx, input: chat.Input, gone: anytype, at: CompactAt, msgs: []Value) chat.Failure!Ready {
     const a = cx.a;
     const marker = findMarker(msgs);
-    const slot = stored.loadMem(srv, a, msgs);
+    const slot = stored.loadMem(srv, a, msgs, input.edited);
     const hash_ok = if (slot) |m| stored.hashes(a, msgs, m) else false;
     var prev: []const u8 = "";
     if (hash_ok) {
@@ -145,13 +140,13 @@ fn rebuild(srv: *Server, cx: *Cx, input: chat.Input, gone: anytype, at: CompactA
     const middle_to = split_at orelse tail;
     var tokens: usize = 0;
     const middle = try collect(a, msgs, prefix, middle_to, marker, skip);
-    var model = try update(srv, cx, gone, at, note_task, withoutExtra(prev), middle);
+    var model = try update(srv, cx, gone, input.edited, at, note_task, withoutExtra(prev), middle);
     tokens += model.tokens;
     var split_text: []const u8 = "";
     if (split_at) |s| {
         const part = try collect(a, msgs, s, tail, marker, skip);
         if (part.len > 0) {
-            const piece = try update(srv, cx, gone, at, split_task, "", part);
+            const piece = try update(srv, cx, gone, input.edited, at, split_task, "", part);
             split_text = piece.text;
             tokens += piece.tokens;
         }
@@ -167,7 +162,7 @@ fn rebuild(srv: *Server, cx: *Cx, input: chat.Input, gone: anytype, at: CompactA
         var next = input;
         next.messages = .{ .array = built };
         if (chat.prepare(srv, cx, next, gone)) |prepared| {
-            stored.storeMem(srv, a, msgs, tail, note);
+            stored.storeMem(srv, a, msgs, tail, note, input.edited);
             return .{
                 .prepared = prepared,
                 .stamp = .{
@@ -188,7 +183,7 @@ fn rebuild(srv: *Server, cx: *Cx, input: chat.Input, gone: anytype, at: CompactA
             }
             const nxt = nextCut(msgs, tail, marker) orelse return e;
             const dropped = try collect(a, msgs, tail, nxt, marker, 0);
-            const piece = try update(srv, cx, gone, at, note_task, withoutExtra(model.text), dropped);
+            const piece = try update(srv, cx, gone, input.edited, at, note_task, withoutExtra(model.text), dropped);
             model = piece;
             tokens += piece.tokens;
             tail = nxt;
@@ -218,7 +213,7 @@ pub fn keptStart(srv: *Server, a: Allocator, msgs: []const Value, keep: usize, m
     return starts.items[0];
 }
 
-fn update(srv: *Server, cx: *Cx, gone: anytype, at: CompactAt, task: []const u8, prev: []const u8, msgs: []const Value) chat.Failure!Piece {
+fn update(srv: *Server, cx: *Cx, gone: anytype, edited: bool, at: CompactAt, task: []const u8, prev: []const u8, msgs: []const Value) chat.Failure!Piece {
     if (msgs.len == 0) return .{ .text = prev, .tokens = 0 };
     const room = chunkRoom(srv.info.context_window, at);
     var note = prev;
@@ -233,7 +228,7 @@ fn update(srv: *Server, cx: *Cx, gone: anytype, at: CompactAt, task: []const u8,
             n += more;
             j += 1;
         }
-        const piece = try oneNote(srv, cx, gone, task, note, msgs[i..j]);
+        const piece = try oneNote(srv, cx, gone, edited, task, note, msgs[i..j]);
         note = piece.text;
         tokens += piece.tokens;
         i = j;
@@ -241,7 +236,7 @@ fn update(srv: *Server, cx: *Cx, gone: anytype, at: CompactAt, task: []const u8,
     return .{ .text = note, .tokens = tokens };
 }
 
-fn oneNote(srv: *Server, cx: *Cx, gone: anytype, task: []const u8, prev: []const u8, msgs: []const Value) chat.Failure!Piece {
+fn oneNote(srv: *Server, cx: *Cx, gone: anytype, edited: bool, task: []const u8, prev: []const u8, msgs: []const Value) chat.Failure!Piece {
     const a = cx.a;
     var list: std.ArrayList(Value) = .empty;
     try list.append(a, try msg(a, "system", task));
@@ -251,11 +246,11 @@ fn oneNote(srv: *Server, cx: *Cx, gone: anytype, task: []const u8, prev: []const
     const fields = try json.newObject(a);
     try fields.put(a, "enable_thinking", .{ .bool = false });
     try fields.put(a, "temperature", .{ .float = 0 });
-    var prepared = chat.prepare(srv, cx, .{ .messages = .{ .array = list.items }, .fields = .{ .object = fields }, .max_tokens = 1024, .temperature = 0 }, gone) catch |e| blk: {
+    var prepared = chat.prepare(srv, cx, .{ .edited = edited, .messages = .{ .array = list.items }, .fields = .{ .object = fields }, .max_tokens = 1024, .temperature = 0 }, gone) catch |e| blk: {
         if (!(e == error.Refused and cx.kind == .context_length)) return e;
         cx.kind = .request;
         cx.message = "";
-        const fitted = chat.prepare(srv, cx, .{ .messages = .{ .array = list.items }, .fields = .{ .object = fields }, .max_tokens = 1, .temperature = 0 }, gone) catch |e2| {
+        const fitted = chat.prepare(srv, cx, .{ .edited = edited, .messages = .{ .array = list.items }, .fields = .{ .object = fields }, .max_tokens = 1, .temperature = 0 }, gone) catch |e2| {
             if (e2 == error.Refused and cx.kind == .context_length) {
                 cx.kind = .request;
                 cx.message = "";

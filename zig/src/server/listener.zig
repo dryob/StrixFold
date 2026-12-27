@@ -141,8 +141,16 @@ test "peer text" {
 }
 
 test "accepted IPv4 and IPv6 TCP streams disable Nagle for incremental responses" {
+    var skipped_ip6 = false;
     for ([_]net.IpAddress{ .{ .ip4 = .loopback(0) }, .{ .ip6 = .loopback(0) } }) |address| {
-        const listener = try Listener.open(address);
+        // A host without IPv6 fails the socket (EAFNOSUPPORT) or, with the family but no ::1 (disable_ipv6), the bind.
+        const listener = Listener.open(address) catch |err| switch (err) {
+            error.SocketFailed, error.BindFailed => if (address == .ip6) {
+                skipped_ip6 = true;
+                continue;
+            } else return err,
+            else => return err,
+        };
         defer listener.close();
         const rc = posix.system.socket(if (address == .ip4) posix.AF.INET else posix.AF.INET6, posix.SOCK.STREAM, 0);
         if (posix.errno(rc) != .SUCCESS) return error.SocketFailed;
@@ -160,4 +168,5 @@ test "accepted IPv4 and IPv6 TCP streams disable Nagle for incremental responses
         try std.testing.expect(std.c.getsockopt(accepted.fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, &value, &size) == 0);
         try std.testing.expect(value != 0);
     }
+    if (skipped_ip6) return error.SkipZigTest;
 }

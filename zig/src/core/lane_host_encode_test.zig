@@ -154,3 +154,42 @@ test "an image job without an off-thread tower is admitted as before" {
     try std.testing.expectEqual(Reason.length, a.wait());
     try std.testing.expectEqual(@as(u32, 0), tower.starts.load(.acquire));
 }
+
+test "resumeHint includes disk_resume when in-memory cache is empty (after restart)" {
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    const Disk = struct {
+        seen_from: std.atomic.Value(u32) = .init(0),
+        fn start(ctx: *anyopaque, _: []const Image, from: u32, _: lanes.stream.Wake) void {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            d.seen_from.store(from, .release);
+        }
+        fn ready(_: *anyopaque, _: []const Image) bool {
+            return true;
+        }
+        fn forget(_: *anyopaque, _: []const Image) void {}
+        fn peek(_: *anyopaque, _: []const u32, _: []const api.prompt_cache.KeySpan) u32 {
+            return 2048;
+        }
+    };
+    var d: Disk = .{};
+    var host = LaneHost.init(gpa, io, &core, .{ .lanes = 1, .vision = .{ .ctx = &d, .placeholder = "<image>", .token = 9, .prepare = Tower.prepare, .encode = .{ .ctx = &d, .start = Disk.start, .ready = Disk.ready, .forget = Disk.forget } } });
+    host.cache_images = true;
+    host.disk_resume = .{ .ctx = &d, .peek = Disk.peek };
+    try host.start();
+    defer host.stop();
+    var seq: std.atomic.Value(u32) = .init(0);
+    const prompt = [_]u32{ 9, 9, 3, 1 };
+    const images = [_]Image{.{ .at = 0, .tokens = 2, .bytes = "picture", .digest = @splat(1) }};
+    const pictured: Request = .{ .prompt = &prompt, .images = &images, .max_tokens = 4 };
+    var a: Box = .{ .seq = &seq };
+    try host.engine().submit(1, &pictured, .{ .ctx = &a, .event = Box.event });
+    try std.testing.expectEqual(Reason.length, a.wait());
+    try std.testing.expectEqual(@as(u32, 2048), d.seen_from.load(.acquire));
+}

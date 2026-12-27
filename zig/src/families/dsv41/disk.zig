@@ -206,6 +206,18 @@ pub const Disk = struct {
         d.tier.endPass();
     }
 
+    /// Longest complete state on disk (in tokens) for `key` with image `spans` (any thread); 0 if none.
+    pub fn peekResume(d: *Disk, key: []const u32, spans: []const image_key.KeySpan, window: usize) u32 {
+        if (d.off or key.len <= 1) return 0;
+        const k_max: u32 = @intCast(@min(key.len - 1, key.len -| window) / block_tokens);
+        if (k_max == 0) return 0;
+        const hashes = d.gpa.alloc(Key, k_max) catch return 0;
+        defer d.gpa.free(hashes);
+        chainKeys(d.h0, std.mem.sliceAsBytes(key), spans, hashes);
+        const k = d.tier.peekLongest(hashes, k_max) orelse return 0;
+        return k * block_tokens;
+    }
+
     /// Blocks j0 .. j1 - 1 (1-based) of the extent at `base`, plane by plane, into host memory (gpa): one copy a plane.
     fn copyRun(d: *Disk, base: usize, j0: usize, n: usize) ![]u8 {
         const total = n * pd.sum(d.plane_bytes);

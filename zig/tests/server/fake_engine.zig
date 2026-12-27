@@ -13,6 +13,9 @@ pub const ScriptEngine = struct {
     mutex: std.Io.Mutex = .init,
     cancelled: std.AutoHashMapUnmanaged(api.Id, void) = .empty,
     active: u32 = 0,
+    /// The most image tokens one request may hold (TF_FAKE_VISION_MAX; 0: no limit). Past it a request is refused
+    /// as the HIP engine refuses it (TooManyImageRows), not by the server: Vision carries no such cap.
+    image_tokens: u32 = 0,
 
     pub fn engine(e: *ScriptEngine) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .score = score } };
@@ -81,6 +84,19 @@ pub const ScriptEngine = struct {
         var arena: std.heap.ArenaAllocator = .init(e.gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        if (e.image_tokens > 0) {
+            var held: u64 = 0;
+            for (r.images) |im| held += im.tokens;
+            if (held > e.image_tokens) {
+                e.mutex.lockUncancelable(e.io);
+                e.active -= 1;
+                _ = e.cancelled.remove(id);
+                e.mutex.unlock(e.io);
+                const message = "a request's images take more image tokens than this engine reserved: send fewer or smaller images";
+                sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .failed, .message = message, .refused = true } });
+                return;
+            }
+        }
         const script = e.scriptFor(a, r.prompt);
         const cached: u32 = if (script.object.get("cached")) |c| @intCast(c.integer) else 0;
         const delay: i64 = if (script.object.get("delay_ms")) |d| d.integer else 0;

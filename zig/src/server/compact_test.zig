@@ -388,7 +388,7 @@ test "an incremental request summarizes only the new middle and a user edit is t
     const first_msgs = [_]Value{ old, tail };
     _ = try go(srv, a, &first_msgs, 32, &cx);
     try std.testing.expect(seenFrom(&eng, 0, "OLD-MIDDLE-"));
-    const key = try compact.conversationKey(a, &first_msgs);
+    const key = try compact.conversationKey(a, &first_msgs, false);
     const path = try std.fmt.allocPrint(a, "{s}/{s}.md", .{ dir, key[0..] });
     const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
     try std.testing.expect(std.mem.indexOf(u8, saved, "OK") != null);

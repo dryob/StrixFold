@@ -54,6 +54,7 @@ pub const sampling = @import("sampling.zig");
 pub const model = @import("model.zig");
 pub const lanes = @import("lanes.zig");
 pub const stop_marker = @import("stop_marker.zig");
+pub const follower_stop = @import("follower_stop.zig");
 pub const pair_exit = @import("pair_exit.zig");
 pub const coll = @import("coll.zig");
 pub const fan = @import("fan.zig");
@@ -61,6 +62,7 @@ pub const tcp_wire = @import("tcp_wire.zig");
 pub const tcp_coll = @import("tcp_coll.zig");
 pub const blas = @import("blas.zig");
 pub const dense = @import("dense.zig");
+pub const r9700 = @import("r9700.zig");
 /// HIP builds only: the helpers from the AMD kit (a CUDA build never references it).
 pub const hip_load = @import("hip_load.zig");
 
@@ -74,6 +76,7 @@ test {
     refAll(engram);
     refAll(checkpoint);
     refAll(weights);
+    refAll(@import("prefetch.zig"));
     refAll(engram_io);
     refAll(engram_aio);
     refAll(link);

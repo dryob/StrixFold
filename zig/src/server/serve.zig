@@ -14,23 +14,65 @@ const Allocator = std.mem.Allocator;
 const posix = std.posix;
 
 var stop_requested: std.atomic.Value(bool) = .init(false);
+const default_shutdown_grace_s = 5;
+const max_shutdown_grace_s = 35;
+
+fn shutdownGrace(value: []const u8) ?u8 {
+    if (value.len == 0) return default_shutdown_grace_s;
+    if (value[0] == '0') return null;
+    for (value) |c| if (!std.ascii.isDigit(c)) return null;
+    const seconds = std.fmt.parseInt(u8, value, 10) catch return null;
+    return if (seconds <= max_shutdown_grace_s) seconds else null;
+}
 
 fn onStop(_: posix.SIG) callconv(.c) void {
     stop_requested.store(true, .release);
 }
 
-/// SIGTERM and SIGINT stop the server cleanly; SIGHUP rereads the key file; SIGPIPE is ignored, as Python ignores it.
-pub fn installSignals(keys: bool) void {
+/// Install before model load; the shutdown watchdog stays armed through engine close and process exit.
+pub fn installSignals(environ: *const std.process.Environ.Map) !void {
+    const grace_s = shutdownGrace(environ.get("TENSORFOLD_SHUTDOWN_GRACE_S") orelse "") orelse {
+        log_time.print("tensorfold: TENSORFOLD_SHUTDOWN_GRACE_S must be whole seconds from 1 to {d} (unset or empty: {d})\n", .{
+            max_shutdown_grace_s, default_shutdown_grace_s,
+        });
+        return error.InvalidShutdownGrace;
+    };
+    const watchdog = try std.Thread.spawn(.{}, watchShutdown, .{grace_s});
+    watchdog.detach();
     const stop: posix.Sigaction = .{ .handler = .{ .handler = onStop }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.TERM, &stop, null);
     posix.sigaction(.INT, &stop, null);
     const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.PIPE, &ignore, null);
-    if (keys) auth.installHangup();
 }
 
 pub fn stopping() bool {
     return stop_requested.load(.acquire);
+}
+
+fn watchShutdown(grace_s: u8) void {
+    // Avoid the server, its IO, libc exit handlers and logging: they may be gone or holding a shutdown lock.
+    const tick: std.c.timespec = .{ .sec = 0, .nsec = 25 * std.time.ns_per_ms };
+    while (!stopping()) _ = std.c.nanosleep(&tick, null);
+    // Worker drain and engine close share this deadline, even after another signal.
+    const deadline = monotonicNs() + @as(i64, grace_s) * std.time.ns_per_s;
+    while (true) {
+        const ns = deadline - monotonicNs();
+        if (ns <= 0) break;
+        const remaining: std.c.timespec = .{
+            .sec = @intCast(@divTrunc(ns, std.time.ns_per_s)),
+            .nsec = @intCast(@rem(ns, std.time.ns_per_s)),
+        };
+        _ = std.c.nanosleep(&remaining, null);
+    }
+    std.c._exit(1);
+}
+
+fn monotonicNs() i64 {
+    var now: std.c.timespec = undefined;
+    // CLOCK_MONOTONIC is supported on the native server's Linux and macOS hosts.
+    _ = std.c.clock_gettime(.MONOTONIC, &now);
+    return @as(i64, now.sec) * std.time.ns_per_s + now.nsec;
 }
 
 /// The hard limit macOS reads as unlimited.
@@ -66,6 +108,7 @@ pub const Setup = struct {
     engine: api.Engine,
     text: model_text.Text,
     served: []const u8,
+    model_type: []const u8 = "",
     /// Sampling defaults from generation_config.json and the flags, as a JSON object; null: greedy.
     sampling: ?json.Value = null,
     environ: ?*const std.process.Environ.Map = null,
@@ -81,6 +124,7 @@ fn env(s: Setup, name: []const u8) ?[]const u8 {
 
 /// Serves until a stop signal; the process exit status.
 pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+    if (stopping()) return 0;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -98,6 +142,13 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
             if (std.mem.eql(u8, seen, id)) break;
         } else ids.append(a, id) catch return 1;
     };
+    if (s.engine.info().base_model) |id| {
+        for (ids.items) |seen| if (std.mem.eql(u8, id, seen)) {
+            log_time.print("tensorfold: TF_DS_BASE_MODEL conflicts with a base name or alias\n", .{});
+            return 1;
+        };
+        ids.append(a, id) catch return 1;
+    }
     const salt = if (env(s, "TENSORFOLD_SEED_SALT")) |t| std.fmt.parseInt(i64, std.mem.trim(u8, t, " "), 10) catch {
         log_time.print("tensorfold: TENSORFOLD_SEED_SALT={s}: an integer\n", .{t});
         return 1;
@@ -117,6 +168,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .served_name = s.served,
         .model_ids = ids.items,
         .default_max_tokens = args.max_tokens,
+        .output_token_cap = if (std.mem.eql(u8, s.model_type, "deepseek_v41")) 65536 else null,
         .max_images = args.vision_max_images,
         .image_memo = args.vision_image_memo,
         .enable_thinking = args.thinking,
@@ -153,7 +205,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         log_time.print("tensorfold: cannot listen on {s}:{d} ({s})\n", .{ args.host, args.port, @errorName(e) });
         return 1;
     };
-    installSignals(store.enabled());
+    if (store.enabled()) auth.installHangup();
     const port = lis.port();
     if (s.on_listen) |f| f(port);
     const window = srv.info.context_window;
@@ -171,13 +223,14 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     var ticker: live.Ticker = .{ .engine = s.engine };
     const drawing = live.wanted(io, if (env(s, "TENSORFOLD_NO_LIVE")) |v| std.mem.eql(u8, v, "1") else false);
     if (drawing) ticker.start();
-    const accept = std.Thread.spawn(.{}, server_mod.Server.serve, .{ srv, lis, &stop_requested }) catch return 1;
-    accept.join();
+    srv.serve(lis, &stop_requested);
+    stop_requested.store(true, .release);
     lis.close();
+    srv.stopConnections();
     if (drawing) ticker.finish();
-    var waited: u32 = 0;
-    while (srv.open_connections.load(.acquire) > 0 and waited < 40) : (waited += 1) std.Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
-    if (srv.open_connections.load(.acquire) > 0) std.process.exit(0); // replies still open: end without freeing what they read
+    // A worker can still be waiting for the engine's finished event after socket shutdown.
+    // Keep the server and caller-owned engine alive until every worker releases them.
+    while (srv.open_connections.load(.acquire) > 0) std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
     return 0;
 }
 
@@ -210,6 +263,12 @@ fn shownSampling(a: Allocator, sampling: ?json.Value) []const u8 {
         parts.append(a, std.fmt.allocPrint(a, "{s} {s}", .{ k, text }) catch return "greedy") catch return "greedy";
     }
     return std.mem.join(a, ", ", parts.items) catch "greedy";
+}
+
+test "shutdown grace defaults to five seconds and accepts both bounds" {
+    try std.testing.expectEqual(@as(?u8, 5), shutdownGrace(""));
+    try std.testing.expectEqual(@as(?u8, 1), shutdownGrace("1"));
+    try std.testing.expectEqual(@as(?u8, 35), shutdownGrace("35"));
 }
 
 test "the targets are the hard limit, or the fallbacks under an unlimited one" {

@@ -24,6 +24,7 @@ pub const Prompt = union(enum) { text: []const u8, ids: []const u32 };
 
 /// What a route hands the reply: Python's chat() arguments.
 pub const Input = struct {
+    edited: bool = false,
     messages: Value = .{ .array = &.{} },
     tools: []const Value = &.{},
     /// false (``tool_choice`` "none"): a DeepSeek-V4.1 calls block is text; other dialects read calls only with tools.
@@ -82,6 +83,7 @@ const Mailbox = struct {
     prefilled_ns: ?i96 = null,
     finished: bool = false,
     reason: api.Reason = .stop,
+    refused: bool = false,
     stats: api.Stats = .{},
     widths: []u32 = &.{},
     raised: []bool = &.{},
@@ -104,6 +106,7 @@ const Mailbox = struct {
             .finished => |f| {
                 m.finished = true;
                 m.reason = f.reason;
+                m.refused = f.refused;
                 m.stats = f.stats;
                 m.widths = m.gpa.dupe(u32, f.stats.prefill_widths) catch &.{};
                 m.raised = m.gpa.dupe(bool, f.stats.prefill_raised) catch &.{};
@@ -155,6 +158,80 @@ fn flag(f: Value, key: []const u8) ?bool {
     return v.truthy();
 }
 
+/// `effort` is the resolved server/request effort, not the template's implicit default.
+fn resolveLoopPolicy(mode: []const u8, thinking: bool, effort: ?[]const u8) api.LoopPolicy {
+    if (std.mem.eql(u8, mode, "think")) {
+        const low = if (effort) |e| for ([_][]const u8{ "none", "minimal", "low", "medium" }) |name| {
+            if (std.mem.eql(u8, name, e)) break true;
+        } else false else false;
+        return if (thinking and !low) .think_only else .off;
+    }
+    if (std.mem.eql(u8, mode, "effort_think")) {
+        const high = if (effort) |e| for ([_][]const u8{ "high", "xhigh", "max" }) |name| {
+            if (std.mem.eql(u8, name, e)) break true;
+        } else false else false;
+        return if (thinking and high) .think_only else .off;
+    }
+    return .always;
+}
+
+test "recurrent loop policy follows effective thinking and effort" {
+    const cases = [_]struct { []const u8, bool, ?[]const u8, api.LoopPolicy }{
+        .{ "", false, null, .always },
+        .{ "think", false, null, .off },
+        .{ "think", false, "high", .off },
+        .{ "think", true, null, .think_only },
+        .{ "think", true, "medium", .off },
+        .{ "think", true, "high", .think_only },
+        .{ "effort_think", false, "max", .off },
+        .{ "effort_think", true, null, .off },
+        .{ "effort_think", true, "low", .off },
+        .{ "effort_think", true, "xhigh", .think_only },
+        .{ "effort_think", true, "max", .think_only },
+    };
+    for (cases) |c| try std.testing.expectEqual(c[3], resolveLoopPolicy(c[0], c[1], c[2]));
+}
+
+/// Reply tokens kept for the answer: thinking that reaches `max_tokens - reserve` is closed and the reply goes on
+/// to its content. `TF_THINK_ANSWER_RESERVE` (tokens, default 4096; `0` turns it off).
+fn answerReserveFromEnv() u32 {
+    const v = std.c.getenv("TF_THINK_ANSWER_RESERVE") orelse return default_answer_reserve;
+    return std.fmt.parseInt(u32, std.mem.span(v), 10) catch default_answer_reserve;
+}
+
+const default_answer_reserve: u32 = 4096;
+
+/// The thinking budget for a reply of `max_tokens`: the request's (or server's) budget, cut down so that `reserve`
+/// tokens stay for the answer. The reserve is at most half the reply, so a small `max_tokens` still thinks.
+/// 0: no budget.
+fn answerReserveBudget(max_tokens: u32, budget: i64, reserve: u32) u32 {
+    const asked: u32 = if (budget > 0) @intCast(@min(budget, std.math.maxInt(u32))) else 0;
+    if (reserve == 0 or max_tokens < 2) return asked;
+    const room = max_tokens - @min(reserve, max_tokens / 2);
+    return if (asked > 0) @min(asked, room) else room;
+}
+
+test "thinking leaves the answer reserve of max_tokens" {
+    try std.testing.expectEqual(@as(u32, 20480), answerReserveBudget(24576, 0, 4096));
+    try std.testing.expectEqual(@as(u32, 61440), answerReserveBudget(65536, 0, 4096));
+    try std.testing.expectEqual(@as(u32, 1000), answerReserveBudget(24576, 1000, 4096)); // a tighter budget stays
+    try std.testing.expectEqual(@as(u32, 20480), answerReserveBudget(24576, 30000, 4096)); // a looser one is cut
+    try std.testing.expectEqual(@as(u32, 4096), answerReserveBudget(8192, 0, 4096));
+    try std.testing.expectEqual(@as(u32, 3000), answerReserveBudget(6000, 0, 4096)); // half of a small reply
+    try std.testing.expectEqual(@as(u32, 8), answerReserveBudget(16, 0, 4096));
+    try std.testing.expectEqual(@as(u32, 0), answerReserveBudget(24576, 0, 0)); // reserve off: no budget
+    try std.testing.expectEqual(@as(u32, 1000), answerReserveBudget(24576, 1000, 0));
+    try std.testing.expectEqual(@as(u32, 0), answerReserveBudget(1, 0, 4096));
+}
+
+/// Once the marker activates the grammar, even the usual blank line must come from a constrained draw.
+fn thinkClose(close: []const u32, structure: ?api.Structure) []const u32 {
+    const spec = structure orelse return close;
+    const after = spec.after orelse return close;
+    const end = std.mem.indexOfScalar(u32, close, after) orelse return close;
+    return close[0 .. end + 1];
+}
+
 /// A request rendered and checked but not submitted; it holds the preparing count until generate or release.
 pub const Prepared = struct {
     input: Input,
@@ -170,13 +247,20 @@ pub const Prepared = struct {
 };
 
 /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
+/// Requested or default generation budget, subject to the loaded model's hard ceiling.
+/// Context admission still runs on the rendered prompt in prepare().
+pub fn outputBudget(srv: *const Server, input: Input) i64 {
+    const wanted = if (input.max_tokens) |m| (if (m != 0) m else srv.config.default_max_tokens) else srv.config.default_max_tokens;
+    return if (srv.config.output_token_cap) |cap| @min(wanted, cap) else wanted;
+}
+
 pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepared {
     const a = cx.a;
     const io = srv.io;
     const received = nowNs(io);
     const f = input.fields;
     const stops_opt = try fields_mod.stopOptions(cx, f);
-    var limit: i64 = @max(1, if (input.max_tokens) |m| (if (m != 0) m else srv.config.default_max_tokens) else srv.config.default_max_tokens);
+    var limit: i64 = @max(1, outputBudget(srv, input));
     const priority = f.get("priority");
     const background = prompt_mod.isTitle(input.messages, input.tools.len > 0) or
         (priority != null and priority.? == .string and std.mem.eql(u8, priority.?.string, "background"));
@@ -201,7 +285,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     if (window > 0) {
         const room = window - n;
         if (room < 1) return cx.fail(.context_length, "{s} {d} tokens{s}, but the rendered prompt has {d} tokens and leaves no room for a reply, which exceeds the context window. Compact or shorten the conversation.", .{ errors.context_limit, window, if (srv.info.context_fitted) ", the most this server's memory budget fits" else "", n });
-        if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
+        const explicit = if (input.max_tokens) |m| m != 0 or srv.config.output_token_cap == null else false;
+        if (explicit and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
         limit = @min(limit, room);
     }
     const schema = prompt_mod.schemaOf(srv, scx.a, input.fields.get("response_format")) catch null;
@@ -219,6 +304,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     const draft_field = f.get("draft");
     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
     var request: api.Request = .{
+        .edited = input.edited,
         .prompt = rendered.ids,
         .images = rendered.images,
         .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
@@ -233,13 +319,18 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
     };
     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
+    if (srv.info.recurrent_loop) {
+        const mode = if (std.c.getenv("LOOP_MODE")) |v| std.mem.span(v) else "think";
+        request.loop_policy = resolveLoopPolicy(mode, thinking, effort);
+    }
     if (thinking) {
         const budget_field = f.get("thinking_budget");
         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
-        if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
-            if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
-            request.think_close = srv.think_close;
+        const capped = answerReserveBudget(request.max_tokens, budget, answerReserveFromEnv());
+        if ((capped > 0 or request.loop_guard or request.loop_policy == .think_only) and srv.think_close.len > 0) {
+            if (capped > 0) request.think_budget = capped;
+            request.think_close = thinkClose(srv.think_close, request.structure);
             request.think_end = srv.think_close_end;
         }
     }
@@ -560,7 +651,10 @@ const Generation = struct {
             .stop => "stop",
             .length => "length",
             .cancelled => "cancelled",
-            .failed => return cx.other(if (m.message.len > 0) try a.dupe(u8, m.message) else "the reply failed"),
+            .failed => {
+                const msg = if (m.message.len > 0) try a.dupe(u8, m.message) else "the reply failed";
+                return if (m.refused) cx.refuse(msg) else cx.other(msg);
+            },
         };
         const finished_ns = nowNs(g.srv.io);
         const content_tokens = if (g.ignore_eos) g.collected.items else reply_text.stripTrailing(g.collected.items, g.srv.eos);

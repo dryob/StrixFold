@@ -196,7 +196,6 @@ fn placeSpans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u
     const used = try cx.a.alloc(bool, images.len);
     @memset(used, false);
     var cursor: usize = 0;
-    var tokens: u64 = 0;
     var pixels: u64 = 0;
     while (cursor < ids.len) {
         const id = ids[cursor];
@@ -216,12 +215,10 @@ fn placeSpans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u
         const pic = if (srv.memo) |memo| try memoized(srv.io, srv.gpa, memo, vision, cx, images[k], tally) else try prepared(vision, cx, images[k]);
         try placed.append(cx.a, .{ .at = @intCast(out.items.len), .tokens = pic.tokens, .bytes = pic.bytes, .source = pic.source, .digest = pic.digest });
         try out.appendNTimes(cx.a, vision.token, pic.tokens);
-        // the limits refuse at the picture that crosses them, before any later one is decoded
+        // refuse on pixels at the picture that crosses max_pixels; the engine checks image rows after prefix resume
         pixels += pic.pixels;
-        tokens += pic.tokens;
         const n = placed.items.len;
         if (vision.max_pixels > 0 and pixels > vision.max_pixels) return cx.fail(.request, "image input: the images decode to {d} pixels by image {d} of {d}, more than the {d} this engine takes per request; send fewer or smaller images", .{ pixels, n, images.len, vision.max_pixels });
-        if (vision.max_tokens > 0 and tokens > vision.max_tokens) return cx.fail(.request, "image input: the images take {d} image tokens by image {d} of {d}, more than the {d} this engine holds per request; send fewer or smaller images", .{ tokens, n, images.len, vision.max_tokens });
     }
     if (placed.items.len != images.len) return cx.refuse("image input: the prompt holds fewer image placeholders than images");
     return .{ .ids = out.items, .images = placed.items };

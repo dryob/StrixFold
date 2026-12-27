@@ -38,6 +38,8 @@ pub const Config = struct {
     /// The served name first, then aliases, without repeats.
     model_ids: []const []const u8,
     default_max_tokens: i64 = 4096,
+    /// Hard per-reply generation limit for the loaded checkpoint, including thinking.
+    output_token_cap: ?i64 = null,
     /// Image parts a request may carry, its earlier turns' included (--vision-max-images), counted before decoding.
     max_images: u32 = 32,
     /// Pictures whose preparation is remembered by source bytes (--vision-image-memo); 0: none, prepared every request.
@@ -95,6 +97,8 @@ pub const Server = struct {
     next_id: std.atomic.Value(u64) = .init(1),
     /// Connections open now; a stop waits for them before freeing what they read.
     open_connections: std.atomic.Value(u32) = .init(0),
+    connections_mutex: std.Io.Mutex = .init,
+    connections: std.DoublyLinkedList = .{},
     /// The port it listens on, for browser.zig.
     port: u16 = 0,
     /// The idle keepalive on the engine's queue, armed by --keep-warm; null when off or not Metal.
@@ -323,18 +327,46 @@ pub const Server = struct {
     pub fn serve(srv: *Server, listener: listener_mod.Listener, stop: *const std.atomic.Value(bool)) void {
         srv.port = listener.port();
         while (listener.accept(stop)) |c| {
-            const t = std.Thread.spawn(.{ .stack_size = 8 << 20 }, connection, .{ srv, c }) catch {
+            // Count ownership before spawn so even a worker that has not started keeps the server alive.
+            _ = srv.open_connections.fetchAdd(1, .acq_rel);
+            const t = std.Thread.spawn(.{ .stack_size = 8 << 20 }, connection, .{ srv, c, stop }) catch {
                 _ = std.posix.system.close(c.fd);
+                _ = srv.open_connections.fetchSub(1, .acq_rel);
                 continue;
             };
             t.detach();
         }
     }
 
-    fn connection(srv: *Server, accepted: listener_mod.Listener.Accepted) void {
-        _ = srv.open_connections.fetchAdd(1, .acq_rel);
+    const Connection = struct { fd: std.posix.socket_t, node: std.DoublyLinkedList.Node = .{} };
+
+    /// After acceptance stops, wake blocked socket IO; each worker still owns and closes its descriptor.
+    pub fn stopConnections(srv: *Server) void {
+        srv.connections_mutex.lockUncancelable(srv.io);
+        defer srv.connections_mutex.unlock(srv.io);
+        var next = srv.connections.first;
+        while (next) |node| : (next = node.next) {
+            const c: *Connection = @fieldParentPtr("node", node);
+            _ = std.posix.system.shutdown(c.fd, std.posix.SHUT.RDWR);
+        }
+    }
+
+    fn connection(srv: *Server, accepted: listener_mod.Listener.Accepted, stop: *const std.atomic.Value(bool)) void {
         defer _ = srv.open_connections.fetchSub(1, .acq_rel);
         defer _ = std.posix.system.close(accepted.fd);
+        var tracked: Connection = .{ .fd = accepted.fd };
+        srv.connections_mutex.lockUncancelable(srv.io);
+        if (stop.load(.acquire)) {
+            srv.connections_mutex.unlock(srv.io);
+            return;
+        }
+        srv.connections.append(&tracked.node);
+        srv.connections_mutex.unlock(srv.io);
+        defer {
+            srv.connections_mutex.lockUncancelable(srv.io);
+            srv.connections.remove(&tracked.node);
+            srv.connections_mutex.unlock(srv.io);
+        }
         var peer_buf: [64]u8 = undefined;
         const peer = listener_mod.peerText(&peer_buf, accepted.peer);
         var conn = http_conn.Conn.init(srv.gpa, accepted.fd, peer) catch return;
@@ -347,7 +379,7 @@ pub const Server = struct {
         conn.arena = &arena;
         conn.uploads = &srv.uploads;
         conn.retry_after_s = srv.queue.limits.retry_s;
-        while (true) {
+        while (!stop.load(.acquire)) {
             // an idle kept-alive connection keeps its read buffer and up to idle_keep, not its last prompt
             _ = arena.reset(.{ .retain_with_limit = idle_keep });
             conn.trimIdle(idle_keep);
@@ -358,6 +390,7 @@ pub const Server = struct {
                 .handled => if (conn.close) break else continue,
                 .ready => {},
             }
+            if (stop.load(.acquire)) break;
             if (!srv.authenticate(&conn, a)) break;
             if (browser.refusal(&conn, srv.port)) |why| {
                 conn.close = true; // its body is not read

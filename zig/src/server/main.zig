@@ -57,11 +57,16 @@ pub fn main(init: std.process.Init) !u8 {
         },
         else => |x| return x,
     };
+    serve.installSignals(init.environ_map) catch |err| switch (err) {
+        error.InvalidShutdownGrace => return 2,
+        else => return err,
+    };
     var problem: []const u8 = "";
     const dir = try hub.resolve(a, io, init.environ_map, args.model, &problem) orelse return fail(problem);
+    if (serve.stopping()) return 0;
     // an engine with raw_exit ends the process through leave() after the teardown below (this defer runs last)
     var code: u8 = 0;
-    var leaving = false; // only once serve.run has returned; an earlier exit (a bad flag, a failed open) is unchanged
+    var leaving = false; // only after a successful open and serve (or a stop before listening)
     defer if (leaving) leave.leave(code);
     // The tokenizer and grammar tables: CPU and file work, on their own thread under a thread-safe allocator.
     const t_tok = std.Io.Timestamp.now(io, .awake);
@@ -70,6 +75,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (tok_thread == null) TokenizerLoad.run(&tok);
     defer if (tok_thread) |th| th.join();
     const model_type = modelType(a, io, dir);
+    if (serve.stopping()) return 0;
     const opened = try engines.open(a, gpa, io, dir, model_type, args, &problem) orelse return fail(problem);
     defer opened.close(opened.ctx);
     if (tok_thread) |th| {
@@ -80,8 +86,13 @@ pub fn main(init: std.process.Init) !u8 {
     const text = tok.text.?;
     defer text.deinit();
     std.log.info("startup: tokenizer: its own {d:.2} s, {d:.2} s from spawn to join (concurrent with the engine open)", .{ @as(f64, @floatFromInt(tok.ns)) / 1e9, @as(f64, @floatFromInt(t_tok.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9 });
+    if (serve.stopping()) {
+        leaving = opened.raw_exit;
+        return 0;
+    }
     code = serve.run(gpa, io, args, .{
         .engine = opened.engine,
+        .model_type = model_type,
         .text = text.text(),
         .served = hub.servedName(args.name, args.model, dir),
         .sampling = try sampling(a, io, dir, args),

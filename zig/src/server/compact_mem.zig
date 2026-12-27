@@ -7,8 +7,9 @@ const Allocator = std.mem.Allocator;
 
 pub const Mem = struct { note: []const u8, covered: usize, hash: []const u8 };
 
-pub fn conversationKey(a: Allocator, msgs: []const Value) ![16]u8 {
+pub fn conversationKey(a: Allocator, msgs: []const Value, edited: bool) ![16]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
+    if (edited) h.update("edit\x00");
     if (firstRole(msgs, "system")) |m| h.update(try json.stringify(a, m, .{ .compact = true }));
     h.update("\n");
     if (firstRole(msgs, "user")) |m| h.update(try json.stringify(a, m, .{ .compact = true }));
@@ -24,9 +25,9 @@ pub fn hashes(a: Allocator, msgs: []const Value, mem: Mem) bool {
     return std.mem.eql(u8, got, mem.hash);
 }
 
-pub fn loadMem(srv: *Server, a: Allocator, msgs: []const Value) ?Mem {
+pub fn loadMem(srv: *Server, a: Allocator, msgs: []const Value, edited: bool) ?Mem {
     const dir = srv.config.compact_memory orelse return null;
-    const key = conversationKey(a, msgs) catch return null;
+    const key = conversationKey(a, msgs, edited) catch return null;
     const note = readNamed(srv, a, dir, &key, ".md") orelse return null;
     const js = readNamed(srv, a, dir, &key, ".json") orelse return .{ .note = note, .covered = 0, .hash = "" };
     const parsed = json.parse(a, js) catch return .{ .note = note, .covered = 0, .hash = "" };
@@ -39,10 +40,10 @@ pub fn loadMem(srv: *Server, a: Allocator, msgs: []const Value) ?Mem {
     return .{ .note = note, .covered = covered, .hash = hash };
 }
 
-pub fn storeMem(srv: *Server, a: Allocator, msgs: []const Value, covered: usize, note: []const u8) void {
+pub fn storeMem(srv: *Server, a: Allocator, msgs: []const Value, covered: usize, note: []const u8, edited: bool) void {
     const dir = srv.config.compact_memory orelse return;
     std.Io.Dir.cwd().createDirPath(srv.io, dir) catch return;
-    const key = conversationKey(a, msgs) catch return;
+    const key = conversationKey(a, msgs, edited) catch return;
     const n = @min(covered, msgs.len);
     const hash = prefixHash(a, msgs[0..n]) catch return;
     const body = std.fmt.allocPrint(a, "{{\"covered\":{d},\"hash\":\"{s}\"}}", .{ n, hash }) catch return;

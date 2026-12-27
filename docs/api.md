@@ -253,12 +253,27 @@ The cut depends on token count, so serial and drafted decoding use the same cut.
 earlier is left alone. The MLX engine forces the close inside its rounds; CUDA stops the engine at the cut and
 decodes on from the reply, as for a required tool call.
 
+Thinking also keeps room for the answer: a thinking reply's budget is at most `max_tokens` minus an answer reserve,
+`TF_THINK_ANSWER_RESERVE` tokens (default `4096`, `0` turns it off), and the reserve is at most half of
+`max_tokens`. A reply that is still thinking when it reaches that point is closed as above and writes its answer in
+the remaining tokens, instead of ending at `max_tokens` with empty or cut-off content. A smaller `thinking_budget`
+stays as asked.
+
 The native `--loop-guard` flag is off by default in the binary; the served pair turns it on (serve.conf's
 `LOOP_GUARD=1`, the default). It watches only an open think block. It closes a repeated exact cycle of at most 64 tokens
 after 256 predecessor matches, when the detected region starts at least 64 reply tokens in; the reply continues after
 the forced close, and reports `runtime.loop: {"period": N}` plus `loop=period:N` in the server log. Thinking that
 repeats one short line exactly for that long, such as identical table rows, trips it too; the reply still goes on. The
 native engine refuses the flag on backends that do not enforce it, and prints that refusal as a startup error.
+
+On the lane engine, loop-guarded requests are also checked for low novelty (`TF_LANES_LOOP_NOVELTY=0` turns it
+off). It does not change the exact-cycle check, and catches thinking that loops over a paragraph longer than 64 tokens
+or not repeated token for token. The lane sees token IDs, not decoded text, so each emitted
+reasoning token counts as one word. Every 64 tokens it measures the share of sliding 8-grams ending in that window
+that are new to the stream's reasoning. Novelty strictly below `TF_LANES_LOOP_NOVELTY_PCT` (default `2`, integer
+`0`–`100`) for `TF_LANES_LOOP_NOVELTY_WINDOWS` consecutive windows (default `10`, positive integer) forces the
+same think close and logs `loop=novelty:N%` once. The lane host reads these settings at startup; invalid thresholds
+or window counts fall back to their defaults.
 
 ## Context and errors
 
