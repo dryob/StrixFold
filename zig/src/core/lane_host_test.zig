@@ -325,6 +325,40 @@ fn fakeReply(prompt: []const u32, comptime n: usize) [n]u32 {
     return out;
 }
 
+test "cancelling on the first token frees the lane before decode and leaves its neighbour intact" {
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
+    var q: Slices = .{ .target = &target, .host = &host };
+    defer q.deinit();
+    defer host.stop();
+    const Client = struct {
+        fn event(ctx: *anyopaque, id: Id, ev: *const Event) void {
+            const state: *Slices = @ptrCast(@alignCast(ctx));
+            Slices.event(ctx, id, ev);
+            if (id == 1 and ev.* == .tokens) state.host.?.engine().cancel(id);
+        }
+    };
+    const sink: api.Sink = .{ .ctx = &q, .event = Client.event };
+    const prompt = [_]u32{ 2, 7, 1, 8 };
+    const request: Request = .{ .prompt = &prompt, .max_tokens = 8 };
+    for (0..3) |id| try host.engine().submit(id, &request, sink);
+    try host.start();
+    try std.testing.expectEqual(@as(?Reason, Reason.cancelled), q.waitDone(1));
+    try std.testing.expectEqual(1, q.count(1));
+    for ([_]usize{ 0, 2 }) |id| {
+        try std.testing.expectEqual(@as(?Reason, Reason.length), q.waitDone(id));
+        try std.testing.expectEqualSlices(u32, &fakeReply(&prompt, 8), q.tokens[id].items);
+    }
+    try std.testing.expectEqual(0, target.lanes.count());
+}
+
 fn slicedPass(slice_ns: u64) !struct { [8]u64, [8]u64, usize } {
     const gpa = std.testing.allocator;
     var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);

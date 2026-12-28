@@ -509,7 +509,7 @@ pub const LaneHost = struct {
 
     fn admitReady(h: *LaneHost, pair: bool) Admission {
         h.lock();
-        if (h.queued.items.len == 0 or h.admitted.items.len >= h.info_.lanes) {
+        if (h.cancels.items.len != 0 or h.queued.items.len == 0 or h.admitted.items.len >= h.info_.lanes) {
             h.unlock();
             return .none;
         }
@@ -634,7 +634,7 @@ pub const LaneHost = struct {
         var pair = true;
         while (true) {
             h.lock();
-            if (admitted != 0 and (h.closing or h.cancels.items.len != 0)) return h.unlock();
+            if (h.closing or h.cancels.items.len != 0) return h.unlock();
             const at = for (h.queued.items, 0..) |job, i| {
                 if (job.waits_pass == h.passes) continue;
                 if (job.request.images.len == 0 and h.cutInSize(job.request, job.key) <= most) break i;
@@ -1007,8 +1007,13 @@ pub const LaneHost = struct {
                 h.closeAll();
                 continue;
             }
+            // A cancel may have arrived during admission. Take it before starting another GPU round.
+            if (h.cancels.items.len != 0) {
+                h.unlock();
+                continue;
+            }
             if (h.core.activeCount() == 0 and h.filling == null) {
-                if (h.cancels.items.len == 0 and (h.firstReady() == null or h.admitted.items.len >= h.info_.lanes))
+                if (h.firstReady() == null or h.admitted.items.len >= h.info_.lanes)
                     h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
                 h.unlock();
                 continue;
@@ -1034,6 +1039,7 @@ pub const LaneHost = struct {
                 h.sliceTower();
             }
             // the paused pass's next slice: after fill_rounds rounds that decoded, or at once when none does
+            if (stepped and h.filling != null) h.takeCancels();
             const job = h.filling orelse {
                 rounds = 0;
                 continue;

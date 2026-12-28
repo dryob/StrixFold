@@ -6,6 +6,10 @@ const log = @import("log.zig");
 const clock = @import("clock.zig");
 const Body = @import("http_body.zig").Body;
 
+// Linux poll(2) reports a FIN even behind unread bytes. Zig 0.17's linux.POLL omits POLLRDHUP.
+const poll_rdhup = if (@import("builtin").os.tag == .linux) 0x2000 else 0;
+const poll_closed = posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL | poll_rdhup;
+
 pub const max_line = 65536;
 pub const max_headers = 100;
 
@@ -170,12 +174,16 @@ pub const Conn = struct {
         c.uploading = 0;
     }
 
-    /// Whether the peer has gone: readable with nothing to read (Python's socket_cancellation).
+    /// Probe between rounds without consuming a pipelined request. A peek alone can keep
+    /// returning its first byte forever, even after a FIN or reset has arrived behind it.
     pub fn peerGone(c: *Conn) bool {
         if (c.broken) return true;
-        var fds = [_]posix.pollfd{.{ .fd = c.fd, .events = posix.POLL.IN | posix.POLL.PRI, .revents = 0 }};
+        const events = if (poll_rdhup != 0) poll_rdhup else posix.POLL.IN | posix.POLL.PRI;
+        var fds = [_]posix.pollfd{.{ .fd = c.fd, .events = events, .revents = 0 }};
         const ready = posix.poll(&fds, 0) catch return true;
         if (ready == 0) return false;
+        if (fds[0].revents & poll_closed != 0) return true;
+        // Platforms without POLLRDHUP signal EOF as readable.
         var probe: [1]u8 = undefined;
         const rc = posix.system.recvfrom(c.fd, &probe, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT, null, null);
         return switch (posix.errno(rc)) {
@@ -189,14 +197,20 @@ pub const Conn = struct {
     pub fn writeAll(c: *Conn, data: []const u8) error{Closed}!void {
         if (c.broken) return error.Closed;
         if (c.write_hooks) |h| return h.write(h.ctx, data) catch c.fail();
+        // After the response head only SSE frames use writeAll. Wake on a FIN even
+        // when the send buffer is full, and never block inside a large send.
+        const hangup: i16 = if (c.response_complete) poll_rdhup else 0;
         var sent: usize = 0;
         while (sent < data.len) {
-            var fds = [_]posix.pollfd{.{ .fd = c.fd, .events = posix.POLL.OUT, .revents = 0 }};
+            var fds = [_]posix.pollfd{.{ .fd = c.fd, .events = posix.POLL.OUT | hangup, .revents = 0 }};
             const ready = posix.poll(&fds, c.timeouts.write_ms) catch return c.fail();
-            if (ready == 0) return c.fail();
-            const rc = posix.system.write(c.fd, data[sent..].ptr, data.len - sent);
+            if (ready == 0 or fds[0].revents & poll_closed != 0) return c.fail();
+            const rc = posix.system.sendto(c.fd, data[sent..].ptr, data.len - sent, posix.MSG.DONTWAIT, null, 0);
             switch (posix.errno(rc)) {
-                .SUCCESS => sent += @intCast(rc),
+                .SUCCESS => {
+                    if (rc == 0) return c.fail();
+                    sent += @intCast(rc);
+                },
                 .AGAIN, .INTR => {},
                 else => return c.fail(),
             }

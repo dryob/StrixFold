@@ -83,6 +83,8 @@ const HiEngine = struct {
 /// What the route's output saw: a whole reply's status, error code and sampling label, or a stream and its first role.
 const Seen = struct {
     gone_at_open: bool = false, // the client is gone when the stream opens
+    gone_at_delta: bool = false,
+    disconnects: u64 = 0,
     opened: bool = false,
     events: usize = 0,
     role_first: bool = false,
@@ -104,6 +106,7 @@ const Seen = struct {
     fn event(ctx: *anyopaque, payload: ?json.Value) error{Closed}!void {
         const c: *Seen = @ptrCast(@alignCast(ctx));
         c.events += 1;
+        if (c.gone_at_delta and c.events == 2) return error.Closed;
         const p = payload orelse return;
         if (p.get("error")) |err| {
             const code = err.get("code") orelse return;
@@ -166,6 +169,7 @@ fn sendTo(route: Route, body: []const u8, start: Seen) !Seen {
     var seen = start;
     openai.run(srv, a, seen.out(), .{ .conn = &conn }, true, chat);
     seen.preparing = srv.preparing.load(.acquire);
+    seen.disconnects = srv.metrics.disconnects;
     return seen;
 }
 
@@ -200,6 +204,7 @@ test "a valid streamed chat still opens with the role chunk and gives the prepar
     try std.testing.expect(seen.opened);
     try std.testing.expect(seen.role_first);
     try std.testing.expect(seen.events >= 3); // the role, the text, the last chunk
+    try std.testing.expectEqual(0, seen.disconnects);
     try std.testing.expectEqual(@as(?u16, null), seen.status);
     try std.testing.expectEqual(@as(i64, 0), seen.preparing);
 }
@@ -209,6 +214,14 @@ test "a stream whose client is gone when it opens gives the preparing count back
     const seen = try sendTo(.chat, body, .{ .gone_at_open = true });
     try std.testing.expect(!seen.opened);
     try std.testing.expectEqual(@as(i64, 0), seen.preparing);
+    try std.testing.expectEqual(1, seen.disconnects);
+}
+
+test "a failed SSE delta counts once even when the engine has already sent finished" {
+    const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":2}";
+    const seen = try sendTo(.chat, body, .{ .gone_at_delta = true });
+    try std.testing.expectEqual(2, seen.events);
+    try std.testing.expectEqual(1, seen.disconnects);
 }
 
 test "a reply labels a greedy request greedy and a sampled one exact" {

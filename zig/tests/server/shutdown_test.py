@@ -5,10 +5,13 @@ from contextlib import closing
 from http.client import HTTPConnection, RemoteDisconnected
 import json
 from pathlib import Path
+import re
 import select
 import signal
 import socket
+import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -19,7 +22,7 @@ NATIVE = ROOT / "zig-out/server/tensorfold-native"
 FIXTURES = ROOT / "zig/tests/server/fixtures"
 
 
-class ShutdownTest(unittest.TestCase):
+class ServerTest(unittest.TestCase):
     def start_server(self, close_mode, **env):
         proc = subprocess.Popen(
             [FAKE, "serve", FIXTURES, "--host", "127.0.0.1", "--port", "0"],
@@ -47,6 +50,91 @@ class ShutdownTest(unittest.TestCase):
             proc.kill()
         proc.communicate()
 
+
+class DisconnectTest(ServerTest):
+    def start_chat(self):
+        with tempfile.NamedTemporaryFile(mode="w") as scripts:
+            json.dump({"default": {"delay_ms": 40, "chunks": [["Hello"]] * 300}}, scripts)
+            scripts.flush()
+            return self.start_server("report", TF_FAKE_SCRIPTS=scripts.name)
+
+    def expect_metrics(self, port, running, disconnects):
+        with closing(HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                conn.request("GET", "/metrics")
+                lines = conn.getresponse().read().decode().splitlines()
+                if (f"tensorfold:requests_running {running}" in lines and
+                        f"tensorfold:client_disconnections_total {disconnects}" in lines):
+                    return
+                time.sleep(0.04)
+            self.fail(f"expected {running} running and {disconnects} disconnects, got {lines}")
+
+    def abandon(self, *, stream=False, reset=False, pipeline=False):
+        proc, port = self.start_chat()
+        with closing(HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
+            conn.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "long reply"}],
+                "stream": stream, "max_tokens": 512,
+            }), {"Content-Type": "application/json"})
+            self.expect_metrics(port, 1, 0)
+            if stream:
+                # Wait for the first generated delta, beyond the initial role.
+                data = b""
+                while data.count(b"data: ") < 2:
+                    part = conn.sock.recv(4096)
+                    self.assertTrue(part)
+                    data += part
+            if pipeline:
+                # Send after admission so these bytes are still in the kernel at close.
+                conn.sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            if reset:
+                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        self.expect_metrics(port, 0, 1)  # the full script would take 12 seconds
+        proc.terminate()
+        out, _ = proc.communicate(timeout=3)
+        self.assertEqual(proc.returncode, 0, out)
+        matches = re.findall(rb"cancel id=(chatcmpl-[0-9a-f]{32}) reason=client_disconnect tokens=(\d+)\n", out)
+        self.assertEqual(len(matches), 1, out)
+        reply_id, tokens = matches[0]
+        self.assertNotIn(b"done " + reply_id, out)
+        self.assertNotIn(b"ended " + reply_id, out)
+        self.assertLess(int(tokens), 300)
+        if stream:
+            self.assertIn(reply_id, data)
+            self.assertGreater(int(tokens), 0)
+
+    def test_whole_fin_and_reset(self):
+        for reset in (False, True):
+            with self.subTest(reset=reset):
+                self.abandon(reset=reset)
+
+    @unittest.skipUnless(sys.platform == "linux", "POLLRDHUP")
+    def test_disconnect_behind_unread_request(self):
+        for reset in (False, True):
+            with self.subTest(reset=reset):
+                self.abandon(reset=reset, pipeline=True)
+
+    def test_stream_disconnect_after_delta(self):
+        self.abandon(stream=True)
+
+    def test_live_pipeline_survives_polling(self):
+        _, port = self.start_chat()
+        with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as conn:
+            conn.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "short reply"}], "max_tokens": 8,
+            }), {"Content-Type": "application/json"})
+            self.expect_metrics(port, 1, 0)
+            conn.sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            with conn.sock.makefile("rb") as reader:
+                data = reader.read()
+            self.assertEqual(data.count(b"HTTP/1.1 200 OK"), 2, data)
+            body = data.split(b"\r\n\r\n", 1)[1].split(b"HTTP/1.1", 1)[0]
+            self.assertEqual(json.loads(body)["usage"]["completion_tokens"], 8)
+        self.expect_metrics(port, 0, 0)
+
+
+class ShutdownTest(ServerTest):
     def test_signals_close_with_idle_keepalive(self):
         for sig in (signal.SIGTERM, signal.SIGINT):
             with self.subTest(signal=sig):
@@ -130,6 +218,7 @@ class ShutdownTest(unittest.TestCase):
         code, out, elapsed = self.stop_during_dispatch(delay_ms=7000, grace=10)
         self.assertEqual(code, 0, out)
         self.assertIn(b"CLOSE begin\nCLOSE done\n", out)
+        self.assertNotIn(b"reason=client_disconnect", out)
         self.assertGreater(elapsed, 6, "closed before the active dispatch drained")
 
     def test_stalled_close_gets_only_remaining_grace(self):

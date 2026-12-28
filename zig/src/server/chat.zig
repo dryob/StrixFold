@@ -385,26 +385,27 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     release(srv, preparing); // a background request waits only while a foreground one prepares
     preparing = false;
     var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .read_calls = input.calls, .token_ids = input.token_ids, .sent_ns = submitted };
-    defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds);
-    errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
+    defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), @max(gen.collected.items.len, cx.cancelled_tokens), box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds);
     const result: Failure!Reply = blk: {
         if (sink != null and input.tools.len > 0 and srv.dialect != .deepseek_v41) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
         gen.loop(gone) catch |e| break :blk e;
         break :blk gen.finish(cx, prepared.prompt_len, received, submitted, thinking, effort, prepared.sampled, prepared.drafts);
     };
-    if (result) |_| {} else |e| logEnded(input.id, e, cx.message, prepared.prompt_len, gen.collected.items.len, seconds(nowNs(io) - received));
-    return result;
-}
-
-/// The ``ended`` line of a submitted reply that ends without one: its client left, or it failed.
-fn logEnded(id: []const u8, e: Failure, message: []const u8, prompt: usize, tokens: usize, after: f64) void {
-    const why: ?[]const u8 = switch (e) {
-        error.Cancelled => null,
-        error.Refused => message, // once submitted, only the engine's own failure refuses
-        else => @errorName(e),
+    return result catch |e| {
+        // The request and mailbox must outlive the engine's final callback, even on a failed write.
+        if (!gen.engine_done) {
+            srv.engine.cancel(id);
+            gen.drain();
+        }
+        if (e == error.Cancelled) {
+            cx.cancelled_tokens = box.tokens.items.len;
+        } else {
+            const why = if (e == error.Refused) cx.message else @errorName(e);
+            var buf: [1024]u8 = undefined;
+            log.line("{s}", .{log.ended(&buf, input.id, why, prepared.prompt_len, gen.collected.items.len, seconds(nowNs(io) - received))});
+        }
+        return e;
     };
-    var buf: [1024]u8 = undefined;
-    log.line("{s}", .{log.ended(&buf, id, why, prompt, tokens, after)});
 }
 
 /// The reply to ``input``; ``sink`` hears the stream (null: not streamed). ``gone`` says the client left.
@@ -570,10 +571,7 @@ const Generation = struct {
 
     fn emit(g: *Generation, sink: Sink, delta: Value) Failure!void {
         const before = if (sink.sent) |n| n.* else 0;
-        sink.call(sink.ctx, delta) catch {
-            g.cancel();
-            return error.Cancelled;
-        };
+        sink.call(sink.ctx, delta) catch return error.Cancelled;
         const wrote = if (sink.sent) |n| n.* != before else true;
         if (g.srv.config.sse_keepalive_ms > 0 and wrote) g.sent_ns = nowNs(g.srv.io);
     }
@@ -586,18 +584,8 @@ const Generation = struct {
         const keep = sink.keep orelse return;
         const now = nowNs(g.srv.io);
         if (now - g.sent_ns < @as(i96, every) * std.time.ns_per_ms) return;
-        keep(sink.ctx) catch {
-            g.cancel();
-            return error.Cancelled;
-        };
+        keep(sink.ctx) catch return error.Cancelled;
         g.sent_ns = now;
-    }
-
-    /// Ends the request and waits for the engine; one it ended unfinished counts as a disconnect, as the Mac scheduler counts it.
-    fn cancel(g: *Generation) void {
-        if (!g.engine_done) g.srv.engine.cancel(g.id);
-        g.drain();
-        if (g.box.reason == .cancelled and g.reason == null) g.srv.metrics.disconnected(g.srv.io);
     }
 
     /// Waits for the engine's own end, so the request it holds may be freed.
@@ -629,15 +617,10 @@ const Generation = struct {
             } else {
                 m.cond.waitTimeout(m.io, &m.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
             }
+            g.engine_done = m.finished;
             m.mutex.unlock(m.io);
-            if (ended) {
-                g.engine_done = true;
-                return;
-            }
-            if (gone.check()) {
-                g.cancel();
-                return error.Cancelled;
-            }
+            if (gone.check()) return error.Cancelled;
+            if (ended) return;
             if (chunk) |tokens| if (g.reason == null) try g.commit(tokens);
             try g.keepAlive(); // also after a chunk: one that wrote nothing leaves the stream as silent as a wait
         }

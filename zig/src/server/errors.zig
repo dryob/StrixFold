@@ -26,6 +26,8 @@ pub const Cx = struct {
     a: Allocator,
     kind: Kind = .request,
     message: []const u8 = "",
+    /// On cancellation, include any tokens the last in-flight round produced before the engine stopped.
+    cancelled_tokens: usize = 0,
 
     pub fn fail(cx: *Cx, kind: Kind, comptime fmt: []const u8, args: anytype) Refused {
         cx.kind = kind;

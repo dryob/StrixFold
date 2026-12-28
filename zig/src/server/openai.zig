@@ -355,10 +355,17 @@ const Run = struct {
         r.out.vt.reply(r.out.ctx, code, wrapError(a, body) catch return);
     }
 
+    /// Count the HTTP disconnect once, even if the last engine round finished before cancel arrived.
+    fn disconnected(r: *Run, tokens: usize) void {
+        if (@import("serve.zig").stopping()) return; // shutdown closes every worker's socket
+        r.srv.metrics.disconnected(r.srv.io);
+        log.line("cancel id={s} reason=client_disconnect tokens={d}", .{ r.id, tokens });
+    }
+
     /// A reply that ended before anything was sent: a refusal's 400, a failure's 500, nothing when the client left.
     fn unsent(r: *Run, cx: *Cx, e: chat.Failure, field: []const u8) void {
         switch (e) {
-            error.Cancelled => {},
+            error.Cancelled => r.disconnected(cx.cancelled_tokens),
             error.OutOfMemory => r.fail(&.{ .a = r.a, .kind = .server, .message = "out of memory" }, field),
             error.Failed => r.fail(&.{ .a = r.a, .kind = .server, .message = "the reply failed" }, field),
             error.Refused => {
@@ -389,6 +396,7 @@ const Run = struct {
         const o = json.newObject(a) catch return;
         r.wholeBody(o, &reply, calls) catch return;
         r.out.vt.reply(r.out.ctx, 200, .{ .object = o });
+        if (gone.conn.broken) r.disconnected(reply.completion_tokens);
     }
 
     fn wholeBody(r: *Run, o: *json.Object, reply: *const chat.Reply, calls: ?[]Value) Allocator.Error!void {
@@ -502,13 +510,13 @@ const Run = struct {
         };
         var handed = false; // generate gives the preparing count back from here on
         defer if (!handed) chat.release(r.srv, prepared.preparing);
-        r.out.vt.open(r.out.ctx, prepared.prompt_len) catch return;
-        if (!tools and r.is_chat) r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
+        r.out.vt.open(r.out.ctx, prepared.prompt_len) catch return r.disconnected(0);
+        if (!tools and r.is_chat) r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return r.disconnected(0);
         var sink_state: StreamSink = .{ .run = r, .tools = tools };
         handed = true;
         var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call, .keep = StreamSink.keep, .sent = &r.sent }, gone) catch |e| {
             switch (e) {
-                error.Cancelled => return,
+                error.Cancelled => return r.disconnected(cx.cancelled_tokens),
                 error.Refused => if (cx.kind != .other and cx.kind != .server) {
                     logRefused(r.id, cx.message);
                     const body = errorBody(a, &cx, field) catch return;
@@ -527,6 +535,7 @@ const Run = struct {
             r.out.vt.event(r.out.ctx, null) catch {};
             return;
         };
+        defer if (gone.conn.broken) r.disconnected(reply.completion_tokens);
         if (r.v41()) {
             // the calls once the reply has ended (the reasoning and content streamed as they came)
             if (r.attachCalls(&reply) catch return) |calls| {

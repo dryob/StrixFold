@@ -149,12 +149,10 @@ pub fn refused(buf: []u8, id: []const u8, message: []const u8) []const u8 {
     return w.buffered();
 }
 
-/// ``ended <id> reason=...``: a request that ends without its reply, because its client left (``why`` null) or it failed.
-pub fn ended(buf: []u8, id: []const u8, why: ?[]const u8, prompt: usize, tokens: usize, after: f64) []const u8 {
+/// A submitted request that failed before its reply.
+pub fn ended(buf: []u8, id: []const u8, why: []const u8, prompt: usize, tokens: usize, after: f64) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
-    w.print("ended {s} reason=", .{id}) catch {};
-    if (why) |e| w.print("error ({s})", .{e}) catch {} else w.writeAll("client-left") catch {};
-    w.print(" prompt={d} tokens={d} after={d:.2}s", .{ prompt, tokens, after }) catch {};
+    w.print("ended {s} reason=error ({s}) prompt={d} tokens={d} after={d:.2}s", .{ id, why, prompt, tokens, after }) catch {};
     return w.buffered();
 }
 
@@ -178,6 +176,5 @@ test "a request's refused and ended lines" {
     try std.testing.expectEqualStrings("refused cmpl-1: ", cut[0..16]);
     try std.testing.expectEqualStrings(std.mem.sliceAsBytes(accents[0..300]), cut[16..]);
     try std.testing.expectEqualStrings("refused cmpl-1: short", refused(&buf, "cmpl-1", "short"));
-    try std.testing.expectEqualStrings("ended chatcmpl-1 reason=client-left prompt=12 tokens=3 after=0.50s", ended(&buf, "chatcmpl-1", null, 12, 3, 0.5));
     try std.testing.expectEqualStrings("ended chatcmpl-1 reason=error (OutOfMemory) prompt=12 tokens=0 after=1.25s", ended(&buf, "chatcmpl-1", "OutOfMemory", 12, 0, 1.25));
 }

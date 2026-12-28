@@ -344,8 +344,13 @@ from Python replies that do not provide them.
 
 The native server's finish log names the client reply ID. Completed requests report `prompt`, `cached`,
 `thinking`, `effort`, `tokens`, `sha`, `finish`, `rounds`, and draft acceptance; a refused request reports
-`refused <id>` and its message, while a submitted request that ends before a reply reports `ended <id>` with
-`reason=client-left` or an error plus `prompt`, `tokens`, and elapsed time.
+`refused <id>` and its message. A submitted request that fails reports `ended <id>` with the error, `prompt`,
+`tokens`, and elapsed time.
+
+For streamed and whole chat completions, the server checks the connection between rounds and while waiting
+for tokens. A disconnect logs `cancel id=<id> reason=client_disconnect tokens=<n>` and increments
+`tensorfold:client_disconnections_total` once. DeepSeek-V4.1 releases the active lane at a round boundary.
+A proxy must close its connection to the server when the caller leaves for the server to see the disconnect.
 
 On CUDA, `GET /health` also carries counters a poller can difference into rates: `busy`, `requests_running`,
 `requests_total`, `completion_tokens_total` (the running replies' tokens included as they stream), and totals that
