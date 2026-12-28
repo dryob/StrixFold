@@ -31,8 +31,9 @@ void writeFile(const fs::path& path,const void* p,size_t n) {
     f.close();
 }
 
-// Replay one half at a time with no overlap. All events, including copies,
-// are on the same stream. File I/O and host-side conversion are outside.
+// Replay one half at a time. Input, result and timing events share the
+// compute FIFO. Expert prefetch, if enabled, overlaps work within a half.
+// File I/O and host-side conversion are outside.
 void replay(Backend& b,const fs::path& in,const fs::path& out) {
     fs::create_directories(out);
     auto& m=b.mem;

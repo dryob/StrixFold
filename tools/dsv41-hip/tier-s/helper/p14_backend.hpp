@@ -137,6 +137,12 @@ struct Resources {
     }
 };
 
+#ifdef __CUDACC__
+} // namespace p14
+#include "cuda/streamed_experts.cuh"
+namespace p14 {
+#endif
+
 struct Edit { Address r=0,g=0,alpha=0; uint32_t rank=0; };
 
 struct Pack {
@@ -144,6 +150,9 @@ struct Pack {
     static_assert(sizeof(Record)==128);
     struct Item { Address addr; uint64_t size,k2; };
     std::map<string,Item> items;
+#ifdef __CUDACC__
+    StreamedExperts streamed;
+#endif
     uint64_t limit=0;
     std::optional<uint64_t> edit_id;
     Edit edit(const string& stem) const {
@@ -194,11 +203,11 @@ struct Pack {
         std::vector<Record> directory(count); read(directory.data(),count*sizeof(Record));
         const uint64_t data=(24+(bound_edit?sizeof(uint64_t):0)+count*sizeof(Record)+255)&~uint64_t(255);
         check(data<uint64_t(length),"missing weights");
-        const Address weights=mem.alloc(uint64_t(length)-data);
+        // Keep file offsets until we choose the device layout.
         for(const auto& r:directory) {
             check(memchr(r.name,0,sizeof(r.name)) && r.offset>=data && (r.offset&255)==0 &&
                   r.offset<uint64_t(length) && r.size<=uint64_t(length)-r.offset && r.size,"pack directory");
-            check(items.emplace(r.name,Item{weights+(r.offset-data),r.size,r.k2}).second,"duplicate tensor");
+            check(items.emplace(r.name,Item{r.offset,r.size,r.k2}).second,"duplicate tensor");
         }
         check(::lseek(f.fd,off_t(data),SEEK_SET)==off_t(data),"seek pack");
         // Drop only completed synchronous uploads. Include header/padding in
@@ -207,13 +216,36 @@ struct Pack {
         std::vector<uint8_t> buf(block);
         uint64_t dropped=0;
         int advice_error=0;
-        for(uint64_t offset=data;offset<length;) {
-            const size_t size=std::min<uint64_t>(block-offset%block,length-offset);
-            read(buf.data(),size); HIP(hipMemcpy(ptr(weights+(offset-data)),buf.data(),size,hipMemcpyHostToDevice));
-            offset+=size;
-            const int rc=::posix_fadvise(f.fd,off_t(dropped),offset==length ? 0 : off_t(offset-dropped),POSIX_FADV_DONTNEED);
-            if(rc && !advice_error) advice_error=rc;
-            dropped=offset;
+        uint64_t offset=data;
+        auto upload=[&](uint64_t end,Address device,uint8_t* host) {
+            const uint64_t start=offset;
+            while(offset<end) {
+                const size_t size=std::min<uint64_t>(block-offset%block,end-offset);
+                if(host) read(host+(offset-start),size);
+                else {
+                    read(buf.data(),size);
+                    HIP(hipMemcpy(ptr(device+(offset-start)),buf.data(),size,hipMemcpyHostToDevice));
+                }
+                offset+=size;
+                if(offset%block && offset!=length) continue;
+                const int rc=::posix_fadvise(f.fd,off_t(dropped),offset==length ? 0 : off_t(offset-dropped),POSIX_FADV_DONTNEED);
+                if(rc && !advice_error) advice_error=rc;
+                dropped=offset;
+            }
+        };
+#ifdef __CUDACC__
+        const char* mode=std::getenv("TF_DS_P14_STREAM_EXPERTS");
+        check(!mode || !strcmp(mode,"0") || !strcmp(mode,"1"),"TF_DS_P14_STREAM_EXPERTS must be 0 or 1");
+        if(mode && !strcmp(mode,"1")) {
+            check(first_layer()==min_first,"expert streaming requires a full L15 pack");
+            streamed.plan(items,directory);
+            streamed.load(mem,items,data,length,upload);
+        } else
+#endif
+        {
+            const Address weights=mem.alloc(length-data);
+            for(auto& [name,p]:items) p.addr=weights+(p.addr-data);
+            upload(length,weights,nullptr);
         }
         std::fprintf(stderr,"P14 pack bytes=%llu staging=%zu dontneed_errno=%d\n",
                      (unsigned long long)length,block,advice_error);
@@ -372,6 +404,7 @@ struct Backend {
             a.out=gathered+r*nrow*hidden*4;a.r=nrow;a.slots=picks;a.e=experts;a.d=hidden;a.i=width;
             a.ldx=hidden;a.ldo=hidden;a.maxjobs=jobs;a.nmax=64;a.accumulate=0;a.limit=10.f;a.x_fmt=1;
 #ifdef __CUDACC__
+            if(r==1) pack.streamed.wait(mem.compute);
             modules.routed(a,set);
 #else
             auto pf=[&](const string& sym,int grid,int threads=256){launch("tf_ds_exl3_pf_experts_"+sym,grid,1,threads,a);};
@@ -406,6 +439,9 @@ struct Backend {
         auto rope=[&](Address p,int heads,int dim,int inv=0,int exact=0){math("rope",nrow*heads,p,co,si,heads,dim,inv,exact);};
         auto rms=[&](Address p,int dim,const string& norm,int exact=0){math("rms",nrow,p,pack.get(norm,dim*2),p,dim,exact);};
         for(int li=0;li<layers();li++) {
+#ifdef __CUDACC__
+            pack.streamed.prefetch(mem.compute,li);
+#endif
             const string layer=to_string(first+li);
             hc(layer+".am",h,pre,li*2);
             dense(layer+".qa",x,qr,hidden,1280);rms(qr,1280,layer+".qn");
@@ -463,6 +499,13 @@ struct Backend {
         // Prefix keys are overwritten before first use; the receiver validates every selection.
         HIP(hipMemsetAsync(ptr(rings),0,layers()*ring_size,mem.compute));
     }
+    int stream_count() const {
+        int count=mem.copy ? 2 : 1;
+#ifdef __CUDACC__
+        if(pack.streamed.transfer) count++;
+#endif
+        return count;
+    }
     // A and B own independent host/device slots. Schedule A before the server
     // reads B; its compute stream can execute while B is received and copied.
     void enqueue(unsigned i,uint64_t start) {
@@ -470,7 +513,7 @@ struct Backend {
         if(i==0) {
             const auto submit_ns=mono();
             if(!warming) std::fprintf(stderr,"P14 submit batch=%llu start=%llu submit_mono_ns=%llu streams=%d\n",
-                (unsigned long long)++serial,(unsigned long long)start,(unsigned long long)submit_ns,mem.copy ? 2 : 1);
+                (unsigned long long)++serial,(unsigned long long)start,(unsigned long long)submit_ns,stream_count());
             HIP(hipEventRecord(mem.begin,mem.upload()));
         }
         HIP(hipMemcpyAsync(ptr(input_dev[i]),inputs[i],in_half,hipMemcpyHostToDevice,mem.upload()));
@@ -504,6 +547,9 @@ struct Backend {
     void drain() {
         auto a=mem.copy ? hipStreamSynchronize(mem.copy) : hipSuccess;
         auto b=hipStreamSynchronize(mem.compute);
+#ifdef __CUDACC__
+        if(pack.streamed.transfer) HIP(hipStreamSynchronize(pack.streamed.transfer));
+#endif
         HIP(a);HIP(b);
     }
     // A default instance is used only by the device-free launch-plan fixture.

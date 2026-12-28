@@ -71,6 +71,7 @@ static void hipFree(void*){} static void hipHostFree(void* p){std::free(p);}
 static void hipStreamDestroy(int){} static void hipEventDestroy(int){} static void hipModuleUnload(int){}
 #define HIP(x) do {if ((x)!=0) throw std::runtime_error(#x);} while(0)
 #include "p14_backend.hpp"
+#include "cuda/streamed_experts.cuh"
 #include "p14_server.hpp"
 static_assert(p14::half_input_bytes == p14::in_half && p14::output_bytes == 2*p14::out_half);
 static void device_selection() {
@@ -87,6 +88,69 @@ static void device_selection() {
     rejects([&]{ p14::check_prefill_device({10,188,31,"gfx1151"},pci); });
     for(auto bad:{"000a:BC:1f.0","000a:bc:20.0","000a:bc:1f.1","000a:bc:1f.0/..","bc:1f.0","a:bc:1f.0"})
         rejects([&]{ p14::prefill_pci(bad); });
+}
+
+// Exercise the CUDA pack layout with tiny stand-ins for the staged trellises.
+// The real device copy/event path is covered by replay and the wire client.
+static void streamed_layout() {
+    using namespace p14;
+    Resources mem;
+    StreamedExperts stream;
+    std::map<string,Pack::Item> items;
+    std::vector<Pack::Record> records;
+    constexpr uint64_t data=4096;
+    uint64_t offset=data;
+    auto add=[&](const string& key,uint64_t size) {
+        items.emplace(key,Pack::Item{offset,size,0});
+        records.push_back({{},offset,size,0,0});
+        offset+=size;
+    };
+    for(int l=min_first;l<last_layer;l++) {
+        const string stem=to_string(l)+".ranks.1.experts.";
+        add(to_string(l)+".am.fn",256);
+        for(int e=0;e<experts/2;e++) for(auto proj:{"w1","w3","w2"})
+            add(stem+proj+".tr."+to_string(e),l<18 ? 512 : 256);
+        add(stem+"w1.tr.192",256);
+    }
+    auto reject=[&] {
+        try { stream.plan(items,records); }
+        catch(const std::runtime_error&) { return; }
+        throw std::runtime_error("invalid streaming layout accepted");
+    };
+    records[1].offset-=256;
+    reject();
+    records[1].offset+=256;
+    auto& third=items.at("15.ranks.1.experts.w2.tr.0");
+    third.addr+=256;
+    reject();
+    third.addr-=256;
+    stream.plan(items,records);
+
+    uint64_t at=data, copied=0;
+    int count=0;
+    Address base=0;
+    stream.load(mem,items,data,offset,[&](uint64_t end,Address dst,uint8_t* pinned) {
+        assert(at<end && end<=offset);
+        if(pinned) {
+            const auto& s=stream.spans.at(count++);
+            assert(!dst && pinned==s.host && at==s.begin && end==s.end);
+        } else {
+            if(!base) base=dst;
+            assert(dst==base+copied);
+            copied+=end-at;
+        }
+        at=end;
+    });
+    assert(at==offset && copied==max_layers*512 && count==max_layers);
+    for(int i=0;i<max_layers;i++) {
+        const string layer=to_string(min_first+i);
+        const string stem=layer+".ranks.1.experts.";
+        assert(items.at(layer+".am.fn").addr==base+i*512);
+        assert(items.at(stem+"w1.tr.0").addr==stream.slot);
+        const auto& last=items.at(stem+"w2.tr.191");
+        assert(last.addr+last.size==stream.slot+stream.spans[i].size());
+        assert(items.at(stem+"w1.tr.192").addr==base+i*512+256);
+    }
 }
 
 static void pack_io() {
@@ -140,6 +204,7 @@ static void pack_io() {
 int main(int argc,char** argv){
     device_selection();
     pack_io();
+    streamed_layout();
     const std::string mode=argc>1?argv[1]:"legacy";
     assert(mode=="legacy" || mode=="rank-k" || mode=="plain" || mode=="from15");
     p14::Backend b;

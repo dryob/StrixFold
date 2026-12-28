@@ -20,7 +20,27 @@ D2H and total. File reads, index conversion, writes and the two warm-up
 halves are excluded. The first layer includes expanding the new L14 keys.
 The serving protocol groups two consecutive halves in a 4,096-row request.
 
-## Replaying L15 captures with limited VRAM
+## Serving or replaying L15 with pinned expert weights
+
+Set `TF_DS_P14_STREAM_EXPERTS=1` **on the CUDA helper only** with a full,
+ordered L15 pack produced by `stage_p14.py`. Leave it unset for resident
+packs and intermediate passes. The pack, edit identity, rank executables
+and wire protocol stay the same.
+
+```sh
+TF_DS_P14_STREAM_EXPERTS=1 "$OUT/p14-cuda" replay "$PACK15" "$CAP15" "$OUT/results15"
+TF_DS_P14_STREAM_EXPERTS=1 "$OUT/p14-cuda" serve "$PACK15" "$ENDPOINT"
+```
+
+For the measured pack this pins an extra 5,535 MiB of host memory and
+saves 4,320 MiB of VRAM. A dedicated stream refills one device buffer per
+layer while attention and the first shard run. The layer and compute
+times include any wait for weights. Input H2D covers only the request.
+`TF_P5_PREFILL_SINGLE_STREAM=1` serializes the refills too. See the
+[L15 report](../../../../../REPORT-L15.md) for measurements, admission
+and live launch commands.
+
+## Replaying L15 captures in separate passes
 
 A cut preserves cos, sin, the edit identity, capacity and every retained
 payload in its staged order. Only the directory, offsets and padding change.
