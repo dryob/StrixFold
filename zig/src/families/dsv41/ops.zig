@@ -14,8 +14,14 @@ fn blocks(count: usize, threads: usize) u32 {
     return @intCast(@min((count + threads - 1) / threads, 65535));
 }
 
-/// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges (their first byte and length).
-pub const Prefetch = extern struct { ptr: [16]u64 = @splat(0), bytes: [16]u64 = @splat(0), n: c_int = 0 };
+/// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges; mode 0: plain loads (read on HIP, padding on CUDA).
+pub const Prefetch = extern struct { ptr: [16]u64 = @splat(0), bytes: [16]u64 = @splat(0), n: c_int = 0, mode: c_int = 0 };
+
+comptime {
+    // both kernels' layouts: 264 bytes with and without the named mode
+    std.debug.assert(@sizeOf(Prefetch) == 264 and @offsetOf(Prefetch, "ptr") == 0 and @offsetOf(Prefetch, "bytes") == 128);
+    std.debug.assert(@offsetOf(Prefetch, "n") == 256 and @offsetOf(Prefetch, "mode") == 260);
+}
 
 pub const Ops = struct {
     pointwise: gpu.Module,
