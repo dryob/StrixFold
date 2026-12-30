@@ -146,7 +146,7 @@ pub fn chooseAmong(values: []const f32, ids: []const i64, position: u64, s: Samp
             acc += probs[j];
             if (acc < s.top_p) below += 1;
         }
-        const keep = below + 1;
+        const keep = @min(k, below + 1);
         for (keep..k) |j| score[j] = -std.math.inf(f64);
     }
     if (s.min_p > 0.0) {
@@ -184,4 +184,13 @@ test "top candidates by value, then id" {
     try std.testing.expectEqual(@as(usize, 4), topCandidates(&row, 4, &v, &ids));
     try std.testing.expectEqualSlices(i64, &.{ 1, 3, 5, 2 }, &ids);
     try std.testing.expectEqualSlices(f32, &.{ 5, 5, 5, 3 }, &v);
+}
+
+test "top_p keeps all candidates when the cumulative mass rounds below the cutoff" {
+    // Adding 1/7 seven times in order falls one ulp short of the largest f64 below 1.
+    // For this seed the last candidate wins if all seven remain eligible.
+    const values: [7]f32 = @splat(0);
+    const ids = [_]i64{ 0, 1, 2, 3, 4, 5, 6 };
+    const s: Sampling = .{ .seed = 6, .top_k = ids.len, .top_p = 0x1.fffffffffffffp-1 };
+    try std.testing.expectEqual(@as(i64, 6), chooseAmong(&values, &ids, 0, s));
 }
