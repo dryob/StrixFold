@@ -188,9 +188,10 @@ pub fn interiorCuts(start: usize, end: usize, replay: usize) [2]usize {
     };
 }
 
-/// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
-/// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume; 8 head mode; 9 candidate width.
-pub const frame_protocol = 9;
+/// The version of lanes.zig's frames (the handshake compares it): 2 since fill_chunk carries rank 0's read-ahead plan;
+/// 3 pass draft keys; 5 a pass may pause; 6 fill_begin's pictures; 7 fill_resume; 8 head mode; 9 candidate width;
+/// 10 snap_save answers.
+pub const frame_protocol = 10;
 
 const sampled_head = @import("sampled_head.zig");
 
@@ -3881,11 +3882,12 @@ test "HEAD_ARGMAX: unset/empty/0 keeps the stock plan; 1 and check alter the han
     try std.testing.expectEqual(HeadArgmax.check, try headArgmaxFrom("check"));
     try std.testing.expectError(error.BadSetting, headArgmaxFrom("2"));
     try std.testing.expectError(error.BadSetting, headArgmaxFrom("on"));
-    try std.testing.expect(frame_protocol == 9); // the off layout's number, as before
+    try std.testing.expect(frame_protocol == 10); // snap_save answers also with the head off
     const di = @import("disk_identity.zig");
     var gb: [128]u8 = undefined;
     const gather = try Model.gatherOrder(&gb, 256, true, false);
-    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=9" ++
+    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+        std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
         " engram_rows=true deploy=fixture bundle=bundle conf=conf kv=win-fp8qd,cmp-fp4,idx-fp4 strict=false disk=1";
     var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "fixture", .bundle = "bundle", .conf = "conf", .strict = false, .disk = true };
     var ob: [512]u8 = undefined;

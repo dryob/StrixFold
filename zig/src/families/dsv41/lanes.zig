@@ -2568,9 +2568,10 @@ pub const Lanes = struct {
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
         sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .path = path, .reply = reply, .buf = try self.m.snapTake() };
-        errdefer sn.buf.free();
-        try self.snaps.append(self.gpa, sn);
-        errdefer _ = self.snaps.pop(); // (the errdefers above free it: the list must not keep it)
+        var device_failed = false;
+        errdefer if (!device_failed) sn.buf.free();
+        // Reserve before sending so publishing a confirmed state cannot fail.
+        try self.snaps.ensureUnusedCapacity(self.gpa, 1);
         self.next_snap += 1;
         if (try self.begin(.snap_save)) {
             try self.wire.int(self.gpa, u64, sn.id);
@@ -2578,9 +2579,8 @@ pub const Lanes = struct {
             if (model.inline_keep) try self.wire.int(self.gpa, u32, at);
             try self.flush();
         }
-        self.m.saveAt(l.slot, sn.buf.ptr, at) catch |err| {
-            // rank 1 has the frame and may hold its part under this id: it lets it go as this rank does (the errdefers)
-            self.sendDrop(sn.id) catch {};
+        self.publishKeep(sn, self.m.saveAt(l.slot, sn.buf.ptr, at)) catch |err| {
+            device_failed = deviceFatal(err);
             return err;
         };
         // sf-disk: a prompt state goes to disk too, never failing this keep; a reply's does not (the chain is a pass's)
@@ -2588,6 +2588,27 @@ pub const Lanes = struct {
             if (broken(err)) ended(err) else d.line("event=save result=failed reason={s} tokens={d}", .{ @errorName(err), at });
         };
         return sn;
+    }
+
+    /// Drain every snap_save answer even on a local refusal. Only a complete state may be restored or sent to disk.
+    fn publishKeep(self: *Lanes, sn: *Snap, local: anyerror!void) !void {
+        var failure: ?anyerror = null;
+        local catch |err| {
+            if (broken(err)) return err;
+            if (gpuFailure(err) and self.m.contextFailed()) return error.GpuContextFailed;
+            failure = err;
+        };
+        if (self.peer != null) {
+            for (self.m.followers()) |f| {
+                const kept = try keptAnswer(f.?, keep_answer_ms);
+                if (!kept and failure == null) failure = error.PeerKeepFailed;
+            }
+        }
+        if (failure) |err| {
+            try self.sendDrop(sn.id); // any follower that succeeded releases its part
+            return err;
+        }
+        self.snaps.appendAssumeCapacity(sn);
     }
 
     // -- sf-disk (rank 0's decisions; disk.zig) -------------------------------------------------------------------
@@ -3271,6 +3292,143 @@ test "a device that failed under a swallowed disk error: the follower's end and 
     }
 }
 
+/// Rank 1 acknowledges a state only after both the save at the requested cut and insertion into the restore map.
+fn followKeep(gpa: std.mem.Allocator, m: anytype, kept: anytype, id: u64, slot: usize, at: usize) !bool {
+    var b = m.snapTake() catch |err| {
+        try refused(m, err);
+        return false;
+    };
+    m.saveAt(slot, b.ptr, at) catch |err| {
+        try refused(m, err); // leave a faulted device's buffer alone, as its free could block
+        b.free();
+        return false;
+    };
+    kept.put(gpa, id, b) catch {
+        b.free();
+        return false;
+    };
+    return true;
+}
+
+const keep_answer_ms = 30 * std.time.ms_per_s;
+
+/// One reply per snap_save, in order on each control link. The deadline covers both length and payload.
+fn keptAnswer(peer: link.Link, ms: u32) !bool {
+    var buf: [16]u8 = undefined;
+    const got = try peer.recvWithin(&buf, ms);
+    if (got.len != 1 or got[0] > 1) return error.OutOfStep;
+    return got[0] == 1;
+}
+
+test "snap_save on rank 1 needs a buffer, saveAt at the requested cut and a map entry; device faults still end it" {
+    const Buf = struct {
+        ptr: u64 = 0x1000,
+        frees: *usize,
+        pub fn free(b: *@This()) void {
+            b.frees.* += 1;
+        }
+    };
+    const Dev = struct {
+        frees: usize = 0,
+        take_err: ?anyerror = null,
+        save_err: ?anyerror = null,
+        failed: bool = false,
+        pub fn contextFailed(d: *@This()) bool {
+            return d.failed;
+        }
+        pub fn snapTake(d: *@This()) !Buf {
+            if (d.take_err) |err| return err;
+            return .{ .frees = &d.frees };
+        }
+        pub fn saveAt(d: *@This(), slot: usize, ptr: u64, at: usize) !void {
+            std.debug.assert(slot == 2 and ptr == 0x1000 and at == 1792);
+            if (d.save_err) |err| return err;
+        }
+    };
+    const gpa = std.testing.allocator;
+    var kept: std.AutoHashMapUnmanaged(u64, Buf) = .empty;
+    defer kept.deinit(gpa);
+    var dev: Dev = .{ .take_err = error.OutOfDeviceMemory };
+    try std.testing.expect(!try followKeep(gpa, &dev, &kept, 1, 2, 1792));
+    dev.take_err = null;
+    dev.save_err = error.GpuFailed;
+    try std.testing.expect(!try followKeep(gpa, &dev, &kept, 2, 2, 1792));
+    dev.save_err = null;
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try std.testing.expect(!try followKeep(failing.allocator(), &dev, &kept, 3, 2, 1792));
+    try std.testing.expectEqual(0, kept.count());
+    try std.testing.expectEqual(2, dev.frees);
+    try std.testing.expect(try followKeep(gpa, &dev, &kept, 4, 2, 1792));
+    try std.testing.expect(kept.contains(4));
+    dev.failed = true;
+    dev.take_err = error.GpuFailed;
+    try std.testing.expectError(error.GpuContextFailed, followKeep(gpa, &dev, &kept, 5, 2, 1792));
+    dev.take_err = null;
+    dev.save_err = error.GpuFailed;
+    try std.testing.expectError(error.GpuContextFailed, followKeep(gpa, &dev, &kept, 6, 2, 1792));
+    dev.save_err = error.DeviceFault;
+    try std.testing.expectError(error.DeviceFault, followKeep(gpa, &dev, &kept, 7, 2, 1792));
+    try std.testing.expectEqual(1, kept.count());
+    try std.testing.expectEqual(2, dev.frees); // no free on the failed device
+}
+
+test "snap_save on rank 0 drains a local refusal's answer, drops partial states and publishes only a confirmed one" {
+    const gpa = std.testing.allocator;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    const peer: link.Link = .{ .fd = sv[1] };
+    var m: Model = undefined;
+    m.world = 2;
+    m.fan = .{};
+    m.fan.links[0] = .{ .fd = sv[0] };
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = m.fan.links[0] };
+    defer ln.wire.deinit(gpa);
+    defer ln.snaps.deinit(gpa);
+    try ln.snaps.ensureUnusedCapacity(gpa, 1);
+    var sn: Snap = .{ .id = 41, .at = 1792, .base = 0, .buf = undefined };
+    for (0..2) |i| {
+        // The first success must be consumed even though the local save failed, or it would mask the next refusal.
+        try peer.sendWithin(&.{@intFromBool(i == 0)}, 1000);
+        const local: anyerror!void = if (i == 0) error.OutOfMemory else {};
+        try std.testing.expectError(if (i == 0) error.OutOfMemory else error.PeerKeepFailed, ln.publishKeep(&sn, local));
+        try std.testing.expectEqual(0, ln.snaps.items.len);
+        var buf: [32]u8 = undefined;
+        var r: Reader = .{ .b = try peer.recvWithin(&buf, 1000) };
+        try std.testing.expectEqual(@as(u8, @backingInt(Kind.snap_drop)), try r.int(u8));
+        try std.testing.expectEqual(i, try r.int(u64));
+        try std.testing.expectEqual(sn.id, try r.int(u64));
+        try r.end();
+        sn.id += 1;
+    }
+    try peer.sendWithin(&.{1}, 1000);
+    try ln.publishKeep(&sn, {});
+    try std.testing.expect(Lanes.snapLiveFn(&ln, &sn));
+    try std.testing.expect(!broken(error.PeerKeepFailed));
+}
+
+test "snap_save answers reject invalid, incomplete and missing frames" {
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    const one: link.Link = .{ .fd = sv[1] };
+    const zero: link.Link = .{ .fd = sv[0] };
+    try std.testing.expectError(error.Timeout, keptAnswer(zero, 20));
+    try one.send(&.{2});
+    try std.testing.expectError(error.OutOfStep, keptAnswer(zero, 1000));
+    try one.send(&.{ 1, 1 });
+    try std.testing.expectError(error.OutOfStep, keptAnswer(zero, 1000));
+    const header = [_]u8{ 1, 0, 0, 0 };
+    try std.testing.expectEqual(@as(isize, header.len), std.c.send(sv[1], &header, header.len, 0));
+    try std.testing.expectError(error.Timeout, keptAnswer(zero, 20));
+    _ = std.c.shutdown(sv[1], 1);
+    try std.testing.expectError(error.PeerDown, keptAnswer(zero, 1000));
+}
+
 /// A GPU runtime call's failure without a sticky fault's result (HIP's GpuFailed, CUDA's CudaFailed).
 fn gpuFailure(err: anyerror) bool {
     return err == error.GpuFailed or err == error.CudaFailed;
@@ -3672,13 +3830,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const at = if (model.inline_keep) try r.int(u32) else 0;
                 try r.end();
                 if (s >= max_streams) return error.BadSlot;
-                var b = try m.snapTake();
-                m.saveAt(s, b.ptr, at) catch |err| {
-                    try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
-                    b.free();
-                    continue;
-                };
-                try kept.put(gpa, id, b);
+                const ok = try followKeep(gpa, m, kept, id, s, at);
+                try peer.sendWithin(&.{@intFromBool(ok)}, keep_answer_ms);
             },
             .snap_restore => {
                 const id = try r.int(u64);
