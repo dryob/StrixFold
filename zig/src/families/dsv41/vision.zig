@@ -172,7 +172,10 @@ pub const Vision = struct {
         const from = out.items.len;
         try out.resize(gpa, from + bytes);
         const d = v.m.ctx.d;
-        if (hip) try gpu.copyD2H(d, out.items[from..], v.span.ptr) else try d.check(d.api.cuMemcpyDtoH_v2(out.items[from..].ptr, v.span.ptr, bytes), "cuMemcpyDtoH");
+        if (hip) { // on the tower's stream, not the null one (vit_hip.zig encode)
+            try v.span.downloadAsync(0, out.items[from..], v.tower.stream.handle);
+            try v.tower.stream.synchronize();
+        } else try d.check(d.api.cuMemcpyDtoH_v2(out.items[from..].ptr, v.span.ptr, bytes), "cuMemcpyDtoH");
         return t;
     }
 };

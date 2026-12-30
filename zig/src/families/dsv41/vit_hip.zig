@@ -266,12 +266,14 @@ pub const Tower = struct {
         if (n == 0 or patches.len != n * patch_in or g.n_vit_h > merge * g.n_llm_h or g.n_vit_w > merge * g.n_llm_w) return error.BadImagePayload;
         const w = Work.plan(tw.work.?.ptr, n, l);
         const s = tw.stream;
-        // the previous picture's work is done before its inputs are overwritten (blocking copies on the null stream)
+        // the last picture's work ends first; copies on this stream (the null one fails while a graph is captured)
         try s.synchronize();
         try ropeTables(g, &tw.cos, &tw.sin);
-        try gpu.copyH2D(tw.d, w.patches, std.mem.sliceAsBytes(patches));
-        try gpu.copyH2D(tw.d, w.cos, std.mem.sliceAsBytes(tw.cos.items));
-        try gpu.copyH2D(tw.d, w.sin, std.mem.sliceAsBytes(tw.sin.items));
+        const buf = tw.work.?;
+        try buf.uploadAsync(w.patches - buf.ptr, std.mem.sliceAsBytes(patches), s.handle);
+        try buf.uploadAsync(w.cos - buf.ptr, std.mem.sliceAsBytes(tw.cos.items), s.handle);
+        try buf.uploadAsync(w.sin - buf.ptr, std.mem.sliceAsBytes(tw.sin.items), s.handle);
+        try s.synchronize(); // (the host copies may go now)
         try Probe.call(probe, "cos", 0, w.cos, n * 32 * 4);
         try Probe.call(probe, "sin", 0, w.sin, n * 32 * 4);
         try linear(tw.k, s, w.patches, tw.patch_w, tw.patch_b, w.x, n, dim, patch_in);
